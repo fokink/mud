@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   isProcessAlive,
   rejectionOf,
+  tempDatabase,
   withDeadline,
 } from 'mud-framework-test-support';
 
@@ -417,6 +418,59 @@ describe('game-slice control endpoint', () => {
     },
     realProcessTestTimeout({
       waitsMs: [READY_TIMEOUT_MS],
+      cleanupMs: STOP_BUDGET_MS,
+    }),
+  );
+
+  test.each([
+    { entry: PORTAL, duration: 'durationMs' },
+    {
+      entry: join(WORKSPACE, 'benchmarks/game/switch/portal.ts'),
+      duration: 'durationNs',
+    },
+  ])(
+    'keeps replacement errors out of the $duration control response',
+    async ({ entry, duration }) => {
+      const db = tempDatabase({ prefix: 'switch-control-' });
+      const portal = await startPortal(db.directory, true, {
+        command: [
+          process.execPath,
+          '-e',
+          `
+            import { IpcExecutor } from 'mud-framework-core';
+            const switchTo = IpcExecutor.prototype.switchTo;
+            IpcExecutor.prototype.switchTo = function () {
+              return switchTo.call(this, {
+                spawn() { throw new Error('internal detail\\n    at fixture.ts:1:2'); },
+              });
+            };
+            await import(process.argv[1]);
+          `,
+          entry,
+        ],
+      });
+      try {
+        if (!portal.controlUrl) throw new Error('missing control URL');
+        const response = await post(
+          portal.controlUrl,
+          '{"version":"v2"}',
+          AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+        );
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({
+          ok: false,
+          error: 'switch failed',
+          [duration]: expect.any(Number),
+          ...(entry === PORTAL
+            ? { fromPid: portal.pids[0], toPid: portal.pids[0] }
+            : {}),
+        });
+      } finally {
+        await portal.stop(undefined, () => db.remove());
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [READY_TIMEOUT_MS, CONTROL_TIMEOUT_MS],
       cleanupMs: STOP_BUDGET_MS,
     }),
   );

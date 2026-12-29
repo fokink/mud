@@ -110,11 +110,11 @@ async function main(): Promise<void> {
           ok: true,
           durationNs: Bun.nanoseconds() - startedAt,
         });
-      } catch (error) {
+      } catch {
         return json(500, {
           ok: false,
           durationNs: Bun.nanoseconds() - startedAt,
-          error: messageOf(error),
+          error: 'switch failed',
         });
       } finally {
         switching = false;

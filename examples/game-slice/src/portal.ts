@@ -188,13 +188,13 @@ async function main(): Promise<void> {
               fromPid,
               toPid: serverPid.current,
             });
-          } catch (error) {
+          } catch {
             return json(500, {
               ok: false,
               durationMs: elapsedMs(startedAt),
               fromPid,
               toPid: serverPid.current,
-              error: messageOf(error),
+              error: 'switch failed',
             });
           } finally {
             switching = false;
