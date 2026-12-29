@@ -1,0 +1,33 @@
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: Check PR title
+    # 合并队列需要同名检查结果，但合并组没有 PR 标题。
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: scripts/check-title.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: sh scripts/check-title.sh "$PR_TITLE"
