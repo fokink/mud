@@ -1,0 +1,167 @@
+# 双进程装配
+
+责任归属见 [RESPONSIBILITY](RESPONSIBILITY.md)，产品承诺见 [INVARIANTS](INVARIANTS.md)，线格式、握手与错误码见 [PROTOCOL](PROTOCOL.md)。
+
+## 进程装配
+
+先按[贡献指南](CONTRIBUTING.md#开发环境)安装依赖，再按[最小示例](../examples/minimal/README.md#运行)分别启动 Portal 与客户端，检查登录、登出后的访问控制和[健康端点](../examples/minimal/README.md#数据与健康检查)。只由 Portal 启动 Server。下文参数、对象形状与方法调用均说明相应组件的使用上下文，只有标明运行方式的代码块是独立示例。
+
+- [Portal 入口](../examples/minimal/src/portal.ts)用 `spawn`、`timeoutMs` 构造 [IpcExecutor](../packages/core/src/portal/executor/ipc-executor-options.ts)，把它和具体 `Transport` 注入 [ConnectionLayer](../packages/core/src/portal/connection-layer-options.ts)。执行器就绪后才启动传输。
+- [Server 入口](../examples/minimal/src/server.ts)每个 OS 进程只调用一次 `runServerProcess`，传入 `createBackend`、`extensions` 和 `timeoutMs`。可选 `authorize`、`maxEventsPerRequest`、`logger` 和 `channel` 见 [ServerProcessOptions](../packages/core/src/server/server-process-options.ts)。
+- 自定义 [RequestExecutor](../packages/core/src/shared/executor.ts) 须实现启动、执行、取消、关闭与健康快照。`execute` 必须在请求时限内结算，失败返回 `ok: false`；`execute` 和 `cancel` 均不得抛错。连接层对[执行器抛错或返回畸形结果](../packages/core/tests/portal/connection-layer.request.outcome.test.ts)的保护不能代替执行器履约。
+- [`spawnBunServer`](../packages/core/src/ipc/bun-spawn.ts) 只支持 Bun 子进程；使用裸命令名时，部署环境的 `PATH` 必须包含 Bun。
+- 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或[准备阶段](PROTOCOL.md#启动与恢复)执行；初始化失败时应用关闭已打开的后端。
+- `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由排空与 `backend.close()` 负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程以退出码 1 退出。该轮内关闭可能已发出 `closed`，也可能被截断；框架不保证抛错后的关闭完整，入口或父进程可能同时观察到 `closed` 与退出码 1。
+- `runServerProcess` 正常关闭时 resolve；启动失败、关闭前丢失父进程、IPC 断链或 [IPC 回调故障](PROTOCOL.md#ipc-handler-故障日志)时 reject。它不负责退出进程。[Server 入口](../examples/minimal/src/server.ts)等待结算，正常结束用退出码 0，捕获失败后设置 `process.exitCode = 1`。
+- 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
+- `stderrTailLines` 捕获并转发子进程 stderr 尾部，尾部只经 `SpawnedServer.stderrTail()` 与切换失败详情提供诊断，不参与退出确认；`exited` 与 `lastExit()` 只报告退出状态。每行只保留前 2000 个码点。转发尽力而为：Portal stderr 写失败只停止转发，不改变 Portal 的退出码与退出观测。
+- 捕获模式最多只有一个 Portal stderr 镜像 write/flush 在途；在途期间到达的 chunk 不排队，直接丢弃并累计到 `stderrMirrorStatus()` 的 `droppedChunks` / `droppedBytes`，但仍进入有界 tail。调用方可通过 `stderrMirrorStatus()` 的冻结快照查看 `state`、丢弃计数与可选的 `failure`；失败后状态保持 `failed`、停止转发，后续 chunk 继续计入丢弃量。镜像失败不影响 tail 捕获或 Portal 退出码。
+- 捕获模式下 Server 退出后有界等待 stderr 排空，宽限到期即停止读取并发起关闭管道读端，之后 `exited` 才 resolve。`stderrTail()` 每次返回冻结快照，`exited` resolve 后返回最终尾部且不再变化。读端可能晚于 `exited` 才关闭：宽限到期后、读端关闭前，后代进程写入 stderr 不报错，但内容既不转发也不记录；读端关闭后，继承该管道的后代进程再写 stderr 会得到 EPIPE，未忽略 SIGPIPE 的进程会被该信号终止。
+
+### 自定义传输
+
+实现 [`Transport`](../packages/core/src/transport/types.ts) 的 `start`、`stop`，可声明单帧 `sendTimeoutMs`（见[发送等待](#等待超时与底层发送)）。
+
+- 同一连接的回调必须使用同一个 `TransportConnection` 对象。`id` 在整个 `ConnectionLayer` 实例生命周期内唯一，断开后也不能复用。
+- 允许同连接并发 `send()`，写出失败时拒绝 Promise。出站缓冲必须有界，耗尽时显式失败并终止连接。
+- 将 `close(reason)` 的[语义原因](PROTOCOL.md#错误码语义)映射为传输动作。关闭生效或传输决定断开后不得再调用 `onMessage`。`onDisconnect` 可在 `close()` 内或之后上报实际断开原因。
+
+## 存储
+
+接口与能力字段见 [`StorageBackend` / `StorageCapabilities`](../packages/core/src/storage/types.ts)。后端必须显式声明全部能力字段，不支持的能力不得省略；判定标准如下：
+
+| 能力声明                   | 判定标准                                                                                    |
+| -------------------------- | ------------------------------------------------------------------------------------------- |
+| `transactions: 'full'`     | 同一事务内的多实体、多键写入可原子提交或整体回滚                                            |
+| `transactions: 'limited'`  | 仅保证单实体、单键原子性，不保证跨实体、跨键写入原子性                                      |
+| `transactions: 'none'`     | 无回滚，失败前已生效的写入保留                                                              |
+| `snapshotRead`             | `true` 表示事务内读取一致快照；`false` 不保证事务内重复读一致                               |
+| `uniqueConstraint`         | `true` 表示后端提供原子唯一约束，唯一性检查与写入不可分割；`false` 时框架不补足该保证       |
+| `concurrency`              | `single` 由后端串行化事务；`pooled` 允许多个事务并发，实际并行度仍受池容量限制              |
+| `maxTransactionDurationMs` | 有限正数以毫秒为单位，`Infinity` 表示后端不另设上限；用于收紧请求时限，不代表驱动能抢占执行 |
+
+现有后端差异（实现见 [SqliteBackend](../packages/storage-sqlite/src/sqlite-backend.ts)、[PostgresBackend](../packages/storage-postgres/src/postgres-backend.ts)）：
+
+| 后端       | transactions | concurrency | snapshotRead | uniqueConstraint | SQL 参数   |
+| ---------- | ------------ | ----------- | ------------ | ---------------- | ---------- |
+| SQLite     | full         | single      | true         | true             | `?`        |
+| PostgreSQL | full         | pooled      | false        | true             | `$1`、`$2` |
+
+- SQLite 默认使用内存库，文件库不创建父目录；`maxTransactionDurationMs` 默认为 `Infinity`，可设为正的有限数；业务唯一约束由应用建表声明。
+- PostgreSQL 不设置隔离级别，使用数据库会话默认值；`maxTransactionDurationMs` 声明为 `Infinity`，池的 `max` 限制事务并行度。
+- `PostgresBackend.open` 同步建池，连接留到首个查询；`PostgresBackend.connect({signal})` 等首个连接建立后返回，abort 时立即关池并以 `signal.reason` 拒绝，signal 只覆盖这次连接。SQLite 同步打开，无可中止的步骤，不接收 signal。
+- SQLite 的 `close()` 拒绝新入口并排空已准入事务，现有句柄在事务回调结束后失效；PostgreSQL 的 `close()` 同时拒绝现有句柄的后续读写。
+- [Server 启动](../packages/core/src/server/server-startup.ts)时校验五项声明并记录[能力降级告警](PROTOCOL.md#请求与存储日志)。
+- Extension 的 `requires` 通过 [unmetRequirements](../packages/core/src/storage/requirements.ts) 比较四项最低能力：`none < limited < full`、`single < pooled`，布尔项仅要求为 `true` 时才检查。不满足则跳过注册；若还声明了 `required: true`，整个 Server 启动失败。`maxTransactionDurationMs` 不参与此比较。`register` 自身抛错也会导致启动失败。
+- `transactions: 'none'` 时，`write` 或 `execute` 首次失败原样抛出后端错误；即使 Handler 捕获了错误，同请求的后续 `write` 和 `execute` 也会被拒绝，已生效的写入不撤销。`read` 和 `query` 仍可用，读失败不建立写屏障。任何请求终态后，所有入口都先报事务上下文已过期。`full` 和 `limited` 不启用此屏障。
+
+`StorageTransaction` 的入口按副作用选择，而非按是否返回行选择。`read` 和 `query` 只接受用 `mud-framework-core` 的 `read(sql)` 声明为无副作用的 `ReadStatement`。可能写入的语句（包括 DDL、带 `WITH` 的写入和有副作用的函数调用）使用 `write<T>` 取得返回行，无返回行时得到 `[]`；不需要结果时用 `execute`，返回 `void`。
+
+第三方后端须同时实现四个入口。`read(sql)` 只是调用方的类型声明，不检查 SQL。把写入声明成只读违反契约，框架不保证这类写入受屏障保护。迁移理由见 [ADR-0010](adr/0010-storage-transaction-read-write.md)。
+
+**独立运行**：在仓库根将下列代码保存为 `sqlite-example.ts`，执行 `bun run sqlite-example.ts`。每次打开新内存库，断言通过后输出 `id=1`，不写数据库文件。
+
+```ts
+import { deepStrictEqual } from 'node:assert';
+import { read } from 'mud-framework-core';
+import { SqliteBackend } from 'mud-framework-storage-sqlite';
+
+const backend = SqliteBackend.open();
+try {
+  await backend.transaction(async (tx) => {
+    await tx.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    const select = read('SELECT id FROM t');
+    deepStrictEqual(await tx.read<{ id: number }>(select), []);
+    const inserted = await tx.write<{ id: number }>(
+      'INSERT INTO t (id) VALUES (?) RETURNING id',
+      [1],
+    );
+    deepStrictEqual(inserted, [{ id: 1 }]);
+    deepStrictEqual(await tx.query<{ id: number }>(select), inserted);
+  });
+  console.log('id=1');
+} finally {
+  await backend.close();
+}
+```
+
+## Handler 与 Session
+
+- Handler 默认 `access: 'session'`；登录等入口声明 `access: 'public'`，需要绑定或解绑时另声明 `mayChangeSession: true`。
+- 检查顺序是 method、入口 Session、可选 `authorize(ctx, method, payload)`、存储事务、Handler；拒绝结果见 [错误码语义](PROTOCOL.md#错误码语义)。[AccessContext](../packages/core/src/server/dispatcher-context.ts) 提供请求身份、可选 `extension`、`signal` 与 `logger`，没有事务、事件或绑定操作。公开入口也经过授权，授权等待和等候事务槽均计入请求 deadline。
+- `ctx.bindSession(id)` 要求非空 ID，`ctx.unbindSession()` 无参数；每请求至多声明一次变更，仅成功且发起连接仍在、未因积压被请求断开时应用。Handler 返回后即使仍在提交也不能再用上下文读写、变更 Session 或发射事件。
+- 一个传输连接（Connection）至多持有一个 Session，也可未绑定。显式绑定可接管（takeover）路由，原持有连接（holder）仍连接但失去该身份。原 holder 的迟到解绑不解除新路由；重新绑定则可再次接管。已绑定 Session 的未结束请求屏障不随路由转移或断开而消失，等待结束后重新检查入口身份。
+- 请求按开始时的入口 Session 归属；无 Session 的首次 public 绑定请求不在目标 Session 的串行保证内，业务须保护登录共享状态。
+- Handler 通过 `ctx.storage` 的 `read` / `query` 读取、`write` / `execute` 写入（见[存储](#存储)），不自行开启事务；正常返回提交，异常、超时或取消时尝试回滚未进入 COMMIT 的事务，实际强度受后端能力限制。
+- 超时或取消会 abort `ctx.signal`，但不抢占 JavaScript Handler，也不撤销框架外副作用或已开始的 COMMIT。[迟到提交](PROTOCOL.md#请求与存储日志)不返回成功、Session 变更或事件。
+
+## 主动事件
+
+在 Handler 的 `ctx` 上调用，先写入请求缓冲，不立即发送：
+
+| API                                       | 目标                                                 |
+| ----------------------------------------- | ---------------------------------------------------- |
+| `ctx.emit(event, payload)`                | 当前请求的 Connection                                |
+| `ctx.emitToSession(id, event, payload)`   | 写出时该 Session 的当前 holder                       |
+| `ctx.emitToSessions(ids, event, payload)` | 列表中的各 Session，空列表为 no-op，重复 ID 重复投递 |
+
+- 事件名与 Session ID 非空。三种 API 共用 `maxEventsPerRequest`（正安全整数），超限抛出可捕获的普通错误。一次广播只算一条，不限制目标数和 payload 大小；部署前按实际扇出和负载[复测](../benchmarks/README.md#玩家级负载)。
+- 事件随成功结果交付。连接层先应用 Session 变更，再编码成功响应；编码成功且仍接收事件时，先将事件入队，再写响应。因同连接共用单写者，请求方的响应先于本请求的事件写出；其它目标不必等待该响应。同一次绑定后寻址该 Session 时已能找到新 holder。
+- 请求失败、超时、取消、回滚，或框架执行器在结算前遇到请求方断开时，丢弃本请求的全部事件。成功结算后请求方才断开，其余目标照常投递。关闭开始后才成功，或成功响应编码失败，也不投递事件。后者尝试回复 `INTERNAL_ERROR`，不回滚已提交的写入或已应用的 Session 变更。
+- 经 IPC 时 payload 须可序列化。带事件的结果发送失败，Server 丢弃整批事件并重发一次不带事件的结果。重发与替代错误响应也可能失败；只有[匹配当前尝试且未过期的合法结果](PROTOCOL.md#请求尝试凭据)才能确认，见[事件丢弃日志](PROTOCOL.md#事件丢弃日志)。
+- 自定义 `RequestExecutor` 通过成功分支的 `ExecutorOutcome.events` 交付事件；该字段畸形（含空数组）时整个结果按 `INTERNAL_ERROR` 处理，失败分支不读取事件。执行器须遵守取消：连接层不复核取消状态，若执行器无视取消仍返回成功，且响应能编码、连接层仍接收事件，事件照常投递。见 [another target receives / ignores the cancel / answers INTERNAL_ERROR](../packages/core/tests/portal/connection-layer.events.outcome.test.ts)。
+- 投递为 best-effort：目标缺失、连接关闭、编码或写出失败时记录并丢弃，不重试、不改变请求结果；重放可产生重复事件。
+- 同一 Session 的 Session 目标事件串行写出，排队期间 takeover 至多改投一次；同一 Connection 的 Connection 目标事件保持发射序，不同目标路径之间无发射序保证。
+- 每连接单写者串行写出结果与事件，优先处理请求，每完成一次请求工作就给待写事件一次写出机会；结果可越过待写事件，不能抢占已开始写出的帧，abort 也不提前释放该帧的串行位。部分拒绝响应不经单写者，规则见下节。
+
+## 容量、健康与部署
+
+- `maxConnections`、`maxQueuedPerConnection`、`maxPending`、`maxQueuedEvents`、`maxQueuedEventBytes` 和 `eventBacklogWarnBytes` 均为正整数。`maxConnections` 限制活跃连接数，满时以 `connection-limit` 请求关闭新连接；`maxQueuedPerConnection` 限制每连接等待的输入（含坏帧及尚在等 Session 屏障的输入），`maxPending` 限制整个 `IpcExecutor` 未确认请求数。见[输入拒绝顺序](PROTOCOL.md#客户端线格式)和[执行器准入](PROTOCOL.md#请求尝试凭据)。
+- `maxQueuedEvents` 与 `maxQueuedEventBytes` 分别约束每个 Connection 和每个 Session 事件缓冲的帧数与编码后字节数，不是进程总量上限。恰好装满允许，尝试超出任一上限就以 `event-backlog` 请求断开当时的 holder，没有 holder 则按目标缺失丢弃。积压断开不取消已开始的请求，尚未开始的请求与事件不再执行或写出。
+- 单连接输入队列满、关闭开始后新到输入的拒绝响应不经单写者，可并发 `send()`。每连接至多 64 个在途拒绝（[MAX_REFUSALS_IN_FLIGHT](../packages/core/src/portal/connection-admission.ts)）；满时不再写新的拒绝，首次以 `refusal-backlog` 请求断开，已有积压断开则只记丢弃。`eventBacklogWarnBytes` 只触发聚合告警，不改变投递。部署方按容器内存设置连接数、各队列预算与告警阈值。字段见[积压日志](PROTOCOL.md#积压日志)。
+
+### 等待超时与底层发送
+
+1. 连接层用 `eventSendTimeoutMs` 限制等待响应与事件写出的时间。显式值和连接层 `shutdownTimeoutMs` 均须在 `[1, 2^31−1]` 毫秒内。未指定时，[resolveSendTimeoutMs](../packages/core/src/portal/connection-layer-options.ts) 对有限且至少 1 ms 的 `Transport.sendTimeoutMs` 加 250 ms 并封顶，否则取 30 秒。
+2. 等待超时后调用方结束等待，记录发送失败；请求的 Session 终态屏障不延长到物理发送结束。[连接单写者](../packages/core/src/portal/connection-writer.ts)和[同 Session 事件](../packages/core/src/portal/session-event-queue.ts)共享额外一次等长恢复窗口。窗口内底层 `send()` 成功或失败即解除对应写出屏障；到期仍未结算，后续冲突响应写出失败、冲突事件丢弃，不能越过旧帧。直到实际结算才释放相应串行位和在写事件的帧数、字节数。队外拒绝不走恢复窗口，未结算仍占名额；断开、abort 或停止等待都不能证明写出已结束。见 [a bounded result write](../packages/core/tests/portal/connection-layer.reply.test.ts)、[takeover cannot overtake / a non-settling send](../packages/core/tests/portal/connection-layer.event-dispatch.test.ts)。
+3. [WsTransport](../packages/connector-ws/src/ws-transport-options.ts) 另以 `maxMessageBytes` 限制单帧、`maxQueuedFrames` / `maxQueuedBytes` 限制每连接出站容量，`maxQueuedBytes` 不得小于 `maxMessageBytes`；`idleTimeoutSeconds` 限制空闲时长。其 `sendTimeoutMs` 可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
+
+### 健康快照与部署
+
+- [`layer.health()`](../packages/core/src/portal/health.ts) 是无副作用的同步快照，不提供 HTTP 端点。`ready` 表示已启动且执行器就绪；已启动但执行器未就绪时 `health().state` 为 `degraded`。写者退出未确认而阻塞恢复时看 `health().executor.state` 的 `blocked`；执行器报告抛错或形状无效时为 `unknown`。快照不能替代请求准入或资源释放确认。
+- `health().eventBacklog` 的 `frames` / `bytes` 包含全部事件缓冲及在写帧，`connections` 只数非空 Connection 队列，`backlogDisconnects` 是事件积压断开的累计连接数，不含拒绝积压断开与关闭期丢弃。
+- core 与 `WsTransport` 不终止 TLS；不可信网络前由反向代理或其他传输实现终止 TLS，代理须转发 WebSocket Upgrade，后端明文监听与健康端点置于受保护网络；TLS 不替代认证与授权。
+
+## 运行与关闭
+
+### 请求时限与恢复
+
+- Portal 的 `IpcExecutor.timeoutMs` 是从执行器接纳请求开始的结算上限，接纳前的连接输入队列排队与 Session 屏障等待不计入，接纳后的缓冲与恢复等待计入；发往 Server 的剩余预算与后端事务时限只能收紧它，Server 的请求时限不应小于 Portal 的配置。两端 `timeoutMs` 均须为不超过 `2^31−1` 毫秒的有限正数。
+- Portal 配置、`ready` 声明和单请求覆盖值中的正子毫秒时限同样有效。只有定时器的唤醒延迟向上取整到整毫秒，结算时限与下发的剩余预算没有 1 毫秒下限。切换或恢复时仍从原接纳时刻计时；到期后不再投递，即使定时器尚未运行也不接纳结果及其事件。
+- [恢复](PROTOCOL.md#启动与恢复)时，`maxReplays`（非负整数，默认 3）限制单个未确认请求的重放次数，不限制进程重启次数。
+- 首次重启立即进行，之后从 `restartBackoffMs`（有限正数，默认 100 ms）开始[指数退避](../packages/core/src/portal/executor/restart-policy.ts)。上限 `maxRestartBackoffMs`（默认 5000 ms）不得低于起始值。
+- 稳定运行满 `stableResetMs` 才重置退避，收到 `ready` 不重置。[默认窗口](../packages/core/src/shared/budget.ts)为 `max(30_000, timeoutMs, maxRestartBackoffMs)`。显式窗口、退避上限和执行器的 `shutdownTimeoutMs` 均须为 `[1, 2^31−1]` 毫秒内的整数。自定义窗口须由调用方保证不短于请求时限和退避上限。
+- `IpcExecutor` 的 `startTimeoutMs` 默认为 `max(10_000, restartBackoffMs × 10)`，无论显式设置还是按默认值计算，都须为不超过 `2^31−1` 毫秒的有限正数。见[执行器选项](../packages/core/src/portal/executor/ipc-executor-options.ts)、[构造时校验](../packages/core/src/portal/executor/ipc-executor.ts)和[边界用例](../packages/core/tests/portal/executor/ipc-executor.options.test.ts)。
+
+### 业务版本切换
+
+版本入口由 `spawn` 选择，已就绪执行器的 `executor.switchTo({spawn})` 用于[业务版本切换](PROTOCOL.md#版本切换)，不协商框架版本。未受理的调用以普通 `Error` 拒绝；已受理后失败用 [isServerSwitchError](../packages/core/src/portal/executor/switch-failure.ts) 识别结构化错误。
+
+- `ServerSwitchError.details` 给出失败阶段 `stage`、旧进程是否仍在服务 `previousServing`、是否回滚 `rolledBack`、新进程是否已提升 `promoted` 和关闭是否接管 `closeAborted`。
+- `details.pendingExits` 统计结算时执行器跟踪的所有退出未确认进程，包括仍在服务的旧 Server 和未激活的替换进程。即使 `previousServing: true`，计数也可能非零，不能据此判断可立即重试。
+- `details.stderrTail` 取自 `SpawnedServer.stderrTail()`，未实现该访问器的自定义 spawn 不带尾部。切换主动终止的进程（等待 `prepared` 或 `ready` 超时、`close()` 接管）在 details 中给出终止时已捕获的行，不承诺包含尚未由换行、EOF 或排空终结的部分行（partial）。切换等待比排空宽限多出的 250 ms 是工程调度余量，不保证任意调度下尾部无丢失；等待预算耗尽时可冻结当时的快照。
+
+### 停止与故障
+
+- `layer.stop()` 停止接收新输入，丢弃待写事件并有界排空请求。已排队的请求仍可在预算内执行，等候 Session 屏障的请求可被关闭拒绝；排空后未取出的请求丢弃，不执行、不回执。见[关闭日志](PROTOCOL.md#关闭日志)。
+- 确认旧写者退出要观察进程退出，不能只看 [`closed` 消息](PROTOCOL.md#关闭)。
+- 执行器关闭、传输关闭依次执行，前一步失败不跳过后一步；单项失败直接传播，两项都失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误。之后的 `stop()` 复用关闭操作，按该次等待的结果报告失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。见 [failed start bounds transport cleanup](../packages/core/tests/portal/connection-layer.lifecycle.test.ts) 和 [preserves both close failures](../packages/core/tests/portal/connection-layer.shutdown.test.ts)。
+- Portal 崩溃会丢失内存中的未确认输入。Server 检测到父进程丢失后尝试排空并关闭后端。
+- 启动中收到 `shutdown` 按消息的 `timeoutMs` 收尾；断链、父进程丢失、IPC 回调故障或启动失败时，清理限时 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts)。到期不再等 `register` 或 `createBackend`；迟到的后端在返回后关闭，失败见[关闭日志](PROTOCOL.md#关闭日志)。入口 Promise 结算不代表后端已关闭。
+
+### 外部停止预算
+
+进程管理器要给 `layer.stop()` 的请求排空、执行器关闭、传输停止三段等待留出余量。以毫秒计：
+
+- `C` 为 `ConnectionLayerOptions.shutdownTimeoutMs`，`E` 为 `RequestExecutor.closeBudgetMs`。外部预算应大于 `C + max(C, E + S) + C`；未声明 `E` 时应大于 `3 × C`。`S` 为 [EXECUTOR_CLOSE_SLACK_MS](../packages/core/src/portal/connection-layer-options.ts)。[中段实际等待](../packages/core/src/portal/connection-layer.ts)封顶 `2^31−1` 毫秒。
+- `IpcExecutor` 的 [E](../packages/core/src/shared/budget.ts) 为 `3 × I + SHUTDOWN_ACK_SLACK_MS + 4 × EXIT_WAIT_TIMEOUT_MS`，其中 `I` 是执行器自己的 `shutdownTimeoutMs`。见 [at the timer ceiling / gives the executor at least its declared close budget](../packages/core/tests/portal/connection-layer.shutdown.test.ts)。

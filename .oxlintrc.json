@@ -1,0 +1,140 @@
+{
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "plugins": [
+    "eslint",
+    "oxc",
+    "typescript",
+    "unicorn",
+    "promise",
+    "import",
+    "node"
+  ],
+  "rules": {
+    "prefer-array-find": "error",
+    "typescript/no-deprecated": "error",
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/related-getter-setter-pairs": "error",
+    "typescript/no-mixed-enums": "error",
+    "typescript/only-throw-error": "error",
+    "typescript/prefer-includes": "error",
+    "typescript/prefer-nullish-coalescing": "error",
+    "typescript/return-await": "error",
+    "typescript/restrict-plus-operands": "error",
+    "typescript/prefer-promise-reject-errors": "error",
+    "typescript/use-unknown-in-catch-callback-variable": "error",
+    "typescript/prefer-readonly": "error",
+    "typescript/prefer-find": "error",
+    "typescript/prefer-regexp-exec": "error",
+    "typescript/prefer-return-this-type": "error",
+    "typescript/prefer-reduce-type-parameter": "error",
+    "typescript/no-unnecessary-qualifier": "error",
+    "typescript/no-unsafe-call": "error",
+    "eslint/eqeqeq": "error",
+    "eslint/no-return-assign": "error",
+    "eslint/no-useless-call": "error",
+    "unicorn/prefer-node-protocol": "error",
+    "unicorn/no-typeof-undefined": "error",
+    "oxc/no-accumulating-spread": "error",
+    "oxc/no-map-spread": "error",
+    "unicorn/prefer-array-flat-map": "error",
+    "unicorn/prefer-set-has": "error",
+    "eslint/prefer-object-has-own": "error",
+    "unicorn/prefer-at": "error",
+    "unicorn/no-unnecessary-array-splice-count": "error",
+    "unicorn/explicit-length-check": "error",
+    "unicorn/prefer-string-replace-all": "error",
+    "eslint/no-useless-return": "error",
+    "unicorn/consistent-existence-index-check": "error",
+    "eslint/object-shorthand": "error",
+    "eslint/prefer-exponentiation-operator": "error",
+    "typescript/no-inferrable-types": "error",
+    "typescript/prefer-for-of": "error",
+    "unicorn/prefer-spread": "error",
+    "typescript/prefer-optional-chain": "error",
+    "eslint/no-useless-assignment": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-return": "error",
+    "unicorn/no-process-exit": "error",
+    "eslint/no-console": "error",
+    "eslint/no-await-in-loop": "error"
+  },
+  "options": {
+    "typeAware": true,
+    "reportUnusedDisableDirectives": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["tests/**", "**/*.test.ts"],
+      "rules": {
+        "eslint/no-console": "off",
+        "eslint/no-await-in-loop": "off",
+        "typescript/no-unsafe-type-assertion": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-argument": "off",
+        "typescript/no-unsafe-call": "off",
+        "typescript/no-unsafe-return": "off",
+        "typescript/prefer-readonly": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/*/tests/support/**",
+        "packages/*/tests/fixtures/**",
+        "packages/test-support/src/**"
+      ],
+      "rules": {
+        "eslint/no-console": "off",
+        "eslint/no-await-in-loop": "off",
+        "typescript/no-unsafe-type-assertion": "off"
+      }
+    },
+    {
+      "files": ["examples/**", "benchmarks/**"],
+      "rules": {
+        "eslint/no-console": "off"
+      }
+    },
+    {
+      "files": ["packages/*/src/**/*.ts", "examples/*/src/**/*.ts"],
+      "rules": {
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "regex": "(^|/)tests(/|$)",
+                "message": "生产代码不得依赖 tests/ 下的用例、助手或夹具"
+              },
+              {
+                "regex": "^(bun:test|mud-framework-test-support)(/|$)|(^|/)test-support(/|$)",
+                "message": "生产代码不得依赖 bun:test 或共享测试包"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/test-support/src/**"],
+      "rules": {
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "regex": "(^|/)tests(/|$)",
+                "message": "共享测试包不得反向依赖具体套件"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "ignorePatterns": ["node_modules"]
+}

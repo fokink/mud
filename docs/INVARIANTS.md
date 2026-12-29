@@ -1,0 +1,53 @@
+# INVARIANTS
+
+产品承诺，违反任一条即为 bug；编号只增不改，删除的编号不回收。条文后的[查证入口](#查证入口)列出实现与可在测试文件中搜索的用例名片段。线字段和诊断见[协议](PROTOCOL.md)，配置与使用前提见[装配](INTEGRATION.md)。
+
+- **INV-001 进程解耦**：业务进程可独立重启而不关闭连接层持有的客户端连接。
+- **INV-002 唯一写者**：业务进程是存储的唯一写者，连接层不写存储，旧写者退出未被观测时不得激活或重启新写者。
+- **INV-003 连接顺序**：同一 Connection 的框架非终态请求按接收顺序串行处理，成功请求在事务提交后才进入成功终态。
+- **INV-004 Session 屏障**：同一已绑定 Session 的框架非终态请求串行处理，其终态屏障不因 holder 接管或连接断开而丢失。
+- **INV-005 跨连接并发**：不同 Connection 在框架调度层并发处理，存储并行度受后端声明的 concurrency 能力约束。
+- **INV-006 请求事务**：同一请求的存储调用共享一个事务上下文，提交与回滚强度不超过后端声明的事务能力。
+- **INV-007 终态失效**：请求 deadline 从 executor 接纳开始计时，接纳前的连接输入队列排队与 Session 屏障等待不计入；超时即进入终态，任一终态后的事务上下文拒绝后续读写。
+- **INV-008 输入有界**：连接输入队列与 Portal 未确认缓冲均有容量上限，满时显式拒绝新请求并记录，不静默丢弃；连接输入队列满时的拒绝，在该连接在途拒绝写出已达上限时不写出响应，仍记录。
+- **INV-009 能力如实**：框架不假设后端具备未声明的存储能力。
+- **INV-010 能力准入**：后端不满足 Extension 最低存储能力时拒绝注册该 Extension，其中 required 的 Extension 被拒绝时整个业务进程拒绝启动。
+- **INV-011 重放语义**：恢复采用有界重试，可能重复执行，但不保证至少执行一次，业务自行保证幂等。
+- **INV-012 崩溃恢复**：业务进程崩溃后连接层保留连接，并在恢复就绪后按原顺序重放仍在 deadline 与重放额度内的未确认输入。任一侧在关闭开始前发生 IPC handler 同步抛错，使该代 Server 失效并进入同一恢复规则，不污染 Portal 进程退出码；Server 关闭中的 handler 故障只记录，不覆盖原关闭结局。
+- **INV-013 结构化日志**：框架日志使用稳定字段名的结构化记录。
+- **INV-014 错误码稳定**：框架错误码可枚举，已有错误码不得复用表达新语义。
+- **INV-015 传输独立**：框架核心不包含具体传输实现，也不 import 具体传输包。
+- **INV-016 存储独立**：框架核心只定义存储接口与能力声明，不包含后端实现，也不 import 具体后端包。
+- **INV-017 单连接事务**：声明 `concurrency: single` 的后端在内部串行化事务，同一时刻至多开启一个事务。
+- **INV-018 事件有界**：连接层每处事件缓冲均有帧数与编码后字节数上限，溢出时以 `event-backlog` 请求传输断开当前 holder 并记录，无 holder 时按目标缺失丢弃并记录，且不改变请求终态。
+- **INV-019 拒绝有界**：连接层不经请求队列写出的拒绝响应在每连接上有在途数量上限，已达上限时新的拒绝不写出并记录；连接层尚未以积压原因请求断开该连接时，以 `refusal-backlog` 请求传输断开该连接，且不改变已开始请求的终态。
+
+## 查证入口
+
+### 进程、确认与恢复
+
+- **INV-001**：[ServerSupervisor.onServerLost](../packages/core/src/portal/executor/server-supervisor.ts) 处理失效世代，不重建连接层。真实双进程用例 [a crash on the first execution](../tests/integration/two-process.recovery.test.ts) 检查原请求恢复成功。
+- **INV-002**：[startAndServe](../packages/core/src/server/server-activation.ts) 与 [VersionSwitchPhases.activateReplacement](../packages/core/src/portal/executor/version-switch.phases.ts) 分隔准备与开库。见 [answers hello with prepared](../packages/core/tests/server/server-process.activation.prepare.test.ts)、[waits for the old process to exit](../packages/core/tests/portal/executor/version-switch.ordering.test.ts) 和 [does not restart the previous version](../packages/core/tests/portal/executor/version-switch.rollback.test.ts)。[关闭确认](PROTOCOL.md#关闭)不能解除写者屏障。
+- **INV-011**：[DeliveryLedger.deliver](../packages/core/src/portal/executor/delivery-ledger.ts) 判定是否重放；[restarts after a crash](../packages/core/tests/portal/executor/ipc-executor.replay.test.ts) 核两项 ID 与计数，`gives up with FRAMEWORK_REPLAY_EXHAUSTED` 核上限。[尝试号](PROTOCOL.md#请求尝试凭据)不提供业务去重。
+- **INV-012**：[PendingBuffer.undelivered](../packages/core/src/portal/executor/ipc-pending.ts) 与 [createInbox](../packages/core/src/ipc/channel.ts) 分别管理重投与通道消费。见 [orders a replay before a request queued](../packages/core/tests/portal/executor/ipc-executor.replay.test.ts)、[fault keeps the writer barrier](../packages/core/tests/portal/executor/ipc-executor.handler-fault.test.ts) 和真实进程 [fault retires the generation / a handler fault after shutdown starts](../tests/integration/ipc-handler-fault.test.ts)。
+
+### 调度、事务与能力
+
+- **INV-003**：[ConnectionWriter.submit](../packages/core/src/portal/connection-writer.ts) 与 [Dispatcher.dispatch](../packages/core/src/server/dispatcher.ts)；见 [processes requests on one connection strictly in order](../packages/core/tests/portal/connection-layer.request.outcome.test.ts) 和 [times out when a synchronous COMMIT](../packages/core/tests/server/dispatcher.timeout.test.ts)。
+- **INV-004**：[SessionRouter.run / track](../packages/core/src/portal/session-router.ts) 跟踪未结束的请求而非仅跟踪路由。见 [successive takeovers / disconnecting an intermediate holder](../packages/core/tests/portal/connection-layer.session.takeover.test.ts) 和 [a bounded result write releases the Session terminal barrier](../packages/core/tests/portal/connection-layer.reply.test.ts)。
+- **INV-005**：[onMessage](../packages/core/src/portal/connection-request.ts) 按连接调度；见 [processes requests on different connections concurrently](../packages/core/tests/portal/connection-layer.request.outcome.test.ts)、[runs two transactions concurrently](../packages/storage-postgres/tests/postgres-backend.test.ts) 与 INV-017。
+- **INV-006**：[Dispatcher.dispatch](../packages/core/src/server/dispatcher.ts) 建立请求事务，[guard](../packages/core/src/server/dispatcher-scope.ts) 保护四个入口。见 [rejects both write methods but permits reads](../packages/core/tests/server/dispatcher.transaction.test.ts) 和 [preserves earlier rows](../tests/integration/dispatcher-transaction.test.ts)；[读写分类](INTEGRATION.md#存储)由调用方负责。
+- **INV-007**：[PendingBuffer.add](../packages/core/src/portal/executor/ipc-pending.ts) 开始计时，[DeliveryLedger.acceptResult](../packages/core/src/portal/executor/delivery-ledger.ts) 复核截止点。见 [sends and enforces / recovery from](../packages/core/tests/portal/executor/ipc-executor.clock.test.ts)、[expiry takes precedence](../packages/core/tests/server/dispatcher.timeout.test.ts)、[reports expiry before the failed-write marker](../packages/core/tests/server/dispatcher.transaction.test.ts)。
+- **INV-009**：[checkBackendCapabilities / checkWireCapabilities](../packages/core/src/storage/capabilities.ts) 校验声明，不替后端兑现能力。见 [both entries reach the expected verdict](../packages/core/tests/storage/capabilities.test.ts) 与 [four weak dimensions](../packages/core/tests/server/server-process.degradation.test.ts)。
+- **INV-010**：[unmetRequirements](../packages/core/src/storage/requirements.ts) 与 [registerExtensions](../packages/core/src/server/server-startup.ts)；见 [skips an extension / a required extension](../packages/core/tests/server/server-process.extension.test.ts) 和[真实进程同场景](../tests/integration/two-process.extension.test.ts)。
+- **INV-017**：[SqliteBackend.transaction](../packages/storage-sqlite/src/sqlite-backend.ts) 在后端内排队；[SQLite 套件](../packages/storage-sqlite/tests/sqlite-backend.test.ts) 运行 [concurrency must match its declaration](../packages/test-support/src/storage-contract.ts)，检查回调等待期间不交错、并发峰值为一。
+
+### 容量、诊断与包边界
+
+- **INV-008**：[refuseQueue](../packages/core/src/portal/connection-admission.ts) 与 [IpcExecutor.refuseQueueFull](../packages/core/src/portal/executor/ipc-executor.ts)；见 [malformed frames consume the same bounded backlog](../packages/core/tests/portal/connection-layer.queue.test.ts) 和 [reports a full buffer ahead of a duplicate](../packages/core/tests/portal/executor/ipc-executor.handshake.test.ts)。
+- **INV-013**：[JsonLogger](../packages/core/src/logging/json-logger.ts) 与 [requestLogFields](../packages/core/src/shared/identity.ts)；见 [one line of valid JSON](../packages/core/tests/logging/json-logger.test.ts)、[keeps a newly bound session distinct](../packages/core/tests/server/request-runner.result.test.ts) 及[诊断字段](PROTOCOL.md#请求与存储日志)。
+- **INV-014**：[WIRE_CODES / describeFailure](../packages/core/src/shared/wire-codes.ts)；[matches the wire code snapshot / degrades an ordinary Error](../packages/core/tests/shared/wire-codes.test.ts) 检查集合和透传边界，逐码行为见[错误码语义](PROTOCOL.md#错误码语义)。
+- **INV-015**：[Transport](../packages/core/src/transport/types.ts) 由 [ConnectionLayerOptions](../packages/core/src/portal/connection-layer-options.ts) 注入。[core package boundary](../tests/architecture/core-boundary.test.ts) 检查包依赖、公开入口、模块导入及常见的内嵌传输与后端实现。
+- **INV-016**：[StorageBackend](../packages/core/src/storage/types.ts) 由 [createBackend](../packages/core/src/server/server-startup.ts) 注入。与 INV-015 共用 [core package boundary](../tests/architecture/core-boundary.test.ts) 专测。
+- **INV-018**：[ConnectionWriter.enqueue](../packages/core/src/portal/connection-writer.ts) 与 [enqueueSessionEvent](../packages/core/src/portal/session-event-queue.ts) 各自设限。见 [closes the connection / closes the Session holder / no holder](../packages/core/tests/portal/connection-layer.events.backlog.test.ts) 及 [a timed-out event remains charged](../packages/core/tests/portal/connection-layer.event-dispatch.test.ts)。
+- **INV-019**：[writeRefusal / refuseOverBound](../packages/core/src/portal/connection-admission.ts)；见 [only settled refusal sends free capacity / already closing for an event backlog](../packages/core/tests/portal/connection-layer.queue.test.ts)。[发送等待超时](INTEGRATION.md#容量健康与部署)不等于底层写出结束。

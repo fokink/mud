@@ -1,0 +1,409 @@
+import type { ServerEvent } from '../shared/events.ts';
+import { messageOf } from '../shared/validation.ts';
+import type { ConnectionState } from './connection-state.ts';
+import type { EventBacklog } from './event-backlog.ts';
+import type { EncodedEvent, EventDeliveryHost } from './event-frame.ts';
+import {
+  closedReason,
+  warnDropped,
+  watchQueuedWrite,
+  writeEventFrame,
+} from './event-frame.ts';
+import type { EventOutcome } from './event-write.ts';
+import { EventWrite } from './event-write.ts';
+import type {
+  SessionEventQueue,
+  SessionQueuedEvent,
+} from './session-queue-state.ts';
+import { createSessionQueue } from './session-queue-state.ts';
+
+/**
+ * Serial delivery for one Session: its pending queue, the pump that holds the
+ * Session's slot, and the takeover redelivery a moved holder earns. A Session
+ * outlives the connection that holds it, so this ordering lives above any one
+ * connection queue.
+ */
+
+/**
+ * A Session-addressed event may chase one takeover. A second change before the
+ * redelivery runs means the Session moved again mid-handoff; chasing it further
+ * would let two connections hand the event back and forth, so it is dropped.
+ */
+const MAX_SESSION_REDELIVERIES = 1;
+
+/**
+ * True when this in-hand frame was released by a connection queue for a
+ * takeover redelivery and no buffer holds it now.
+ *
+ * This is the only state that needs shutdown's attention, and it is why the
+ * predicate is narrow. The pump shifts a frame out of the Session queue before
+ * delivering it, so the Session queue already stopped counting it; from
+ * `queueEvent` until the write settles, the connection queue counts it. A
+ * `'moved'` settle is the connection queue releasing it without writing it and
+ * without re-queueing it, leaving a frame that no buffer reports.
+ *
+ * Every other outcome is still accounted for by a connection (including a
+ * timed-out raw send), finished, or dropped. Counting it again here would
+ * report one frame twice.
+ */
+function isUnaccountedInHand(frame: SessionQueuedEvent): boolean {
+  return frame.write?.settledAs === 'moved';
+}
+
+function discardPending(queue: SessionEventQueue, backlog: EventBacklog): void {
+  for (const entry of queue.entries) {
+    backlog.sessionFrameRemoved(entry.bytes);
+    entry.done();
+  }
+  queue.entries.length = 0;
+  queue.bytes = 0;
+}
+
+/**
+ * Discards every frame still waiting in a Session's own queue at shutdown, plus
+ * the one frame the pump holds while it is in no buffer at all.
+ *
+ * The in-hand frame is the gap this closes: the pump shifts a frame out of the
+ * Session queue before delivering it, so the Session queue stops counting it,
+ * and a takeover that settles the attempt as `'moved'` releases it from the
+ * connection queue without queueing it anywhere else. At that instant no queue
+ * can report it, yet it was accepted and never written. Counting it here keeps
+ * shutdown from dropping it silently, and `isUnaccountedInHand` keeps it out of
+ * the totals whenever a connection queue still holds it, so one frame is
+ * reported once.
+ *
+ * Frames already handed to a connection queue that still holds them belong to
+ * that queue and are discarded there. Resolving `done` keeps the promise
+ * returned when the event was accepted from hanging.
+ */
+export function discardSessionQueues(
+  queues: Map<string, SessionEventQueue>,
+  backlog: EventBacklog,
+): { readonly frames: number; readonly bytes: number } {
+  let frames = 0;
+  let bytes = 0;
+  for (const queue of queues.values()) {
+    frames += queue.entries.length;
+    bytes += queue.bytes;
+    discardPending(queue, backlog);
+    const inHand = queue.inHand;
+    if (inHand !== undefined && isUnaccountedInHand(inHand)) {
+      frames += 1;
+      bytes += inHand.bytes;
+    }
+    queue.inHand = undefined;
+  }
+  queues.clear();
+  return { frames, bytes };
+}
+
+/**
+ * Queues a Session-addressed event behind the previous one for the same
+ * Session. Two events for one Session are processed one at a time and in
+ * arrival order; the later one waits until the earlier finished writing or was
+ * dropped. Without this, a takeover would let a later event overtake an
+ * earlier one still waiting on the old holder's connection queue, and the new
+ * holder would receive them out of order.
+ */
+export function enqueueSessionEvent(
+  host: EventDeliveryHost,
+  sessionId: string,
+  event: ServerEvent,
+  encoded: EncodedEvent,
+): Promise<void> {
+  const existing = host.sessionQueues.get(sessionId);
+  const queuedEvents = existing?.entries.length ?? 0;
+  const queuedEventBytes = existing?.bytes ?? 0;
+  if (
+    queuedEvents >= host.maxQueuedEvents ||
+    queuedEventBytes + encoded.bytes > host.maxQueuedEventBytes
+  ) {
+    // The Session queue is full, so the Session's current holder is the
+    // connection to disconnect. Without a holder there is no
+    // connection to close, and the event is a target-missing drop.
+    const holder = holderState(host, sessionId, event);
+    if (holder !== undefined) {
+      const closing = host.closeForBacklog(holder, {
+        buffer: 'session',
+        queuedEvents,
+        queuedEventBytes,
+        maxQueuedEvents: host.maxQueuedEvents,
+        maxQueuedEventBytes: host.maxQueuedEventBytes,
+        eventId: event.eventId,
+        event: event.event,
+        sessionId,
+      });
+      if (!closing) {
+        warnDropped(
+          host,
+          event,
+          { targetKind: 'session', sessionId },
+          closedReason(holder),
+        );
+      }
+    }
+    return Promise.resolve();
+  }
+  const queue = existing ?? createSessionQueue(sessionId);
+  if (existing === undefined) {
+    host.sessionQueues.set(sessionId, queue);
+  }
+  const { promise, resolve } = Promise.withResolvers<void>();
+  queue.entries.push({
+    event,
+    frame: encoded.frame,
+    bytes: encoded.bytes,
+    done: resolve,
+    write: undefined,
+  });
+  queue.bytes += encoded.bytes;
+  host.backlog.sessionFrameAdded(encoded.bytes);
+  startSessionPump(host, queue);
+  return promise;
+}
+
+/**
+ * Starts the Session's serial queue. Called synchronously on the first hop so
+ * an event emitted later in the same turn (for another Session, or a pinned
+ * connection) cannot overtake it on a shared connection queue.
+ */
+function startSessionPump(
+  host: EventDeliveryHost,
+  queue: SessionEventQueue,
+): void {
+  if (queue.pumping) {
+    return;
+  }
+  queue.pumping = true;
+  // `pumpSession` reports and contains its own failures. This last line of
+  // defence only keeps a failure in that handler itself (a logger that throws,
+  // say) out of the process's unhandled-rejection path; `pumpSession`'s own
+  // `finally` still releases the Session's serial slot and the queue entry.
+  void pumpSession(host, queue).catch(() => undefined);
+}
+
+async function pumpSession(
+  host: EventDeliveryHost,
+  queue: SessionEventQueue,
+): Promise<void> {
+  try {
+    while (queue.entries.length > 0) {
+      if (!host.acceptingEvents()) {
+        return;
+      }
+      const entry = queue.entries.shift();
+      if (entry === undefined) {
+        break;
+      }
+      // A shifted frame is no longer charged to the Session queue. Keep the
+      // entry visible to shutdown across a handoff, even between holders.
+      queue.inHand = entry;
+      try {
+        queue.bytes -= entry.bytes;
+        host.backlog.sessionFrameRemoved(entry.bytes);
+        if (queue.blocked) {
+          // The grace window elapsed without proof that the old holder is
+          // finished. Fail this best-effort delivery instead of waiting forever.
+          warnDropped(
+            host,
+            entry.event,
+            { targetKind: 'session', sessionId: queue.sessionId },
+            'a previous session write has not settled',
+          );
+          continue;
+        }
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the serial slot must be held until this frame settles
+        await deliverSessionEntry(host, queue.sessionId, entry);
+      } finally {
+        queue.inHand = undefined;
+        entry.done();
+      }
+      const outcome = entry.write?.settledAs;
+      if (typeof outcome === 'object') {
+        queue.blocked = true;
+        const { sessionQueues } = host;
+        void outcome.settled.then(() => {
+          queue.blocked = false;
+          removeIdleQueue(sessionQueues, queue);
+          return undefined;
+        });
+        // oxlint-disable-next-line eslint/no-await-in-loop -- give the old holder one bounded chance to finish before dropping successors
+        await outcome.grace;
+      }
+    }
+  } catch (error) {
+    // Nothing in the delivery path is expected to throw: `deliverSessionEntry`
+    // maps every outcome and `EventWrite.run` consumes a write failure. If one
+    // escapes, the Session's serial slot is the only thing that must not stay
+    // held with promises unresolved, so the queue is discarded rather than
+    // retried — events are best-effort.
+    host.logger.error(
+      {
+        code: 'EVENT_DELIVERY_FAILED',
+        sessionId: queue.sessionId,
+        reason: messageOf(error),
+      },
+      'session event pump stopped unexpectedly',
+    );
+    discardPending(queue, host.backlog);
+  } finally {
+    queue.pumping = false;
+    removeIdleQueue(host.sessionQueues, queue);
+  }
+}
+
+function removeIdleQueue(
+  queues: Map<string, SessionEventQueue>,
+  queue: SessionEventQueue,
+): void {
+  if (
+    !queue.pumping &&
+    !queue.blocked &&
+    queue.entries.length === 0 &&
+    queues.get(queue.sessionId) === queue
+  ) {
+    queues.delete(queue.sessionId);
+  }
+}
+
+/**
+ * Delivers one Session event while holding that Session's serial slot, and
+ * reports when the slot may be released. The holder is resolved twice: once to
+ * pick the connection queue, again inside that queue right before the write,
+ * because a takeover may land while the event waits. A moved holder earns one
+ * redelivery (the existing bound); a second change is dropped.
+ */
+async function deliverSessionEntry(
+  host: EventDeliveryHost,
+  sessionId: string,
+  entry: SessionQueuedEvent,
+): Promise<void> {
+  const { event } = entry;
+  let redeliveries = 0;
+  while (true) {
+    if (!host.acceptingEvents()) {
+      return;
+    }
+    const holder = holderState(host, sessionId, event);
+    if (holder === undefined) {
+      return;
+    }
+    // oxlint-disable-next-line eslint/no-await-in-loop -- a redelivery must observe the previous attempt before re-resolving the holder
+    const outcome = await deliverToHolder(host, sessionId, holder, entry);
+    if (outcome !== 'moved') {
+      // A timed-out attempt leaves its fence on the in-hand write. Only a
+      // holder change BEFORE starting a send ever permits redelivery.
+      return;
+    }
+    if (redeliveries >= MAX_SESSION_REDELIVERIES) {
+      warnDropped(
+        host,
+        event,
+        { targetKind: 'session', sessionId },
+        'the session holder changed again while redelivering',
+      );
+      return;
+    }
+    redeliveries += 1;
+  }
+}
+
+/**
+ * Joins the current holder's event queue and reports what its turn observed.
+ *
+ * Delivery has two phases, and only the first is cancellable:
+ *
+ * - **queued**: the frame has not started writing. A disconnect aborts it,
+ *   the event is dropped, and the Session's serial slot is released at once —
+ *   waiting for a queue whose connection is gone could block it forever.
+ * - **writing**: an abort no longer releases the slot. A send timeout ends
+ *   this attempt but returns its fence to the pump. A failure here stays a
+ *   transport failure, not a drop.
+ */
+function deliverToHolder(
+  host: EventDeliveryHost,
+  sessionId: string,
+  queuedFor: ConnectionState,
+  inHand: SessionQueuedEvent,
+): Promise<EventOutcome> | 'dropped' {
+  const { event, frame, bytes } = inHand;
+  const write = new EventWrite(bytes, () => {
+    const current = holderState(host, sessionId, event);
+    if (current === undefined) {
+      return 'dropped';
+    }
+    if (current !== queuedFor) {
+      return 'moved';
+    }
+    return writeEventFrame(host, current, event, frame);
+  });
+  // Recorded before queueing: shutdown may run between the queue call and this
+  // frame's turn, and it needs to know whether a connection queue holds it.
+  inHand.write = write;
+  const queued = host.queueEvent(queuedFor, write);
+  if (!queued.accepted) {
+    const closing = host.closeForBacklog(queuedFor, {
+      buffer: 'connection',
+      queuedEvents: queued.queuedEvents,
+      queuedEventBytes: queued.queuedEventBytes,
+      maxQueuedEvents: host.maxQueuedEvents,
+      maxQueuedEventBytes: host.maxQueuedEventBytes,
+      eventId: event.eventId,
+      event: event.event,
+      sessionId,
+    });
+    if (!closing) {
+      warnDropped(
+        host,
+        event,
+        {
+          targetKind: 'session',
+          sessionId,
+          connectionId: queuedFor.connection.id,
+        },
+        closedReason(queuedFor),
+      );
+    }
+    return 'dropped';
+  }
+  return watchQueuedWrite(host, queuedFor, write, event, {
+    targetKind: 'session',
+    sessionId,
+  });
+}
+
+/** The tracked connection holding `sessionId`, or a logged drop. */
+function holderState(
+  host: EventDeliveryHost,
+  sessionId: string,
+  event: ServerEvent,
+): ConnectionState | undefined {
+  const connectionId = host.router.connectionOf(sessionId);
+  if (connectionId === undefined) {
+    warnDropped(
+      host,
+      event,
+      { targetKind: 'session', sessionId },
+      'no connection holds the session',
+    );
+    return undefined;
+  }
+  const state = host.connections.get(connectionId);
+  if (state === undefined) {
+    // No path in this layer reaches this: a route is only created for a
+    // connection that is in the table (`connection-request.ts` checks it before
+    // binding), and every removal either releases the route in the same
+    // synchronous turn (`onDisconnect`) or clears both tables together
+    // (`doStop`). Kept as a drop rather than an assertion because the two maps
+    // are separate objects, and a future refactor that opens a window should
+    // fail one event, not the process.
+    warnDropped(
+      host,
+      event,
+      { targetKind: 'session', sessionId, connectionId },
+      'the session holder is not tracked',
+    );
+    return undefined;
+  }
+  return state;
+}

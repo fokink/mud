@@ -1,0 +1,39 @@
+# CONTRIBUTING
+
+## 开发环境
+
+开发和验证使用 [.bun-version](../.bun-version) 指定的 Bun 版本。[package.json](../package.json) 的 `engines.bun` 声明最低版本，`@types/bun` 固定类型版本。以下命令均在仓库根目录执行。
+
+1. 运行 `bun install` 安装依赖。
+2. 运行 `git config --get core.hooksPath`，确认输出为 `.githooks`。若安装时使用了 `--ignore-scripts`，需手动运行 `git config core.hooksPath .githooks`。多个工作树可能共享配置，修改前先确认不会覆盖他人的设置。
+
+### PostgreSQL 测试库
+
+[PostgreSQL 后端测试](../packages/storage-postgres/tests/postgres-backend.test.ts)需要专用的 PostgreSQL 14+ 测试库。会话默认隔离级别须为 `READ COMMITTED`，测试账号须能创建和删除测试表、终止自身连接。不要使用业务库。
+
+将 `MUD_TEST_POSTGRES_URL` 设为测试库地址，或写入仓库根目录的 `.env.test` 供 Bun 测试自动加载。不要提交真实配置或开启 `sh -x`、`set -x`，以免泄露地址和凭据。
+
+## 开发与测试
+
+开发约定见 [AGENTS.md](../AGENTS.md)。改动对外契约前核对[产品承诺](INVARIANTS.md)；涉及线格式、握手或协议语义时，同时核对[协议](PROTOCOL.md)。core 不预留兼容别名或双路径。
+
+### 测试目录
+
+- `packages/<包>/src/` 只放包实现。测试可以引用实现，生产代码不得反向依赖测试目录、`bun:test` 或 `mud-framework-test-support`。
+- 包内用例放在同级 `tests/`，按 `src/` 的模块层级组织。`*.test.ts` 由 Bun 运行；`*.typecheck.ts` 只由类型检查验证。示例在各自的 `tests/` 下放用例，基准用例放在 `benchmarks/tests/`。
+- `tests/support/` 放当前套件复用的辅助函数和装配逻辑；`tests/fixtures/` 放测试替身、数据和子进程入口。需要显式启动的夹具不要命名为 `*.test.ts`，避免 Bun 自动执行。跨包通用助手放在 [test-support](../packages/test-support/src/index.ts)。
+- 仓库级架构检查放在 [tests/architecture](../tests/architecture/)，跨包行为放在 [tests/integration](../tests/integration/)。框架核心测试不依赖真实数据库或网络；涉及真实实现的测试放在后端包、传输包或仓库级集成测试中。
+
+开发时可按需运行 `bun run test:unit` 或 `bun run test:integration`。单独验证一个包可运行 `bun test ./packages/storage-sqlite/tests`（以 SQLite 为例）。
+
+### 本地门禁
+
+提交前运行 `sh scripts/ci.sh --skip-install`，依次检查格式、lint、类型和测试。[pre-commit](../.githooks/pre-commit) 也会运行[同一脚本](../scripts/ci.sh)。单独运行 `bun run test` 不能代替完整门禁。
+
+[CI](../.github/workflows/ci.yml) 必跑 PostgreSQL 测试。本地若跳过，需配置测试库后重跑，或核对同一提交的 CI 结果。
+
+## 提交与 PR
+
+提交和 PR 标题采用 Conventional Commits 格式 `<type>(<scope>): <中文主题>`，`scope` 可省略。允许的类型和长度见[标题检查脚本](../scripts/check-title.sh)。破坏公共 API、线格式、接口签名或能力字段兼容性的变更，在类型或作用域后加 `!`，不得混入 `docs` 提交。
+
+按 [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md) 说明改动目的与结果、实际验证和未跑项、回退方式与影响范围。如有对应 issue，可用 `Closes #123` 或 `Refs #123` 关联。CI 未通过不合并。

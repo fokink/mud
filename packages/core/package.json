@@ -1,0 +1,15 @@
+{
+  "name": "mud-framework-core",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Core of the MUD framework: storage and transport contracts, dispatcher, codec and connection layer",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "devDependencies": {
+    "mud-framework-test-support": "workspace:*"
+  }
+}

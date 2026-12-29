@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+first_line=$(head -n 1 "$1")
+
+case "$first_line" in
+  "Merge "* | "Revert "* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+esac
+
+exec sh scripts/check-title.sh "$first_line"

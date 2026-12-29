@@ -1,0 +1,27 @@
+# dependencies
+node_modules/
+
+# logs
+logs/
+*.log
+
+# local data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+examples/minimal/data/
+examples/game-slice/data/
+benchmarks/.load-data/
+
+# environment
+.env
+.env.*
+
+# build and test output
+dist/
+coverage/
+*.tsbuildinfo
+
+# tooling
+.DS_Store
