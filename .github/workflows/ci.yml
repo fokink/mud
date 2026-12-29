@@ -17,20 +17,13 @@ jobs:
     name: format / lint / typecheck / test
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_DB: mud_test
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - "127.0.0.1:5432:5432"
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d mud_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres createuser "$USER"
+          sudo -u postgres createdb --owner="$USER" mud_test
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,5 +39,5 @@ jobs:
 
       - name: Run gates
         env:
-          MUD_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/mud_test
+          MUD_TEST_POSTGRES_URL: postgres:///mud_test?host=/var/run/postgresql
         run: scripts/ci.sh --skip-install
