@@ -1,0 +1,182 @@
+import { describe, expect, test } from 'bun:test';
+
+import {
+  openClient,
+  parseFrame,
+  tempDatabase,
+  withDeadline,
+} from 'mud-framework-test-support';
+
+import { startVotePortal } from './support/no-room-vote.ts';
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const EVENT_TIMEOUT_MS = 10_000;
+const SWITCH_TIMEOUT_MS = 20_000;
+
+interface FrameReader {
+  next(): Promise<Record<string, unknown>>;
+}
+
+function frameReader(socket: WebSocket): FrameReader {
+  const buffered: (string | Uint8Array)[] = [];
+  const waiters: ((frame: string | Uint8Array) => void)[] = [];
+  socket.addEventListener('message', (event: MessageEvent) => {
+    const data: unknown = event.data;
+    if (typeof data !== 'string' && !(data instanceof Uint8Array)) return;
+    const waiter = waiters.shift();
+    if (waiter === undefined) buffered.push(data);
+    else waiter(data);
+  });
+  return {
+    next: async () => {
+      const queued = buffered.shift();
+      if (queued !== undefined) return parseFrame(queued);
+      return parseFrame(
+        await new Promise<string | Uint8Array>((resolve) => {
+          waiters.push(resolve);
+        }),
+      );
+    },
+  };
+}
+
+async function nextWithin(
+  reader: FrameReader,
+  description: string,
+): Promise<Record<string, unknown>> {
+  return withDeadline(reader.next(), EVENT_TIMEOUT_MS, description);
+}
+
+async function join(
+  socket: WebSocket,
+  reader: FrameReader,
+  id: string,
+): Promise<Record<string, unknown>> {
+  socket.send(JSON.stringify({ id, method: 'vote.join' }));
+  return withDeadline(reader.next(), REQUEST_TIMEOUT_MS, `${id} response`);
+}
+
+describe('no-room vote across a real Portal and Server switch', () => {
+  test('keeps both anonymous sockets, accumulates one SQLite total, and broadcasts one event id', async () => {
+    const database = tempDatabase({ prefix: 'mud-no-room-vote-' });
+    let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+    let alice: WebSocket | undefined;
+    let bob: WebSocket | undefined;
+    let failure: unknown;
+    try {
+      portal = await startVotePortal(database.path);
+      alice = await openClient(portal.url, { timeoutMs: REQUEST_TIMEOUT_MS });
+      bob = await openClient(portal.url, { timeoutMs: REQUEST_TIMEOUT_MS });
+      const aliceFrames = frameReader(alice);
+      const bobFrames = frameReader(bob);
+
+      const aliceJoin = await join(alice, aliceFrames, 'alice-join');
+      const bobJoin = await join(bob, bobFrames, 'bob-join');
+      expect(aliceJoin).toMatchObject({
+        id: 'alice-join',
+        ok: true,
+        result: { sessionId: expect.any(String) },
+      });
+      expect(bobJoin).toMatchObject({
+        id: 'bob-join',
+        ok: true,
+        result: { sessionId: expect.any(String) },
+      });
+
+      alice.send(
+        JSON.stringify({
+          id: 'alice-submit',
+          method: 'vote.submit',
+          payload: { value: 3 },
+        }),
+      );
+      const aliceFirstResponse = await nextWithin(
+        aliceFrames,
+        'A first vote response',
+      );
+      const aliceFirstEvent = await nextWithin(
+        aliceFrames,
+        'A first vote event',
+      );
+      const bobFirstEvent = await nextWithin(bobFrames, 'B first vote event');
+      expect(aliceFirstResponse).toEqual({
+        id: 'alice-submit',
+        ok: true,
+        result: { version: 'v1', count: 1, total: 3 },
+      });
+      expect(aliceFirstEvent).toMatchObject({
+        kind: 'event',
+        event: 'vote.total',
+        payload: { version: 'v1', count: 1, total: 3 },
+      });
+      expect(bobFirstEvent).toMatchObject({
+        kind: 'event',
+        event: 'vote.total',
+        payload: { version: 'v1', count: 1, total: 3 },
+      });
+
+      const switchResponse = await withDeadline(
+        fetch(portal.controlUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ version: 'v2' }),
+        }),
+        SWITCH_TIMEOUT_MS,
+        'Server switch to v2',
+      );
+      expect(switchResponse.status).toBe(200);
+      expect(await switchResponse.json()).toEqual({
+        ok: true,
+        version: 'v2',
+      });
+      expect(alice.readyState).toBe(WebSocket.OPEN);
+      expect(bob.readyState).toBe(WebSocket.OPEN);
+
+      bob.send(
+        JSON.stringify({
+          id: 'bob-submit',
+          method: 'vote.submit',
+          payload: { value: 5 },
+        }),
+      );
+      // Reading B's frames in this order is the wire-level proof that the
+      // originating connection gets its response before its event.
+      const bobSecondResponse = await nextWithin(
+        bobFrames,
+        'B second vote response',
+      );
+      const bobSecondEvent = await nextWithin(bobFrames, 'B second vote event');
+      const aliceSecondEvent = await nextWithin(
+        aliceFrames,
+        'A second vote event',
+      );
+      expect(bobSecondResponse).toEqual({
+        id: 'bob-submit',
+        ok: true,
+        result: { version: 'v2', count: 2, total: 8 },
+      });
+      expect(bobSecondEvent).toMatchObject({
+        kind: 'event',
+        event: 'vote.total',
+        payload: { version: 'v2', count: 2, total: 8 },
+      });
+      expect(aliceSecondEvent).toMatchObject({
+        kind: 'event',
+        event: 'vote.total',
+        payload: { version: 'v2', count: 2, total: 8 },
+      });
+      expect(bobSecondEvent.eventId).toEqual(aliceSecondEvent.eventId);
+      expect(typeof bobSecondEvent.eventId).toBe('string');
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      alice?.close();
+      bob?.close();
+      await portal?.stop().catch((error: unknown) => {
+        if (failure === undefined) throw error;
+      });
+      database.remove();
+    }
+  }, 120_000);
+});
