@@ -77,7 +77,7 @@ export class Dispatcher {
   private readonly handlers = new Map<string, HandlerEntry>();
   private readonly inFlight = new Map<string, Admission>();
   private sealed = false;
-  private conflict?: Error;
+  private conflict?: string;
 
   constructor(options: DispatcherOptions & WorkLimits) {
     this.execution = new ServerExecution(options);
@@ -91,11 +91,10 @@ export class Dispatcher {
     }
     const previous = this.handlers.get(name);
     if (previous !== undefined) {
-      // An extension catching its own error must not silently change startup policy.
-      this.conflict ??= new Error(
-        `duplicate method "${name}": extension "${previous.extension ?? '<unowned>'}" conflicts with "${options?.extension ?? '<unowned>'}"`,
-      );
-      throw this.conflict;
+      // Do not share a mutable Error with a hook that can catch and rewrite it.
+      const conflict = `duplicate method "${name}": extension "${previous.extension ?? '<unowned>'}" conflicts with "${options?.extension ?? '<unowned>'}"`;
+      this.conflict ??= conflict;
+      throw new Error(conflict);
     }
     const access = options?.access;
     if (access !== undefined && access !== 'public' && access !== 'session') {
@@ -122,7 +121,7 @@ export class Dispatcher {
 
   seal(): void {
     this.sealed = true;
-    if (this.conflict) throw this.conflict;
+    if (this.conflict) throw new Error(this.conflict);
   }
 
   extensionOf(method: string): string | undefined {

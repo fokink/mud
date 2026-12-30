@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isPromise } from 'node:util/types';
 
 import { createJsonLogger } from '../logging/json-logger.ts';
 import { safeLogger } from '../logging/safe-logger.ts';
@@ -102,11 +103,20 @@ interface ExecutionPlan<T> extends WorkOptions {
 }
 
 class WorkInterruption extends Error {
-  constructor(
-    readonly code: 'WORK_TIMEOUT' | 'WORK_CANCELLED',
-    reason: string,
-  ) {
+  readonly #code: 'WORK_TIMEOUT' | 'WORK_CANCELLED';
+
+  constructor(code: 'WORK_TIMEOUT' | 'WORK_CANCELLED', reason: string) {
     super(reason);
+    this.#code = code;
+  }
+
+  get code() {
+    return this.#code;
+  }
+
+  static is(value: unknown): value is WorkInterruption {
+    // A private brand check never asks an external throw for its prototype.
+    return typeof value === 'object' && value !== null && #code in value;
   }
 }
 
@@ -198,8 +208,7 @@ export class ServerExecution {
         ? { workId, ok: true }
         : { workId, ok: true, events };
     } catch (error) {
-      const code =
-        error instanceof WorkInterruption ? error.code : 'WORK_FAILED';
+      const code = WorkInterruption.is(error) ? error.code : 'WORK_FAILED';
       const reason = messageOf(error);
       if (code === 'WORK_FAILED') logger.error({ code, reason }, 'work failed');
       return { workId, ok: false, code, reason };
@@ -235,12 +244,15 @@ export class ServerExecution {
             logger,
           });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // A dependent signal dispatches its own event, so stopImmediatePropagation
+    // on the caller's signal cannot strand a queued or idle handler.
+    const cancellation = signal && AbortSignal.any([signal]);
     const externalCancel = () => interrupt(false, signal?.reason);
     const finish = () => {
       entry.cancel = undefined;
       scope.active = false;
       if (timer !== undefined) clearTimeout(timer);
-      signal?.removeEventListener('abort', externalCancel);
+      cancellation?.removeEventListener('abort', externalCancel);
     };
     const interrupt = (timeout: boolean, reason: unknown) => {
       if (entry.cancel === undefined) return;
@@ -272,7 +284,9 @@ export class ServerExecution {
       }
     };
     const expired = (): boolean => {
-      if (performance.now() >= deadline) interrupt(true, 'timeout');
+      // An earlier abort listener can re-enter the context before ours runs.
+      if (signal?.aborted) externalCancel();
+      else if (performance.now() >= deadline) interrupt(true, 'timeout');
       return controller.signal.aborted;
     };
     const scope: StorageScope = { active: true, writeFailed: false, expired };
@@ -317,9 +331,12 @@ export class ServerExecution {
               scope,
               buffer,
             );
-            const handler = Promise.resolve(invoked);
-            scope.handler = handler;
-            return await handler;
+            // Promise.resolve can still be assimilating a settled subclass.
+            // Plain thenables have no observable settlement; like sync returns
+            // they cannot retain authority after the callback returns.
+            if (isPromise(invoked)) scope.handler = invoked;
+            else scope.active = false;
+            return await invoked;
           } finally {
             // The handle ends before COMMIT. A synchronous handler may have
             // crossed the deadline without yielding to the timer.
@@ -354,7 +371,7 @@ export class ServerExecution {
     entry.cancel = (reason) => interrupt(false, reason);
     if (signal?.aborted) externalCancel();
     else {
-      signal?.addEventListener('abort', externalCancel, { once: true });
+      cancellation?.addEventListener('abort', externalCancel, { once: true });
       arm();
     }
     void perform();

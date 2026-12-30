@@ -1,6 +1,8 @@
 # ADR-0011: 客户端请求与 Server 内部工作共用执行机制
 
-**状态：已采纳，待实施。** 补充 [ADR-0007](0007-two-phase-activation.md) 的写者交接与 [ADR-0008](0008-server-events.md) 的事件交付。下文以 `d3dea64` 为基线，决定和主动变更描述目标行为，不代表现有接口已支持。
+**状态：已采纳，分阶段实施中。** 补充 [ADR-0007](0007-two-phase-activation.md) 的写者交接与 [ADR-0008](0008-server-events.md) 的事件交付。下文以 `d3dea64` 为决策基线，描述完整目标。
+
+已实现 Server 侧的注册与资源管理、请求和内部工作共用执行机制、实际收尾诊断及工作事件批次限额。当前[内部工作入口](../INTEGRATION.md#server-内部工作)仅由 Server 运行时持有；扩展的自主运行许可、触发源、通知 IPC、Portal 接收额度与跨世代交付尚未实施。`ready` 不授予自主运行许可。
 
 ## 背景
 
@@ -48,15 +50,15 @@ Server 统一持有后端和扩展资源。两个入口按来源赋予不同能�
 ### 注册与资源所有权
 
 - [扩展注册](../../packages/core/src/server/server-startup.ts)与[方法表](../../packages/core/src/server/dispatcher.ts)：为避免装配顺序悄悄替换处理器和访问规则，注册同名方法将导致启动失败，并报告方法名和冲突双方的扩展归属。由装配方选择实现。每个扩展的注册结束或中止即撤销其注册权限，留存的注册器不能再改表。
-- [启动清理](../../packages/core/src/server/server-startup.ts)与[运行期关闭](../../packages/core/src/server/server-shutdown.ts)：为避免扩展仍在使用后端时提前关库，不再经 `DispatcherExecutor.close()` 逐层转发关闭操作。Server 先停止接纳新工作并停用触发源，等待实际收尾，再按取得资源的逆序释放扩展资源，最后关库。初始化失败或中断也清理已取得的资源，单项失败不跳过其余项。各步骤共用本次关闭的截止点，不按扩展数量延长等待；预算耗尽后记录残留、尽力清理，不声称资源已释放。
+- [启动清理](../../packages/core/src/server/server-startup.ts)与[运行期关闭](../../packages/core/src/server/server-shutdown.ts)：为避免扩展仍在使用后端时提前关库，由 [ServerResources](../../packages/core/src/server/server-resources.ts) 统一管理资源。Server 先停止接纳新工作并停用触发源，等待实际收尾，再按取得资源的逆序释放扩展资源，最后关库。初始化失败或中断也清理已取得的资源，单项失败不跳过其余项。各步骤共用本次关闭的截止点，不按扩展数量延长等待；预算耗尽后记录残留、尽力清理，不声称资源已释放。
 
 ### 终态、排空与诊断
 
 [请求执行](../../packages/core/src/server/request-runner.ts)的包装 Promise 可能先于回调和事务结束。为避免延迟超时或提前销毁资源，对外终态仍立即使上下文失效，按原规则释放请求屏障；Server 另行追踪回调退出和事务提交或回滚完成。取消不能抢占 JavaScript 或撤回已开始的 COMMIT；迟到提交须诊断，不补发成功结果、Session 变更或事件。
 
-[关闭日志](../PROTOCOL.md#关闭日志)现有两种口径：`server shutting down` 的 `pendingRequests` 统计尚未结算的请求包装 Promise，`SHUTDOWN_DRAIN_TIMEOUT` 的 `pendingRequests` 和 `requestIds` 只统计仍占准入位的尝试。两者都可能在 Handler 尚未退出时显示零个请求。
+调整前，[关闭日志](../PROTOCOL.md#关闭日志)有两种口径：`server shutting down` 的 `pendingRequests` 统计尚未结算的请求包装 Promise，`SHUTDOWN_DRAIN_TIMEOUT` 的 `pendingRequests` 和 `requestIds` 只统计仍占准入位的尝试。两者都可能在 Handler 尚未退出时显示零个请求。
 
-目标是让诊断反映实际占用资源的工作。关闭开始、`SHUTDOWN_DRAIN_TIMEOUT` 和 `STORAGE_CLOSE_TIMEOUT` 中的 `pendingRequests` 将统一统计尚未实际收尾的请求尝试，包括已取消或超时但未退出的工作；有 `requestIds` 时按同一集合列出，允许重复。内部工作按独立标识另列数量和明细，不混入 `pendingRequests`。`SHUTDOWN_DRAIN_TIMEOUT` 仍表示排空等待超预算，不是关库失败或进程退出确认。
+为反映实际占用资源的工作，关闭开始、`SHUTDOWN_DRAIN_TIMEOUT` 和运行期 `STORAGE_CLOSE_TIMEOUT` 中的 `pendingRequests` 统一统计尚未实际收尾的请求尝试，包括已取消或超时但未退出的工作；有 `requestIds` 时按同一集合列出，允许重复。内部工作按独立标识另列数量和明细，不混入 `pendingRequests`。`SHUTDOWN_DRAIN_TIMEOUT` 仍表示排空等待超预算，不是关库失败或进程退出确认。
 
 ### 接管、热切换与停服
 

@@ -15,6 +15,7 @@ import {
 } from '../../src/server/server-startup.ts';
 import { createInMemoryChannelPair } from '../fixtures/in-memory-channel.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
+import { callbackCompletion } from '../support/dispatcher.ts';
 import {
   parseLine,
   received,
@@ -188,6 +189,62 @@ describe('ServerStartup', () => {
     expect(
       test1.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
     ).toHaveLength(1);
+  });
+
+  test.each(['subclass', 'thenable'] as const)(
+    'createBackend returning a pending %s cannot add a disposer after settlement',
+    async (kind) => {
+      const created = callbackCompletion<MemoryStorageBackend>(kind);
+      const entered = Promise.withResolvers<() => void>();
+      let disposed = 0;
+      const startup = new ServerStartup(
+        harness().deps({
+          createBackend({ onDispose }) {
+            entered.resolve(() =>
+              onDispose(() => {
+                disposed += 1;
+              }),
+            );
+            return created.promise;
+          },
+        }),
+      );
+      const ready = startup.run();
+      const register = await entered.promise;
+      if (kind === 'subclass') register();
+      else expect(register).toThrow(/closed.*createBackend.*resource/);
+      created.resolve(new MemoryStorageBackend());
+      try {
+        expect(register).toThrow(/closed.*createBackend.*resource/);
+        await ready;
+      } finally {
+        await startup.resources.close(1000);
+      }
+      expect(disposed).toBe(kind === 'subclass' ? 1 : 0);
+    },
+  );
+
+  test('a stop during option validation cannot open storage after cleanup', async () => {
+    const h = harness();
+    let created = false;
+    const deps = h.deps({
+      createBackend: () => {
+        created = true;
+        return new MemoryStorageBackend();
+      },
+    });
+    const startup = new ServerStartup(deps);
+    Object.defineProperty(deps.options, 'timeoutMs', {
+      get() {
+        startup.release('shutdown', 'stopped during validation');
+        void startup.resources.close(1000);
+        return 1000;
+      },
+    });
+    expect((await rejectionOf(startup.run())).message).toContain('released');
+    await startup.resources.close(1000);
+    expect(created).toBe(false);
+    expect(h.logs()).toEqual([]);
   });
 
   test('throws ServerStartupError when the backend cannot be created', async () => {

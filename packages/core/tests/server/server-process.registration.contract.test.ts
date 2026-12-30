@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { rejectionOf } from 'mud-framework-test-support';
 
 import type { ExtensionRegistrar } from '../../src/index.ts';
+import { callbackCompletion } from '../support/dispatcher.ts';
 import {
   echoRegistration,
   messageTypes,
@@ -33,6 +34,42 @@ describe('runServerProcess registration', () => {
                   /echo.*original.*replacement/,
                 );
               else replaceEcho(registrar);
+            },
+          },
+        ],
+      });
+      const failure = await startupFailure(harness.done);
+      expect(failure.reason).toMatch(/echo.*original.*replacement/);
+      expect(messageTypes(harness.messages)).toEqual(['prepared']);
+      expect(
+        harness.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
+      ).toMatchObject([{ reason: failure.reason }]);
+    },
+  );
+
+  test.each(['replacement', 'later'] as const)(
+    'a duplicate method remains diagnosable when the %s extension throws another error',
+    async (failing) => {
+      const harness = startRequestServer({
+        extensions: [
+          { name: 'original', register: echoRegistration },
+          {
+            name: 'replacement',
+            register(registrar) {
+              try {
+                replaceEcho(registrar);
+              } catch (error) {
+                if (failing === 'replacement')
+                  throw new Error('hook failed', { cause: error });
+                if (error instanceof Error)
+                  error.message = 'conflict swallowed';
+              }
+            },
+          },
+          {
+            name: 'later',
+            register() {
+              throw new Error('later hook failed');
             },
           },
         ],
@@ -95,43 +132,46 @@ describe('runServerProcess registration', () => {
     }
   });
 
-  test('an earlier promise reaction cannot register after the async hook settled', async () => {
-    const completion = Promise.withResolvers<void>();
-    const observed: unknown[] = [];
-    const h = startRequestServer({
-      extensions: [
-        {
-          name: 'async',
-          register(registrar, ctx) {
-            void completion.promise.then(() => {
-              for (const late of [
-                () => replaceEcho(registrar),
-                () => ctx.onDispose(() => undefined),
-              ]) {
-                try {
-                  late();
-                } catch (error) {
-                  observed.push(error);
+  test.each(['native', 'subclass', 'thenable'] as const)(
+    'an earlier promise reaction cannot register after the async hook settled (%s)',
+    async (kind) => {
+      const completion = callbackCompletion(kind);
+      const observed: unknown[] = [];
+      const h = startRequestServer({
+        extensions: [
+          {
+            name: 'async',
+            register(registrar, ctx) {
+              void completion.promise.then(() => {
+                for (const late of [
+                  () => replaceEcho(registrar),
+                  () => ctx.onDispose(() => undefined),
+                ]) {
+                  try {
+                    late();
+                  } catch (error) {
+                    observed.push(error);
+                  }
                 }
-              }
-              return undefined;
-            });
-            completion.resolve();
-            return completion.promise;
+                return undefined;
+              });
+              completion.resolve();
+              return completion.promise;
+            },
           },
-        },
-      ],
-    });
-    try {
-      await h.ready;
-      expect(observed).toMatchObject([
-        { message: expect.stringMatching(/closed.*async.*echo/) },
-        { message: expect.stringMatching(/closed.*async.*resource/) },
-      ]);
-    } finally {
-      await h.stop();
-    }
-  });
+        ],
+      });
+      try {
+        await h.ready;
+        expect(observed).toMatchObject([
+          { message: expect.stringMatching(/closed.*async.*echo/) },
+          { message: expect.stringMatching(/closed.*async.*resource/) },
+        ]);
+      } finally {
+        await h.stop();
+      }
+    },
+  );
 
   test('aborting registration revokes it even inside the startup abort listener', async () => {
     const saved = Promise.withResolvers<ExtensionRegistrar>();

@@ -3,6 +3,7 @@ import type { Logger } from '../logging/types.ts';
 import { elapsedMs } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
 import type { RequestRunner } from './request-runner.ts';
+import type { ServerResources } from './server-resources.ts';
 import type { Runtime, ServerStartup } from './server-startup.ts';
 
 /**
@@ -61,6 +62,7 @@ export class ServerShutdown {
   }
 
   begin(target: CloseTarget, message: ShutdownMessage): void {
+    resourcesOf(target).markStopping();
     this.deps.markShuttingDown();
     // Stop accepting before draining, so the drain below has a closed set of
     // requests and nothing new can enter the backend.
@@ -103,8 +105,10 @@ export class ServerShutdown {
   }
 
   drainAndClose(target: CloseTarget, limitMs: number): Promise<void> {
-    const owner = 'startup' in target ? target.startup : target.runtime;
-    return owner.resources.close(limitMs);
+    return resourcesOf(target).close(
+      limitMs,
+      'runner' in target ? 'runtime' : 'startup',
+    );
   }
 
   async abort(target: CloseTarget, reason: string): Promise<void> {
@@ -135,6 +139,10 @@ export class ServerShutdown {
     this.deps.closeChannel('aborting', 'abort');
     this.deps.rejectCompletion(reason);
   }
+}
+
+export function resourcesOf(target: CloseTarget): ServerResources {
+  return ('startup' in target ? target.startup : target.runtime).resources;
 }
 
 export function runnerOf(target: CloseTarget): RequestRunner | undefined {

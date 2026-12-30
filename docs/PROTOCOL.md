@@ -70,7 +70,7 @@ Portal、Server 与自定义对端须同版升级或回滚。发送、校验、�
 1. Portal spawn Server，发送 `{type: 'hello'}`。
 2. Server 返回 `{type: 'prepared', pid}`；此时不打开存储、不注册 Extension、不执行 Handler。
 3. Portal 在写者屏障允许时发送 `{type: 'activate'}`。
-4. Server 初始化后端、校验能力并注册 Extension。重名方法拒绝启动，记录 error `SERVER_STARTUP_FAILED`，`reason` 含方法名和双方扩展名。每个注册器仅在所属钩子运行期间有效，详见[注册契约](INTEGRATION.md#扩展注册与资源)。封印注册表、安装请求处理器后返回 `{type: 'ready', pid, capabilities}`。
+4. Server 初始化后端、校验能力并注册 Extension。重名方法拒绝启动，记录 error `SERVER_STARTUP_FAILED`，`reason` 含首次冲突的方法名和双方扩展名；即使扩展捕获冲突后改抛其他错误或后续扩展失败，仍优先报告该冲突。每个注册器仅在所属钩子运行期间有效，详见[注册契约](INTEGRATION.md#扩展注册与资源)。封印注册表、安装请求处理器后返回 `{type: 'ready', pid, capabilities}`。
 5. Portal 收到 `ready` 后才投递请求；初次启动时也在此后开始接受连接。
 
 初次 `IpcExecutor.start()` 的总等待受 `startTimeoutMs` 限制，重试不延长总时限；自动恢复的每一代分别受同值握手时限约束。重复或不合阶段的屏障消息不推进握手，退役世代的握手消息不改变当前世代状态。`generation` 区分进程世代，不代替结果的尝试匹配。
@@ -197,7 +197,7 @@ Server 下列日志为 error。停收、排空、逆序清理、关库共享截�
 - `SHUTDOWN_DRAIN_TIMEOUT`：`code`、`timeoutMs` 和未收尾快照。排空超预算，不代表后端关闭失败。
 - `EXTENSION_DISPOSE_FAILED` / `EXTENSION_DISPOSE_TIMEOUT`：`code`、`extension`，另带失败的 `reason` 或该项开始时剩余的 `timeoutMs`；后端工厂登记的附属资源以 `createBackend` 标识。失败或超时后继续调用其余清理函数，剩余时间可以为 0。
 - `STORAGE_CLOSE_FAILED`：`code`、`reason`，等待期间后端关闭失败。
-- `STORAGE_CLOSE_TIMEOUT`：`code`、`timeoutMs`（发起关闭后剩余等待时间），只在 Server 已安装请求处理器时附未收尾快照。
+- `STORAGE_CLOSE_TIMEOUT`：`code`、`timeoutMs`（发起关闭后剩余等待时间），只在 Server 已安装请求处理器时附未收尾快照。未开库或创建失败时没有后端可关，不记此码。
 - `STORAGE_CREATE_TIMEOUT`：`code`、`timeoutMs`。启动中被停止，预算耗尽而 `createBackend` 仍未返回；所建后端在返回后关闭。
 - `STORAGE_LATE_CLOSE_FAILED`：`code`、`reason`；记录 `STORAGE_CREATE_TIMEOUT` 之后，`createBackend` 才返回的后端关闭失败时记录。此时关闭流程已经结束，所以不用流程内的 `STORAGE_CLOSE_FAILED`，一次关闭流程只报告一种存储结局。
 - `IPC_CLOSE_FAILED`：`code`、`stage`、`reason`；关闭 IPC 抛错时记录，`stage` 为 `shutdown`（有序关闭）、`abort`（父进程丢失或 IPC handler 故障后的中止）或 `startup`（启动失败的清理）。Portal 已关闭的链路不再关闭。

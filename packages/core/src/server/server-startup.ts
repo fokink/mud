@@ -153,15 +153,20 @@ export class ServerStartup {
       };
       // Every Extension is checked against the backend and
       // registered before Portal can deliver anything.
-      skippedExtensions = await registerExtensions(
-        options.extensions,
-        dispatcher,
-        checked.capabilities,
-        logger,
-        this.stop.signal,
-        this.resources,
-      );
-      dispatcher.seal();
+      try {
+        skippedExtensions = await registerExtensions(
+          options.extensions,
+          dispatcher,
+          checked.capabilities,
+          logger,
+          this.stop.signal,
+          this.resources,
+        );
+      } finally {
+        // A recorded conflict takes precedence even if a hook replaced the
+        // original error or a later extension failed for another reason.
+        dispatcher.seal();
+      }
     } catch (error) {
       throw this.failure(error);
     }

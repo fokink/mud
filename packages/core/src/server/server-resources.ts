@@ -1,3 +1,5 @@
+import { isPromise } from 'node:util/types';
+
 import type { Logger } from '../logging/types.ts';
 import { settleWithin, type SettleResult } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
@@ -36,6 +38,8 @@ class CloseBudget {
   }
 }
 
+type ClosePhase = 'startup' | 'runtime';
+
 interface Cleanup {
   readonly extension: string;
   readonly dispose: () => void | Promise<void>;
@@ -51,7 +55,7 @@ export class ServerResources {
   private creating?: Promise<StorageBackend>;
   private createdAt?: number;
   private creatingAtStop = false;
-  private startedAt?: number;
+  private stopStartedAt?: number;
   private closing?: Promise<void>;
 
   constructor(private readonly logger: Logger) {}
@@ -69,7 +73,7 @@ export class ServerResources {
       if (
         !open ||
         signal.aborted ||
-        this.stopping.signal.aborted ||
+        this.stopStartedAt !== undefined ||
         (completion && Bun.peek.status(completion) !== 'pending')
       ) {
         const detail = method === undefined ? 'resource' : `method "${method}"`;
@@ -91,10 +95,12 @@ export class ServerResources {
     return {
       context,
       assertOpen,
-      track<T>(result: T | Promise<T>): Promise<T> {
-        const promise = Promise.resolve(result);
-        completion = promise;
-        return promise;
+      track<T>(result: T): T {
+        // Track the original promise, not a wrapper awaiting its `then`.
+        // An opaque thenable grants no authority beyond synchronous return.
+        if (isPromise(result)) completion = result;
+        else open = false;
+        return result;
       },
       revoke: () => {
         completion = undefined;
@@ -109,6 +115,10 @@ export class ServerResources {
     ) => StorageBackend | Promise<StorageBackend>,
     signal: AbortSignal,
   ): Promise<StorageBackend> {
+    // Reading startup options can itself trigger a stop before the acquisition.
+    if (signal.aborted || this.stopStartedAt !== undefined) {
+      throw new Error('cannot open storage while the server is stopping');
+    }
     // A hook may synchronously trigger shutdown. Publish the pending acquisition first.
     const pending = Promise.withResolvers<StorageBackend>();
     this.creating = pending.promise;
@@ -126,31 +136,26 @@ export class ServerResources {
   }
 
   markStopping(): number {
-    if (this.startedAt !== undefined) return this.startedAt;
+    if (this.stopStartedAt !== undefined) return this.stopStartedAt;
     this.execution?.stop();
-    this.startedAt = performance.now();
+    this.stopStartedAt = performance.now();
     this.creatingAtStop =
       this.creating !== undefined && this.createdAt === undefined;
-    return this.startedAt;
+    return this.stopStartedAt;
   }
 
-  close(limitMs: number): Promise<void> {
+  close(limitMs: number, phase: ClosePhase = 'startup'): Promise<void> {
     if (this.closing) return this.closing;
     const closing = Promise.withResolvers<void>();
     this.closing = closing.promise;
     const budget = new CloseBudget(this.markStopping(), limitMs);
     this.stopping.abort();
-    void this.release(budget, this.execution).then(
-      closing.resolve,
-      closing.reject,
-    );
+    void this.release(budget, phase).then(closing.resolve, closing.reject);
     return closing.promise;
   }
 
-  private async release(
-    budget: CloseBudget,
-    execution?: ServerExecution,
-  ): Promise<void> {
+  private async release(budget: CloseBudget, phase: ClosePhase): Promise<void> {
+    const { execution } = this;
     if (execution) {
       const drain = await budget.wait(execution.drain());
       if (drain.status === 'timeout') {
@@ -169,6 +174,7 @@ export class ServerResources {
       await this.dispose(cleanup, budget);
     }
     this.cleanups.length = 0;
+    if (!this.backend && !this.creatingAtStop) return;
     // Start the close even at zero budget. Synchronous close work also costs time.
     const closing = this.closeBackend();
     const timeoutMs = budget.remaining();
@@ -193,9 +199,14 @@ export class ServerResources {
             'storage backend created after the close budget could not be closed',
           );
         });
-      } else {
+      } else if (this.backend) {
+        // Startup can have attached execution before the runner is installed.
         this.logger.error(
-          { code: 'STORAGE_CLOSE_TIMEOUT', timeoutMs, ...execution?.pending },
+          {
+            code: 'STORAGE_CLOSE_TIMEOUT',
+            timeoutMs,
+            ...(phase === 'runtime' && execution?.pending),
+          },
           'storage backend close exceeded its budget; continuing',
         );
       }

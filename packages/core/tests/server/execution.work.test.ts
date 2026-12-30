@@ -17,7 +17,11 @@ import {
 } from '../../src/index.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
-import { quietDispatcher, parseLines } from '../support/dispatcher.ts';
+import {
+  callbackCompletion,
+  quietDispatcher,
+  parseLines,
+} from '../support/dispatcher.ts';
 
 function harness(options: Partial<Parameters<typeof quietDispatcher>[0]> = {}) {
   const backend = options.backend ?? new MemoryStorageBackend();
@@ -134,42 +138,115 @@ describe('Server internal work', () => {
     await expectExpired(context);
   });
 
-  test('an earlier promise reaction cannot reuse a settled handler before the backend commits', async () => {
-    const { dispatcher, execution } = harness();
-    const errors: unknown[] = [];
-    const handler = (ctx: WorkContext | RequestContext) => {
-      const returned = Promise.withResolvers<void>();
-      void returned.promise.then(() => {
-        try {
-          ctx.emitToSession('s', 'late', null);
-        } catch (error) {
-          errors.push(error);
-        }
-        if ('bindSession' in ctx) {
+  test.each(['native', 'subclass', 'thenable'] as const)(
+    'an earlier promise reaction cannot reuse a settled handler before the backend commits (%s)',
+    async (kind) => {
+      const { dispatcher, execution } = harness();
+      const errors: unknown[] = [];
+      const handler = (ctx: WorkContext | RequestContext) => {
+        const returned = callbackCompletion(kind);
+        void returned.promise.then(() => {
           try {
-            ctx.bindSession('late');
+            ctx.emitToSession('s', 'late', null);
           } catch (error) {
             errors.push(error);
           }
-        }
-        return undefined;
+          if ('bindSession' in ctx) {
+            try {
+              ctx.bindSession('late');
+            } catch (error) {
+              errors.push(error);
+            }
+          }
+          return undefined;
+        });
+        returned.resolve();
+        return returned.promise;
+      };
+      dispatcher.register('echo', handler, {
+        access: 'public',
+        mayChangeSession: true,
       });
-      returned.resolve();
-      return returned.promise;
-    };
-    dispatcher.register('echo', handler, {
-      access: 'public',
-      mayChangeSession: true,
-    });
-    expect(await dispatcher.dispatch('echo', null, { attemptId: 1 })).toEqual({
-      result: undefined,
-    });
-    expect(await execution.runWork('clock', handler)).toEqual({
-      ok: true,
-      workId: expect.any(String),
-    });
-    expect(errors).toHaveLength(3);
-  });
+      expect(await dispatcher.dispatch('echo', null, { attemptId: 1 })).toEqual(
+        {
+          result: undefined,
+        },
+      );
+      expect(await execution.runWork('clock', handler)).toEqual({
+        ok: true,
+        workId: expect.any(String),
+      });
+      expect(errors).toHaveLength(3);
+    },
+  );
+
+  test.each(['subclass', 'thenable'] as const)(
+    'a settled %s cannot write through its own reaction',
+    async (kind) => {
+      const writes: string[] = [];
+      const backend = new MemoryStorageBackend({
+        handler: (sql) => {
+          writes.push(sql);
+          return [];
+        },
+      });
+      const { execution } = harness({ backend });
+      const attempted = Promise.withResolvers<unknown>();
+      const outcome = await execution.runWork('clock', (ctx) => {
+        const completion = callbackCompletion(kind);
+        void completion.promise.then(() => {
+          attempted.resolve(
+            ctx.storage.write('late').catch((error: unknown) => error),
+          );
+          return undefined;
+        });
+        completion.resolve();
+        return completion.promise;
+      });
+      expect(outcome.ok).toBe(true);
+      expect(await attempted.promise).toMatchObject({
+        message: expect.stringMatching(/expired/),
+      });
+      expect(writes).toEqual([]);
+    },
+  );
+
+  test.each(['subclass', 'thenable'] as const)(
+    'a request returning a pending %s cannot write, emit or bind after settlement',
+    async (kind) => {
+      const writes: string[] = [];
+      const backend = new MemoryStorageBackend({
+        handler: (sql) => {
+          writes.push(sql);
+          return [];
+        },
+      });
+      const { dispatcher } = harness({ backend });
+      const entered = Promise.withResolvers<RequestContext>();
+      const completion = callbackCompletion(kind);
+      dispatcher.register(
+        'echo',
+        (ctx) => {
+          entered.resolve(ctx);
+          return completion.promise;
+        },
+        { access: 'public', mayChangeSession: true },
+      );
+      const result = dispatcher.dispatch('echo', null, { attemptId: 1 });
+      const ctx = await entered.promise;
+      // Only a native Promise (including a subclass) can prove it is pending.
+      if (kind === 'subclass') await ctx.storage.write('pending');
+      else expect(() => ctx.emit('pending', null)).toThrow(/expired/);
+      completion.resolve();
+      // No await here: neither the wrapper nor the transaction has resumed.
+      const lateWrite = rejectionOf(ctx.storage.write('late'));
+      expect(() => ctx.emit('late', null)).toThrow(/expired/);
+      expect(() => ctx.bindSession('late')).toThrow(/expired/);
+      expect((await lateWrite).message).toContain('expired');
+      expect(await result).toEqual({ result: undefined });
+      expect(writes).toEqual(kind === 'subclass' ? ['pending'] : []);
+    },
+  );
 
   test('a driver failure before the callback exits still holds work capacity and drain', async () => {
     const db = new MemoryStorageBackend();
@@ -222,6 +299,109 @@ describe('Server internal work', () => {
     expect(failed).not.toHaveProperty('events');
     expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
     await expectExpired(await saved.promise);
+  });
+
+  test('a revoked Proxy thrown by a work handler rolls back and reports one failure', async () => {
+    const backend = new MemoryStorageBackend();
+    const { execution, logs } = harness({ backend });
+    const { proxy, revoke } = Proxy.revocable(new Error('hidden'), {});
+    revoke();
+    const outcome = await execution.runWork('clock', (ctx) => {
+      ctx.emitToSession('s', 'discard', null);
+      throw proxy;
+    });
+    expect(outcome).toEqual({
+      workId: expect.any(String),
+      ok: false,
+      code: 'WORK_FAILED',
+      reason: 'Unknown error',
+    });
+    expect(logs().filter((line) => line.code === 'WORK_FAILED')).toMatchObject([
+      { workId: outcome.workId, extension: 'clock', reason: 'Unknown error' },
+    ]);
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+  });
+
+  test('a stopped abort event cannot hide cancellation before commit', async () => {
+    const cancel = new AbortController();
+    cancel.signal.addEventListener('abort', (event) =>
+      event.stopImmediatePropagation(),
+    );
+    const backend = new MemoryStorageBackend();
+    const { execution } = harness({ backend });
+    const outcome = await execution.runWork(
+      'clock',
+      (ctx) => {
+        ctx.emitToSession('s', 'discard', null);
+        cancel.abort('revoked');
+      },
+      { signal: cancel.signal },
+    );
+    expect(outcome).toEqual({
+      ok: false,
+      workId: expect.any(String),
+      code: 'WORK_CANCELLED',
+      reason: 'revoked',
+    });
+    await execution.drain();
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+  });
+
+  test('a stopped abort event interrupts a pending handler even without further context access', async () => {
+    const cancel = new AbortController();
+    cancel.signal.addEventListener('abort', (event) =>
+      event.stopImmediatePropagation(),
+    );
+    const { execution } = harness();
+    const entered = Promise.withResolvers<WorkContext>();
+    const release = Promise.withResolvers<void>();
+    const work = execution.runWork(
+      'clock',
+      (ctx) => {
+        entered.resolve(ctx);
+        return release.promise;
+      },
+      { signal: cancel.signal },
+    );
+    const context = await entered.promise;
+    cancel.abort('revoked');
+    try {
+      expect(context.signal.reason).toBe('revoked');
+      expect(await work).toMatchObject({ ok: false, code: 'WORK_CANCELLED' });
+      expect(execution.pending.pendingWork).toBe(1);
+    } finally {
+      release.resolve();
+      await execution.drain();
+    }
+  });
+
+  test('an earlier abort listener cannot write through the cancelled context', async () => {
+    const cancel = new AbortController();
+    const { execution } = harness();
+    const entered = Promise.withResolvers<WorkContext>();
+    const release = Promise.withResolvers<void>();
+    let context: WorkContext;
+    const attempted = Promise.withResolvers<unknown>();
+    cancel.signal.addEventListener('abort', () => {
+      attempted.resolve(
+        context.storage.write('late').catch((error: unknown) => error),
+      );
+    });
+    const work = execution.runWork(
+      'clock',
+      (ctx) => {
+        entered.resolve(ctx);
+        return release.promise;
+      },
+      { signal: cancel.signal },
+    );
+    context = await entered.promise;
+    cancel.abort('revoked');
+    release.resolve();
+    expect(await attempted.promise).toMatchObject({
+      message: expect.stringMatching(/expired/),
+    });
+    expect(await work).toMatchObject({ ok: false, code: 'WORK_CANCELLED' });
   });
 
   test.each([

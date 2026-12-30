@@ -89,6 +89,7 @@ try {
 
 - 启动按 `extensions` 顺序检查能力并调用 `register`；已跳过的扩展不占方法名。方法名在同一 Server 内唯一，同一扩展重复声明也会导致启动失败。错误指出方法名和双方扩展名；装配方须先选定实现，不能靠顺序覆盖访问策略。
 - 每次 `register` 独占一个 `registrar`。同步返回、异步结算或启动中止后，再调用它会抛错；注册完成后封印方法表。不要将注册器交给后台回调。
+- `createBackend`、`register` 和两类 Handler 的异步权限以回调返回的原生 Promise（含子类）为准。它一旦结算，先前排队的 `.then()` 也不能再使用这些权限。普通 thenable 无法同步检查结算状态，框架仍等待结果，但权限在回调同步返回时结束；需要异步操作时请使用 `async` 函数或返回原生 Promise。
 - `createBackend` 与每次 `register` 均有自己的 [`StartupContext.onDispose`](../packages/core/src/server/extension.ts)。每取得一项资源就立即调用 `context.onDispose(() => resource.close())`，按取得顺序逐项登记；只接受无参清理函数，可返回 `Promise<void>`。该钩子返回或启动中止后拒绝新登记。中断后才取得、尚未交给框架的资源由应用自行释放；迟到返回的后端仍由 Server 关闭。不要重复登记后端本身。
 - `context.stopping` 是独立的停收信号，启动失败、中断或运行期关闭时触发。监听器应同步停用触发源，不抛错，不在此销毁仍可能被使用的资源；需要等待的释放动作放在 `onDispose`。它和启动 `signal` 都不是自主运行许可。
 

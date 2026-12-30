@@ -208,8 +208,15 @@ describe('Server resource ownership', () => {
   test('shutdown snapshots count all unfinished attempts and work separately, even after terminal cancellation', async () => {
     await withFakeTimers(async () => {
       const logs: Record<string, unknown>[] = [];
+      let acceptingAtStop: boolean | undefined;
       const logger = createJsonLogger({
-        sink: (line) => logs.push(parseLine(line)),
+        sink: (line) => {
+          const record = parseLine(line);
+          logs.push(record);
+          if (record.msg === 'server shutting down') {
+            acceptingAtStop = execution.accepting;
+          }
+        },
       });
       const release = Promise.withResolvers<void>();
       const order: string[] = [];
@@ -271,6 +278,7 @@ describe('Server resource ownership', () => {
       await nextTurn();
       expect(runner.pending).toBe(0);
       shutdown.begin({ runtime, runner }, { type: 'shutdown', timeoutMs: 20 });
+      expect(acceptingAtStop).toBe(false);
       expect(await execution.runWork('clock', () => undefined)).toMatchObject({
         ok: false,
         code: 'WORK_STOPPED',

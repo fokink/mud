@@ -74,6 +74,34 @@ describe('RequestRunner', () => {
     });
   });
 
+  test('a revoked Proxy thrown by a request handler maps to one internal error', async () => {
+    const harness = startRunner();
+    const { proxy, revoke } = Proxy.revocable(new Error('hidden'), {});
+    revoke();
+    harness.register(
+      'echo',
+      (ctx) => {
+        ctx.emitToSession('s', 'discard', null);
+        throw proxy;
+      },
+      { access: 'public' },
+    );
+    harness.runner.accept(requestMessage());
+    await tick();
+    expect(harness.sent).toEqual([
+      {
+        type: 'result',
+        requestId: 'req-1',
+        attemptId: 1,
+        ok: false,
+        error: { code: 'INTERNAL_ERROR', message: 'Unknown error' },
+      },
+    ]);
+    expect(
+      harness.logs().filter((line) => line.msg === 'request failed'),
+    ).toMatchObject([{ code: 'INTERNAL_ERROR', requestId: 'req-1' }]);
+  });
+
   test('logs and relays an unbind change without inventing a session id', async () => {
     const harness = startRunner();
     harness.register(

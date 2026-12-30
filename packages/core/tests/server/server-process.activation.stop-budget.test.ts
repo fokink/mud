@@ -125,6 +125,72 @@ function stopAsTheStartReturns(stop: (portal: IpcChannel) => void) {
 describe('stop requests while the start is running', () => {
   afterEach(() => vi.useRealTimers());
 
+  test('the startup stop budget includes the first shutdown log', async () => {
+    vi.useFakeTimers();
+    const storage = countedBackend();
+    const h = activationHarness({
+      createBackend: () => Promise.resolve(storage.backend),
+      extensions: [stalledExtension().extension],
+      onLog(line) {
+        if (
+          line.msg ===
+          'shutdown requested during activation; stopping the start'
+        ) {
+          vi.advanceTimersByTime(BUDGET_MS);
+        }
+      },
+    });
+    hello(h);
+    activate(h);
+    await flushMicrotasks();
+    h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+    await h.done;
+    expect(storage.closes()).toBe(1);
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT'),
+    ).toMatchObject([{ timeoutMs: 0 }]);
+  });
+
+  test('cleanup after failed creation cannot time out a nonexistent backend close', async () => {
+    vi.useFakeTimers();
+    const h = activationHarness({
+      abortTimeoutMs: BUDGET_MS,
+      createBackend: async ({ onDispose }) => {
+        onDispose(() => {
+          vi.advanceTimersByTime(BUDGET_MS);
+        });
+        throw new Error('open failed');
+      },
+    });
+    hello(h);
+    activate(h);
+    expect((await startupFailure(h.done)).reason).toContain('open failed');
+    expect(
+      h
+        .logs()
+        .filter((line) => line.level === 'error')
+        .map((line) => line.code),
+    ).toEqual(['SERVER_STARTUP_FAILED', 'EXTENSION_DISPOSE_TIMEOUT']);
+  });
+
+  test('storage close timeout omits the snapshot before a runner is installed', async () => {
+    vi.useFakeTimers();
+    const h = stopAsTheStartReturns((portal) => {
+      portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+      vi.advanceTimersByTime(BUDGET_MS);
+    });
+    hello(h);
+    activate(h);
+    await h.done;
+    expect(types(h)).toEqual(['prepared', 'closed']);
+    expect(
+      h
+        .logs()
+        .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT')
+        .map(fieldsOf),
+    ).toEqual([['code', 'timeoutMs']]);
+  });
+
   test('a shutdown ends within its budget while a registration never returns', async () => {
     const storage = countedBackend();
     const stalled = stalledExtension();

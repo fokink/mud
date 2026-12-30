@@ -25,6 +25,7 @@ import type { ChannelCloseStage, CloseTarget } from './server-shutdown.ts';
 import {
   ABORT_TIMEOUT_MS,
   ServerShutdown,
+  resourcesOf,
   runnerOf,
 } from './server-shutdown.ts';
 import type { ServerStartup, StartupAbortTrigger } from './server-startup.ts';
@@ -511,9 +512,7 @@ class ServerProcess {
   private enterShuttingDown(): void {
     this.phase = 'shutting-down';
     const target = this.closeTarget;
-    if (target && 'runtime' in target) {
-      target.runtime.resources.markStopping();
-    }
+    if (target) resourcesOf(target).markStopping();
   }
 
   /**
