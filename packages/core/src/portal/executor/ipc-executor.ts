@@ -216,8 +216,7 @@ export class IpcExecutor implements RequestExecutor {
   async start(receive: NoticeReceiver, stopping?: AbortSignal): Promise<void> {
     if (this.slot.status !== 'idle')
       throw new Error(`ipc executor cannot start while ${this.slot.status}`);
-    if (stopping?.aborted)
-      throw new Error('notice receiver stopped before start');
+    this.supervisor.notices.open(receive, stopping);
     if (stopping) {
       const stop = () => {
         this.supervisor.notices.stop();
@@ -230,7 +229,12 @@ export class IpcExecutor implements RequestExecutor {
         once: true,
       });
     }
-    await this.supervisor.start(receive);
+    await this.supervisor.start();
+    // A synchronous grant can finish before the caller aborts in this turn.
+    if (stopping?.aborted) {
+      void this.close().catch(() => undefined);
+      throw new Error('notice receiver stopped during start');
+    }
   }
 
   execute(request: ExecutorRequest): Promise<ExecutorOutcome> {

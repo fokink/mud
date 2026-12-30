@@ -151,6 +151,74 @@ describe('Server notice permission', () => {
     }
   });
 
+  test.each(['grant', 'credit', 'revoke'] as const)(
+    'a failed %s stops a retained work source even when kill does not confirm exit',
+    async (control) => {
+      const issued = Promise.withResolvers<WorkSource>();
+      const h = activationHarness({
+        extensions: [
+          {
+            name: 'clock',
+            register() {},
+            startWork(source) {
+              issued.resolve(source);
+            },
+          },
+        ],
+        allowWork: () => true,
+      });
+      const disconnected = rejectionOf(h.done);
+      const server = linkedServer(h.portal);
+      const send = server.channel.send.bind(server.channel);
+      server.channel.send = (message) => {
+        if (message.type !== control) return send(message);
+        // grant may already have installed triggers; revoke may never arrive.
+        if (control !== 'revoke') send(message);
+        throw new Error('uncertain delivery');
+      };
+      const executor = new IpcExecutor({
+        spawn: () => ({ ...server, kill() {} }),
+        timeoutMs: 1000,
+        startTimeoutMs: 50,
+        logger: silentLogger(),
+      });
+      const stopping = new AbortController();
+      try {
+        const start = executor.start(() => {}, stopping.signal);
+        const source = await issued.promise;
+        if (control === 'grant') {
+          expect((await rejectionOf(start)).message).toContain(
+            'failed to start',
+          );
+        } else {
+          await start;
+          if (control === 'revoke') stopping.abort();
+          else
+            expect(
+              await source.run((ctx) => ctx.emitToSession('s', 'tick', null)),
+            ).toMatchObject({ ok: true });
+        }
+        expect(executor.health().ready).toBe(false);
+        if (control === 'grant')
+          expect(executor.health().state).toBe('blocked');
+        const late = await source.run((ctx) =>
+          ctx.storage.execute('INSERT INTO ticks VALUES (1)'),
+        );
+        expect({ aborted: source.stopping.aborted, late }).toMatchObject({
+          aborted: true,
+          late: { ok: false, code: 'WORK_STOPPED' },
+        });
+        expect(await disconnected).toMatchObject({
+          code: 'IPC_CHANNEL_CLOSED',
+        });
+      } finally {
+        await h.stop();
+        server.kill();
+        await executor.close();
+      }
+    },
+  );
+
   test('a full notice window neither blocks request events nor borrows a credit from their result', async () => {
     const issued = Promise.withResolvers<WorkSource>();
     const extension: Extension = {

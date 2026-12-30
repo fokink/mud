@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 import { advanceTimersByTime, rejectionOf } from 'mud-framework-test-support';
+import { IpcChannelClosedError } from '../../../src/ipc/channel.ts';
 import {
   flushMicrotasks,
   flushUntil,
@@ -49,6 +50,100 @@ describe('IpcExecutor notice ingress', () => {
         .message,
     ).toContain('receiver');
     expect(h.servers).toHaveLength(0);
+  });
+
+  test('a rejected receiver leaves no stop listener that can revoke a retry', async () => {
+    const h = harness({ readyOnActivate: true });
+    const old = new AbortController();
+    // @ts-expect-error Exercise a JavaScript caller passing an invalid receiver.
+    const error = await rejectionOf(h.executor.start(null, old.signal));
+    expect(error.message).toContain('receiver');
+    expect(h.servers).toHaveLength(0);
+    await h.executor.start(h.receive);
+    const server = serverAt(h, 0);
+    old.abort();
+    server.send(notice('current'));
+    expect(h.notices.map((batch) => batch.workId)).toEqual(['current']);
+    expect(messagesTo(server)).toEqual([
+      'hello',
+      'activate',
+      'grant',
+      'credit',
+    ]);
+    await h.executor.close();
+  });
+
+  test.each(['ready', 'granted'] as const)(
+    'an earlier abort listener cannot complete startup with %s or release a request',
+    async (phase) => {
+      const h = harness({ confirmGrant: phase === 'ready' });
+      const stopping = new AbortController();
+      stopping.signal.addEventListener('abort', () => {
+        const server = serverAt(h, 0);
+        if (phase === 'ready') server.send(readyMessage());
+        else server.send({ type: 'granted', generation: 1 });
+        server.send(notice('interrupted'));
+      });
+      const start = h.executor.start(h.receive, stopping.signal);
+      const server = serverAt(h, 0);
+      const result = h.executor.execute(request());
+      if (phase === 'granted') server.send(readyMessage());
+      stopping.abort();
+      const [startup] = await Promise.allSettled([start]);
+      expect({
+        startup: startup?.status,
+        ready: h.executor.health().ready,
+        messages: messagesTo(server),
+        notices: h.notices,
+      }).toEqual({
+        startup: 'rejected',
+        ready: false,
+        messages:
+          phase === 'ready'
+            ? ['hello', 'activate', 'shutdown']
+            : ['hello', 'activate', 'grant', 'revoke', 'shutdown'],
+        notices: [],
+      });
+      expect(await result).toMatchObject({
+        ok: false,
+        error: { code: 'FRAMEWORK_SHUTDOWN' },
+      });
+      await h.executor.close();
+    },
+  );
+
+  test('an earlier abort listener cannot deliver a notice on a serving generation', async () => {
+    const h = harness({ readyOnActivate: true });
+    const stopping = new AbortController();
+    stopping.signal.addEventListener('abort', () =>
+      serverAt(h, 0).send(notice('late')),
+    );
+    await h.executor.start(h.receive, stopping.signal);
+    stopping.abort();
+    expect(h.notices).toEqual([]);
+    expect(
+      h.logs().filter((line) => line.code === 'EVENTS_DROPPED'),
+    ).toMatchObject([
+      { workId: 'late', reason: 'shutdown', count: 1, generation: 1 },
+    ]);
+    expect(messagesTo(serverAt(h, 0))).toEqual([
+      'hello',
+      'activate',
+      'grant',
+      'credit',
+      'revoke',
+    ]);
+    await h.executor.close();
+  });
+
+  test('abort after synchronous acknowledgement but before start returns rejects startup', async () => {
+    const h = harness({ readyOnActivate: true });
+    const stopping = new AbortController();
+    const start = h.executor.start(h.receive, stopping.signal);
+    stopping.abort();
+    await rejectionOf(start);
+    expect(h.executor.health().ready).toBe(false);
+    await h.executor.close();
   });
 
   test('an earlier listener cannot suppress revocation when the receiver stops', async () => {
@@ -250,13 +345,25 @@ describe('IpcExecutor notice ingress', () => {
     const failure = rejectionOf(
       s.executor.switchTo({
         spawn: () =>
-          s.makeServer({ readyOnActivate: true, confirmGrant: confirmed }),
+          s.makeServer({
+            readyOnActivate: true,
+            confirmGrant: confirmed,
+            killExits: false,
+          }),
       }),
     );
     await flushUntil(() => messagesTo(serverAt(s, 1)).includes('grant'));
     expect(s.executor.health().ready).toBe(false);
     confirmed = true;
     await advanceTimersByTime(26);
+    const promoted = serverAt(s, 1);
+    expect(promoted.killCount).toBe(1);
+    expect(() => promoted.send({ type: 'granted', generation: 2 })).toThrow(
+      IpcChannelClosedError,
+    );
+    await advanceTimersByTime(1);
+    expect(s.servers).toHaveLength(2);
+    promoted.crash();
     expect(await failure).toMatchObject({
       details: { promoted: true, rolledBack: false },
     });
@@ -289,6 +396,27 @@ describe('IpcExecutor notice ingress', () => {
     expect(h.notices).toEqual([]);
   });
 
+  test('a failed revoke disconnects the writer and never restarts after stop', async () => {
+    const h = harness({ readyOnActivate: true, killExits: false });
+    const stopping = new AbortController();
+    await h.executor.start(h.receive, stopping.signal);
+    const server = serverAt(h, 0);
+    const channel = server.handle.channel;
+    const send = channel.send.bind(channel);
+    channel.send = (message) => {
+      if (message.type === 'revoke') throw new Error('revoke lost');
+      send(message);
+    };
+    stopping.abort();
+    expect(server.killCount).toBe(1);
+    expect(() => server.send(notice('late'))).toThrow(IpcChannelClosedError);
+    server.crash();
+    await advanceTimersByTime(1);
+    expect(h.servers).toHaveLength(1);
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    await h.executor.close();
+  });
+
   test('returning a credit on a broken channel waits for its writer to exit before a new grant', async () => {
     const h = harness({ killExits: false, maxPendingNotices: 1 });
     const first = await started(h);
@@ -298,7 +426,15 @@ describe('IpcExecutor notice ingress', () => {
       if (message.type === 'credit') throw new Error('credit lost');
       send(message);
     };
+    // Even a failed disconnect must not suppress kill, allow late notices or
+    // release the exit barrier. The Server suite covers a working disconnect.
+    let closes = 0;
+    channel.close = () => {
+      closes++;
+      throw new Error('cannot disconnect');
+    };
     first.send(notice('committed'));
+    expect(closes).toBe(1);
     expect(first.killCount).toBe(1);
     first.send(notice('late'));
     await advanceTimersByTime(1);
@@ -377,6 +513,9 @@ describe('IpcExecutor notice ingress', () => {
     const result = h.executor.execute(request());
     await advanceTimersByTime(51);
     expect(stuck.killCount).toBe(1);
+    expect(() => stuck.send({ type: 'granted', generation: 2 })).toThrow(
+      IpcChannelClosedError,
+    );
     expect(h.executor.health().ready).toBe(false);
     await advanceTimersByTime(10);
     const third = serverAt(h, 2);

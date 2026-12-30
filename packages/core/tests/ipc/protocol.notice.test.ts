@@ -9,6 +9,18 @@ const event = {
 } as const;
 const notice = { type: 'notice', workId: 'w', events: [event] } as const;
 
+function shrinking(values: readonly unknown[], length: unknown = 1) {
+  let first = true;
+  return new Proxy(values, {
+    get(target, key, receiver): unknown {
+      if (key !== 'length') return Reflect.get(target, key, receiver);
+      if (!first) return 0;
+      first = false;
+      return length;
+    },
+  });
+}
+
 describe('autonomous IPC', () => {
   test('only a nonempty dense batch of Session events carries a workId and no request authority', () => {
     expect(
@@ -39,6 +51,34 @@ describe('autonomous IPC', () => {
       expectRejected({ ...notice, events }, 'notice');
     }
   });
+
+  test('validates and visits events and targets using the same length snapshot', () => {
+    expect(
+      parseIpcMessage({
+        ...notice,
+        events: shrinking([{ ...event, targets: shrinking(event.targets) }]),
+      }),
+    ).toEqual({ ok: true, message: notice });
+    expectRejected({ ...notice, events: shrinking([]) }, 'events');
+    expectRejected(
+      { ...notice, events: [{ ...event, targets: shrinking([]) }] },
+      'targets',
+    );
+    for (const length of [-1, 0.5, NaN, '1']) {
+      expectRejected(
+        { ...notice, events: shrinking(notice.events, length) },
+        'events',
+      );
+      expectRejected(
+        {
+          ...notice,
+          events: [{ ...event, targets: shrinking(event.targets, length) }],
+        },
+        'targets',
+      );
+    }
+  });
+
   test('rejects unsafe or missing generations and credits', () => {
     for (const invalid of [
       undefined,

@@ -17,7 +17,7 @@ export interface ServerMessageContext {
   readonly slot: ServerSlot<SwitchOperation>;
   readonly notices: NoticeIngress;
   /** A `result` message: it settles through the buffer and the ledger. */
-  onResult(message: ResultMessage): void;
+  onResult(server: ServerState, message: ResultMessage): void;
   /** A send failed: the owner decides whether that is a crash or a retirement. */
   onServerLost(
     server: ServerState,
@@ -73,7 +73,7 @@ export function onServerMessage(
       void context.notices.accept(server, message);
       return;
     case 'result':
-      if (server.ready) context.onResult(message);
+      if (server.ready) context.onResult(server, message);
       else
         context.logger.warn(
           { pid: server.pid, reason: 'result before grant' },

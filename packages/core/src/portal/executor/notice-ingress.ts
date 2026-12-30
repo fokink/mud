@@ -9,7 +9,7 @@ import type { ServerSlot, ServerState } from './server-slot.ts';
 
 /** Each channel has its own bounded set. Neither pid nor peer-supplied ids select a window. */
 export class NoticeIngress {
-  private receive?: NoticeReceiver;
+  private receiver?: { receive: NoticeReceiver; stopping?: AbortSignal };
   private readonly pending = new WeakMap<ServerState, Set<string>>();
   private sending?: { server: ServerState; acknowledged: boolean };
 
@@ -23,19 +23,29 @@ export class NoticeIngress {
     assertPositiveSafeInteger(limit, 'maxPendingNotices');
   }
 
-  get opened(): boolean {
-    return this.receive !== undefined;
+  // An earlier abort listener can synchronously deliver IPC before stop() runs.
+  private get liveReceiver(): NoticeReceiver | undefined {
+    return this.receiver?.stopping?.aborted
+      ? undefined
+      : this.receiver?.receive;
   }
 
-  open(receive: NoticeReceiver): void {
+  get opened(): boolean {
+    return this.liveReceiver !== undefined;
+  }
+
+  open(receive: NoticeReceiver, stopping?: AbortSignal): void {
     if (typeof receive !== 'function')
       throw new TypeError('a notice receiver is required');
-    this.receive = receive;
+    if (stopping?.aborted)
+      throw new Error('notice receiver stopped before start');
+    this.receiver = { receive, stopping };
   }
 
   grant(server: ServerState): void {
+    // Shutdown owns the initialized writer; do not grant or simulate a crash.
+    if (!this.opened) return;
     if (
-      !this.receive ||
       this.slot.isTerminal ||
       this.slot.server !== server ||
       server.closed ||
@@ -70,7 +80,7 @@ export class NoticeIngress {
 
   acknowledge(server: ServerState, generation: number): void {
     if (
-      !this.receive ||
+      !this.opened ||
       this.slot.isTerminal ||
       this.slot.server !== server ||
       server.closed ||
@@ -99,8 +109,8 @@ export class NoticeIngress {
 
   /** Portal shutdown closes ingress before request drain; a switch does not. */
   stop(): void {
-    if (!this.receive) return;
-    this.receive = undefined;
+    if (!this.receiver) return;
+    this.receiver = undefined;
     const server = this.slot.server;
     if (
       !server ||
@@ -152,10 +162,11 @@ export class NoticeIngress {
     }
     pending.add(workId);
     try {
-      if (!this.receive || this.slot.isTerminal) {
+      const receive = this.liveReceiver;
+      if (!receive || this.slot.isTerminal) {
         drop('shutdown');
       } else {
-        const processed = this.receive({ workId, events });
+        const processed = receive({ workId, events });
         if (processed !== undefined) await processed;
       }
     } catch (error) {

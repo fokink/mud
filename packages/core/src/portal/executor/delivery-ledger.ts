@@ -54,6 +54,12 @@ export class DeliveryLedger {
     signal: string | null,
     reason: string,
   ) => void;
+  // A replay does not invalidate an earlier delivery. Neither a settled attempt
+  // nor a retired Server should be kept alive just to match a result.
+  private readonly deliveries = new WeakMap<
+    ServerState,
+    WeakSet<PendingRequest>
+  >();
   /** Woken when the buffer empties; the close path waits on it to drain. */
   private drainedWaiter: (() => void) | undefined;
 
@@ -146,14 +152,18 @@ export class DeliveryLedger {
       return true;
     }
     try {
-      server.channel.send(
-        requestMessage(
-          pending.request,
-          pending.globalSeq,
-          remaining,
-          replayCount,
-        ),
+      const message = requestMessage(
+        pending.request,
+        pending.globalSeq,
+        remaining,
+        replayCount,
       );
+      // A reply can arrive inside send, even if send later throws. Record the
+      // possible recipient now, independently of the replay budget below.
+      this.deliveries
+        .getOrInsertComputed(server, () => new WeakSet<PendingRequest>())
+        .add(pending);
+      server.channel.send(message);
     } catch (error) {
       this.onServerLost(server, null, null, `send failed: ${messageOf(error)}`);
       return false;
@@ -203,7 +213,7 @@ export class DeliveryLedger {
    * A discarded success takes its events with it: they belong to a request
    * the caller saw end without success.
    */
-  acceptResult(message: ResultMessage): void {
+  acceptResult(server: ServerState, message: ResultMessage): void {
     const {
       type: _type,
       requestId,
@@ -221,6 +231,13 @@ export class DeliveryLedger {
         fields.sessionId = requestSessionId;
       }
       this.discardLate(message, fields, 'request is no longer buffered');
+      return;
+    }
+    if (!this.deliveries.get(server)?.has(pending)) {
+      this.logger.warn(
+        { pid: server.pid, reason: 'result without delivery' },
+        'ipc message rejected',
+      );
       return;
     }
     if (pending.deadlineAt <= performance.now()) {

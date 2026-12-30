@@ -1,7 +1,6 @@
 import type { ResultMessage } from '../../ipc/protocol.ts';
 import type { SpawnedServer } from '../../ipc/spawn-port.ts';
 import type { Logger } from '../../logging/types.ts';
-import type { NoticeReceiver } from '../../shared/executor.ts';
 import { effectiveTimeoutMs } from '../../shared/timeout.ts';
 import { messageOf } from '../../shared/validation.ts';
 import { FRAMEWORK_SHUTDOWN, INTERNAL_ERROR } from '../../shared/wire-codes.ts';
@@ -111,8 +110,7 @@ export class ServerSupervisor {
   }
 
   /** Spawns the Server after installing ingress and resolves on `granted`. */
-  async start(receive: NoticeReceiver): Promise<void> {
-    this.notices.open(receive);
+  async start(): Promise<void> {
     this.slot.beginStart();
     const ready = new Promise<void>((resolve, reject) => {
       this.startWaiter = { resolve, reject };
@@ -209,6 +207,12 @@ export class ServerSupervisor {
     server.closed = true;
     server.closedSignal.resolve();
     this.clearGenerationTimer(server);
+    // A failed send or missing acknowledgement can leave a live link and a
+    // granted writer. Disconnect before handing off to either recovery path:
+    // the Server stops admission even if kill fails. Only exit lifts the gate.
+    if (!server.exited) {
+      closeChannelQuietly(server, 'server generation lost', this.logger);
+    }
     // The switch owns the loss of a process it staged or is retiring; the
     // branches and their order live there. A promoted process that dies is an
     // ordinary crash, so this returns false and the crash path below runs.
@@ -525,7 +529,7 @@ export class ServerSupervisor {
     this.generationTimer = undefined;
   }
 
-  onResult(message: ResultMessage): void {
-    this.ledger.acceptResult(message);
+  onResult(server: ServerState, message: ResultMessage): void {
+    this.ledger.acceptResult(server, message);
   }
 }

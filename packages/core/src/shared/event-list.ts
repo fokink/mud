@@ -79,20 +79,31 @@ export function isEventList(
 // Returning refusals keeps the catch for input-thrown values, which may resist
 // even `instanceof` inspection.
 
+// An Array proxy can change length between the non-empty check and iteration.
+function readList(
+  value: unknown,
+): { items: readonly unknown[]; count: number } | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const count = value.length;
+  return Number.isSafeInteger(count) && count > 0
+    ? { items: value, count }
+    : undefined;
+}
+
 function readEvents(
   value: unknown,
   scope: string,
   field: string,
 ): BufferedServerEvent[] | string {
-  if (!Array.isArray(value) || value.length === 0) {
+  const list = readList(value);
+  if (!list) {
     return refusal(scope, field, 'a non-empty array of events', value);
   }
   const listPath = `${scope}.${field}`;
-  const count = value.length;
   const events: BufferedServerEvent[] = [];
-  for (let index = 0; index < count; index += 1) {
+  for (let index = 0; index < list.count; index += 1) {
     const eventPath = `${listPath}[${index}]`;
-    const element = ownElement(value, index);
+    const element = ownElement(list.items, index);
     if (!isRecord(element)) {
       return refusal(listPath, eventPath, 'an object', element);
     }
@@ -113,15 +124,15 @@ function readTargets(
   value: unknown,
   eventPath: string,
 ): ServerEventTarget[] | string {
-  if (!Array.isArray(value) || value.length === 0) {
+  const list = readList(value);
+  if (!list) {
     return refusal(eventPath, 'targets', 'a non-empty array of targets', value);
   }
   const listPath = `${eventPath}.targets`;
-  const count = value.length;
   const targets: ServerEventTarget[] = [];
-  for (let index = 0; index < count; index += 1) {
+  for (let index = 0; index < list.count; index += 1) {
     const targetPath = `${listPath}[${index}]`;
-    const element = ownElement(value, index);
+    const element = ownElement(list.items, index);
     if (!isRecord(element)) {
       return refusal(listPath, targetPath, 'an object', element);
     }
