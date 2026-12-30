@@ -95,10 +95,10 @@ describe('ConnectionLayer lifecycle', () => {
     let listenerStarts = 0;
     const layer = new ConnectionLayer({
       executor: {
-        start: async () => {
+        start: async (receive, stopping) => {
           entered.resolve();
           await release.promise;
-          await local.start();
+          await local.start(receive, stopping);
           ready = true;
         },
         execute: (request) => local.execute(request),

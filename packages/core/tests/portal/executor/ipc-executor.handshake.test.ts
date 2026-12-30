@@ -22,7 +22,7 @@ import {
 describe('IpcExecutor handshake', () => {
   test('sends hello, then activate once the server is prepared, and holds requests until ready', async () => {
     const h = harness({ timeoutMs: 500 });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
 
     // The fake answers `hello` with `prepared`, so the two-phase
@@ -47,16 +47,16 @@ describe('IpcExecutor handshake', () => {
   test('accepts ready sent synchronously in response to activate', async () => {
     const h = harness({ timeoutMs: 500, readyOnActivate: true });
 
-    await h.executor.start();
+    await h.executor.start(h.receive);
 
     expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
-    expectHandshake(serverAt(h, 0));
+    expectHandshake(serverAt(h, 0), true);
     await h.executor.close();
   });
 
   test('sends nothing but hello until the server is prepared', async () => {
     const h = harness({ timeoutMs: 500, autoPrepare: false });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
     expectOnlyHello(server);
 
@@ -76,7 +76,7 @@ describe('IpcExecutor handshake', () => {
 
   test('does not accept ready before this generation was activated', async () => {
     const h = harness({ timeoutMs: 500, autoPrepare: false });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
 
     server.send(readyMessage());
@@ -99,7 +99,7 @@ describe('IpcExecutor handshake', () => {
   test('does not activate again when prepared arrives after ready', async () => {
     const h = harness({ timeoutMs: 500 });
     const server = await started(h);
-    expectHandshake(server);
+    expectHandshake(server, true);
 
     // A Server sends `prepared` once, so a second one is out of protocol. What
     // matters is that it cannot reopen storage: this generation is already
@@ -107,13 +107,13 @@ describe('IpcExecutor handshake', () => {
     server.send(preparedMessage());
     await flushMicrotasks();
 
-    expectHandshake(server);
+    expectHandshake(server, true);
     await h.executor.close();
   });
 
   test('does not activate a server that prepared while the executor is closing', async () => {
     const h = harness({ timeoutMs: 500, autoPrepare: false });
-    void h.executor.start().catch(() => undefined);
+    void h.executor.start(h.receive).catch(() => undefined);
     const server = serverAt(h, 0);
     expectOnlyHello(server);
 
@@ -157,7 +157,7 @@ describe('IpcExecutor handshake', () => {
 
   test('rejects start when close wins the race to readiness', async () => {
     const h = harness({ timeoutMs: 5000 });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
     expectHandshake(server);
 
@@ -240,7 +240,7 @@ describe('IpcExecutor handshake', () => {
   test('refuses a request once the pending buffer is full', async () => {
     const h = harness({ timeoutMs: 5000, maxPending: 2 });
     // Started but never ready, so nothing is delivered and the buffer fills.
-    void h.executor.start().catch(() => undefined);
+    void h.executor.start(h.receive).catch(() => undefined);
     await flushMicrotasks();
 
     void h.executor.execute(request({ requestId: 'req-1' }));
@@ -265,7 +265,7 @@ describe('IpcExecutor handshake', () => {
   test('reports a full buffer ahead of a duplicate requestId', async () => {
     const h = harness({ timeoutMs: 5000, maxPending: 2 });
     // Started but never ready, so nothing is delivered and the buffer fills.
-    void h.executor.start().catch(() => undefined);
+    void h.executor.start(h.receive).catch(() => undefined);
     await flushMicrotasks();
 
     void h.executor.execute(request({ requestId: 'req-1' }));

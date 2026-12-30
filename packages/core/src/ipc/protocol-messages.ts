@@ -6,6 +6,7 @@
  * channel with structured serialization. The two must not share types or
  * validators, because a change to one must not silently change the other.
  */
+import type { NoticeBatch } from '../shared/events.ts';
 import type { ExecutorOutcome } from '../shared/executor.ts';
 import type { RequestIdentity } from '../shared/identity.ts';
 import type { StorageCapabilities } from '../storage/types.ts';
@@ -134,7 +135,35 @@ export interface ClosedMessage {
   readonly reason: string;
 }
 
+/** One grant per channel; shutdown revokes admission but drains accepted work. */
+export interface GrantMessage {
+  readonly type: 'grant';
+  readonly generation: number;
+  readonly credits: number;
+}
+export interface GrantedMessage {
+  readonly type: 'granted';
+  readonly generation: number;
+}
+export interface RevokeMessage {
+  readonly type: 'revoke';
+  readonly generation: number;
+}
+export interface NoticeMessage extends NoticeBatch {
+  readonly type: 'notice';
+}
+export interface CreditMessage {
+  readonly type: 'credit';
+  readonly generation: number;
+  readonly workId: string;
+}
+
 export type IpcMessage =
+  | GrantMessage
+  | GrantedMessage
+  | RevokeMessage
+  | NoticeMessage
+  | CreditMessage
   | HelloMessage
   | PreparedMessage
   | ActivateMessage
@@ -147,12 +176,22 @@ export type IpcMessage =
 
 export type IpcParseResult =
   | { readonly ok: true; readonly message: IpcMessage }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      /** A readable notice identity permits a credit return even for a rejected list. */
+      readonly rejectedNoticeId?: string;
+    };
 
 export const KNOWN_TYPES = [
   'hello',
   'prepared',
   'activate',
+  'grant',
+  'granted',
+  'revoke',
+  'notice',
+  'credit',
   'request',
   'cancel',
   'shutdown',

@@ -94,9 +94,9 @@ export interface IpcExecutorOptions {
   /**
    * Overall readiness budget for the first `start()`, including crash retries,
    * and the handshake budget for each ordinary recovery generation. Each
-   * generation's watchdog starts before `hello` and ends at `ready`; expiry is
-   * terminal, with unconfirmed processes retained for close and late exit.
-   * Manual switches use this bound separately for `prepared` and `ready`.
+   * generation's watchdog covers `hello` to `granted`. A lost recovery grant
+   * retires the generation; the overall initial startup deadline still wins.
+   * A switch bounds `prepared`, `ready` and `granted` separately.
    * Defaults to `Math.max(10_000, restartBackoffMs * 10)`. The resolved value —
    * explicit or derived — must be a positive finite number no greater than the
    * largest `setTimeout` delay (2^31−1 ms), checked at construction.
@@ -110,6 +110,8 @@ export interface IpcExecutorOptions {
    * layer's per-connection cap no longer applies after a request leaves its queue.
    */
   maxPending?: number;
+  /** Per-generation batches awaiting Portal processing, not socket completion. Defaults to 16. */
+  maxPendingNotices?: number;
   /**
    * Defaults to a JSON logger writing to stdout with
    * `component: 'ipc-executor'` bindings. Supplying one only

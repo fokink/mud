@@ -6,9 +6,10 @@ import { unmetRequirements } from '../storage/requirements.ts';
 import type { StorageBackend, StorageCapabilities } from '../storage/types.ts';
 import { Dispatcher } from './dispatcher.ts';
 import { executionLimits, type ServerExecution } from './execution.ts';
-import type { Extension, ExtensionRegistrar } from './extension.ts';
+import type { ExtensionRegistrar } from './extension.ts';
 import type { ServerProcessOptions } from './server-process-options.ts';
 import { ServerResources } from './server-resources.ts';
+import type { Trigger } from './work-permit.ts';
 
 /**
  * The process could not reach the readiness barrier: backend creation, the
@@ -51,6 +52,7 @@ export class ServerStartupAbortedError extends Error {
 /** The running pieces a started Server hands to the process that owns it. */
 export interface Runtime {
   readonly dispatcher: Dispatcher;
+  readonly triggers: readonly Trigger[];
   readonly execution: ServerExecution;
   readonly resources: ServerResources;
   readonly capabilities: StorageCapabilities;
@@ -145,8 +147,10 @@ export class ServerStartup {
         authorize: options.authorize,
         logger,
       });
+      const triggers: Trigger[] = [];
       runtime = {
         dispatcher,
+        triggers,
         execution: dispatcher.execution,
         resources: this.resources,
         capabilities: checked.capabilities,
@@ -155,7 +159,8 @@ export class ServerStartup {
       // registered before Portal can deliver anything.
       try {
         skippedExtensions = await registerExtensions(
-          options.extensions,
+          options,
+          triggers,
           dispatcher,
           checked.capabilities,
           logger,
@@ -223,7 +228,8 @@ function releasedError(): Error {
  * Stops at the first `register` still pending when `released` aborts.
  */
 async function registerExtensions(
-  extensions: readonly Extension[],
+  { extensions, allowWork }: ServerProcessOptions,
+  triggers: Trigger[],
   dispatcher: Dispatcher,
   capabilities: StorageCapabilities,
   logger: Logger,
@@ -257,6 +263,15 @@ async function registerExtensions(
       }
       if (released.aborted) {
         return skipped;
+      }
+      const start = extension.startWork;
+      if (start !== undefined) {
+        if (allowWork?.(extension) !== true) {
+          throw new ServerStartupError(
+            `extension "${owner}" is not approved for internal work`,
+          );
+        }
+        triggers.push({ owner, start: start.bind(extension) });
       }
       logger.info({ extension: owner }, 'extension registered');
       continue;

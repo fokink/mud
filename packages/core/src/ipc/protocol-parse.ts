@@ -1,4 +1,4 @@
-import { checkEventList } from '../shared/event-list.ts';
+import { checkEventList, checkNoticeBatch } from '../shared/event-list.ts';
 import type { BufferedServerEvent } from '../shared/events.ts';
 import type { SessionChange } from '../shared/executor.ts';
 import {
@@ -37,7 +37,13 @@ export function parseIpcMessage(raw: unknown): IpcParseResult {
   } catch (error) {
     try {
       if (error instanceof ShapeError) {
-        return { ok: false, reason: error.message };
+        return {
+          ok: false,
+          reason: error.message,
+          ...(error.rejectedNoticeId === undefined
+            ? {}
+            : { rejectedNoticeId: error.rejectedNoticeId }),
+        };
       }
     } catch {
       // A thrown Proxy can refuse prototype inspection; it is not a ShapeError.
@@ -74,13 +80,34 @@ function buildMessage(raw: unknown): IpcMessage {
       };
     case 'activate':
       return { type: 'activate' };
+    case 'grant':
+      return {
+        type,
+        generation: readPositiveId(raw, type, 'generation'),
+        credits: readPositiveId(raw, type, 'credits'),
+      };
+    case 'revoke':
+    case 'granted':
+      return { type, generation: readPositiveId(raw, type, 'generation') };
+    case 'credit':
+      return {
+        type,
+        generation: readPositiveId(raw, type, 'generation'),
+        workId: readString(raw, type, 'workId', nonEmpty),
+      };
+    case 'notice': {
+      const checked = checkNoticeBatch(raw);
+      if (!checked.ok)
+        throw new ShapeError(`ipc ${checked.reason}`, checked.workId);
+      return { type, ...checked.batch };
+    }
     case 'request':
       return buildRequest(raw);
     case 'cancel':
       return {
         type: 'cancel',
         requestId: readString(raw, 'cancel', 'requestId', nonEmpty),
-        attemptId: readAttemptId(raw, 'cancel'),
+        attemptId: readPositiveId(raw, 'cancel', 'attemptId'),
         code: readString(raw, 'cancel', 'code', nonEmpty),
       };
     case 'shutdown':
@@ -112,7 +139,7 @@ function buildRequest(raw: Record<string, unknown>): RequestMessage {
   return {
     type: 'request',
     requestId: readString(raw, 'request', 'requestId', nonEmpty),
-    attemptId: readAttemptId(raw, 'request'),
+    attemptId: readPositiveId(raw, 'request', 'attemptId'),
     connectionId: readString(raw, 'request', 'connectionId', nonEmpty),
     clientRequestId: readOptionalId(
       raw,
@@ -128,14 +155,15 @@ function buildRequest(raw: Record<string, unknown>): RequestMessage {
   };
 }
 
-function readAttemptId(
+function readPositiveId(
   raw: Record<string, unknown>,
-  type: 'request' | 'cancel' | 'result',
+  type: string,
+  field: string,
 ): number {
-  const value = raw.attemptId;
+  const value = raw[field];
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
     throw new ShapeError(
-      fieldReason(type, 'attemptId', 'a positive safe integer', value),
+      fieldReason(type, field, 'a positive safe integer', value),
     );
   }
   return value;
@@ -143,7 +171,7 @@ function readAttemptId(
 
 function buildResult(raw: Record<string, unknown>): ResultMessage {
   const requestId = readString(raw, 'result', 'requestId', nonEmpty);
-  const attemptId = readAttemptId(raw, 'result');
+  const attemptId = readPositiveId(raw, 'result', 'attemptId');
   // Read for both outcomes: a failed result has no `sessionChange` of its own,
   // so the echo is the only Session it can name.
   const requestSessionId = readOptionalId(raw, 'result', 'requestSessionId');
@@ -256,7 +284,10 @@ function readCapabilities(
  * the readers stay flat; `parseIpcMessage` is the only place it is observed.
  */
 class ShapeError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly rejectedNoticeId?: string,
+  ) {
     super(message);
     this.name = 'ShapeError';
   }

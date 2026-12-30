@@ -190,7 +190,7 @@ export function spawnInline(
 /* Hold a real handshake at a known barrier instead of sleeping in the child. */
 export function holdHandshake(
   spawn: () => SpawnedServer,
-  phase: 'hello' | 'activate' = 'hello',
+  phase: 'hello' | 'activate' | 'grant' = 'hello',
 ): {
   spawn: () => SpawnedServer;
   release: Promise<() => void>;

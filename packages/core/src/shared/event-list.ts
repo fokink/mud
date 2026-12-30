@@ -3,7 +3,12 @@
  * event refuses them all: partial delivery would publish a set no request
  * produced. Getters and Proxy traps must refuse, never escape as exceptions.
  */
-import type { BufferedServerEvent, ServerEventTarget } from './events.ts';
+import type {
+  BufferedServerEvent,
+  NoticeBatch,
+  ServerEventTarget,
+  WorkEvent,
+} from './events.ts';
 import { describeValue, isRecord, messageOf } from './validation.ts';
 
 export type EventListCheck =
@@ -29,6 +34,42 @@ export function checkEventList(
   }
 }
 
+/** Preserve a readable identity for credit return even when the list getter throws. */
+export function checkNoticeBatch(
+  raw: unknown,
+):
+  | { ok: true; batch: NoticeBatch }
+  | { ok: false; reason: string; workId?: string } {
+  let workId: string | undefined;
+  try {
+    if (!isRecord(raw))
+      return { ok: false, reason: 'expected a notice object' };
+    const id = raw.workId;
+    if (!isNonEmptyString(id)) {
+      return { ok: false, reason: stringRefusal('notice', 'workId', id) };
+    }
+    workId = id;
+    const events = readEvents(raw.events, 'notice', 'events');
+    if (typeof events === 'string')
+      return { ok: false, reason: events, workId };
+    // Check copied targets, never re-read a potentially mutable raw list.
+    if (
+      !events.every((event): event is WorkEvent =>
+        event.targets.every((target) => target.kind === 'session'),
+      )
+    ) {
+      return { ok: false, reason: 'notice targets must be Sessions', workId };
+    }
+    return { ok: true, batch: { workId, events } };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `notice could not be read: ${messageOf(error)}`,
+      workId,
+    };
+  }
+}
+
 export function isEventList(
   value: unknown,
 ): value is readonly BufferedServerEvent[] {
@@ -38,20 +79,31 @@ export function isEventList(
 // Returning refusals keeps the catch for input-thrown values, which may resist
 // even `instanceof` inspection.
 
+// An Array proxy can change length between the non-empty check and iteration.
+function readList(
+  value: unknown,
+): { items: readonly unknown[]; count: number } | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const count = value.length;
+  return Number.isSafeInteger(count) && count > 0
+    ? { items: value, count }
+    : undefined;
+}
+
 function readEvents(
   value: unknown,
   scope: string,
   field: string,
 ): BufferedServerEvent[] | string {
-  if (!Array.isArray(value) || value.length === 0) {
+  const list = readList(value);
+  if (!list) {
     return refusal(scope, field, 'a non-empty array of events', value);
   }
   const listPath = `${scope}.${field}`;
-  const count = value.length;
   const events: BufferedServerEvent[] = [];
-  for (let index = 0; index < count; index += 1) {
+  for (let index = 0; index < list.count; index += 1) {
     const eventPath = `${listPath}[${index}]`;
-    const element = ownElement(value, index);
+    const element = ownElement(list.items, index);
     if (!isRecord(element)) {
       return refusal(listPath, eventPath, 'an object', element);
     }
@@ -72,15 +124,15 @@ function readTargets(
   value: unknown,
   eventPath: string,
 ): ServerEventTarget[] | string {
-  if (!Array.isArray(value) || value.length === 0) {
+  const list = readList(value);
+  if (!list) {
     return refusal(eventPath, 'targets', 'a non-empty array of targets', value);
   }
   const listPath = `${eventPath}.targets`;
-  const count = value.length;
   const targets: ServerEventTarget[] = [];
-  for (let index = 0; index < count; index += 1) {
+  for (let index = 0; index < list.count; index += 1) {
     const targetPath = `${listPath}[${index}]`;
-    const element = ownElement(value, index);
+    const element = ownElement(list.items, index);
     if (!isRecord(element)) {
       return refusal(listPath, targetPath, 'an object', element);
     }

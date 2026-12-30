@@ -7,13 +7,21 @@ import type {
 } from '../../src/ipc/spawn-port.ts';
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import type { Extension, StartupContext } from '../../src/server/extension.ts';
+import type { ServerProcessOptions } from '../../src/server/server-process-options.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';
 import { createInMemoryChannelPair } from '../fixtures/in-memory-channel.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { runServerProcessWithTestOptions } from './run-server-process.ts';
 import { parseLine, received } from './server-process.ts';
 
-export interface ActivationHarnessOptions {
+export interface ActivationHarnessOptions extends Pick<
+  ServerProcessOptions,
+  | 'allowWork'
+  | 'maxPendingWork'
+  | 'maxEventsPerWork'
+  | 'maxEventTargetsPerWork'
+  | 'maxEventBytesPerWork'
+> {
   extensions?: readonly Extension[];
   /** Gates backend creation so a test can hold the Server in `starting`. */
   createBackend?: (context: StartupContext) => Promise<StorageBackend>;
@@ -65,6 +73,11 @@ export function activationHarness(options: ActivationHarnessOptions = {}) {
       return options.createBackend?.(context) ?? new MemoryStorageBackend();
     },
     extensions: options.extensions ?? [],
+    allowWork: options.allowWork,
+    maxPendingWork: options.maxPendingWork,
+    maxEventsPerWork: options.maxEventsPerWork,
+    maxEventTargetsPerWork: options.maxEventTargetsPerWork,
+    maxEventBytesPerWork: options.maxEventBytesPerWork,
     timeoutMs: 1000,
     maxEventsPerRequest: options.maxEventsPerRequest,
     logger,
@@ -101,7 +114,7 @@ export function types(h: ReturnType<typeof activationHarness>): string[] {
 /**
  * A Server handle for `channel` that reports its exit when the Server sends
  * `closed`. The Portal side of an in-memory pair delivers synchronously, which
- * is what makes "deliver the instant `ready` arrives" reproducible here.
+ * is what makes "grant on `ready`, deliver on `granted`" reproducible here.
  */
 export function linkedServer(channel: IpcChannel): SpawnedServer {
   const exit = Promise.withResolvers<ServerExitStatus>();

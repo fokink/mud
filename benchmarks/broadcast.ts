@@ -1,6 +1,7 @@
 import {
   createJsonLogger,
   IpcExecutor,
+  parseIpcMessage,
   runServerProcess,
   spawnBunServer,
 } from 'mud-framework-core';
@@ -30,6 +31,30 @@ type Workload = (typeof workloads)[number];
 
 const broadcast: Extension = {
   name: 'broadcast',
+  // Benchmark pacing only: emit the next sample when the framework has
+  // processed the last credit, not from a public request handler.
+  startWork({ run, stopping }) {
+    const ids = Array.from({ length: 1024 }, (_, i) => `s${i}`);
+    const payload = 'x'.repeat(1024);
+    let sent = 0;
+    const emit = () => {
+      if (sent >= WARMUP + SAMPLES) {
+        process.off('message', returned);
+        return;
+      }
+      sent += 1;
+      void run((ctx) => ctx.emitToSessions(ids, 'sample', payload));
+    };
+    const returned = (raw: unknown) => {
+      const parsed = parseIpcMessage(raw);
+      if (parsed.ok && parsed.message.type === 'credit') emit();
+    };
+    process.on('message', returned);
+    stopping.addEventListener('abort', () => process.off('message', returned), {
+      once: true,
+    });
+    emit();
+  },
   register(registrar) {
     for (const { method, targets, payloadBytes } of workloads) {
       // Prebuild only the business inputs. emitToSessions builds fresh addresses
@@ -108,14 +133,45 @@ async function main(): Promise<void> {
       }),
     timeoutMs: TIMEOUT_MS,
     maxReplays: 0,
+    maxPendingNotices: 1,
     logger,
   });
   let lines: string[];
   try {
-    await executor.start();
+    const samples: number[] = [];
+    const done = Promise.withResolvers<void>();
+    let last = Bun.nanoseconds();
+    await executor.start(({ events }) => {
+      const now = Bun.nanoseconds();
+      const [sample] = events;
+      if (
+        events.length !== 1 ||
+        sample?.event !== 'sample' ||
+        sample.targets.length !== 1024 ||
+        typeof sample.payload !== 'string' ||
+        sample.payload.length !== 1024
+      ) {
+        done.reject(new Error('unexpected notice batch'));
+        return;
+      }
+      samples.push(now - last);
+      last = now;
+      if (samples.length === WARMUP + SAMPLES) done.resolve();
+    });
+    const timer = setTimeout(
+      () => done.reject(new Error('notice window stalled')),
+      TIMEOUT_MS,
+    );
+    try {
+      await done.promise;
+    } finally {
+      clearTimeout(timer);
+    }
+    const noticeLine = `notice targets 1024  payload bytes 1024  credit 1  cycle ms: ${latencyText(latencyStats(samples.slice(WARMUP)))}`;
     lines = await Array.fromAsync(workloads, (workload) =>
       measure(executor, workload),
     );
+    lines.unshift(noticeLine);
   } finally {
     await executor.close();
   }
@@ -127,6 +183,7 @@ try {
     await runServerProcess({
       createBackend: () => SqliteBackend.open(),
       extensions: [broadcast],
+      allowWork: (extension) => extension === broadcast,
       timeoutMs: TIMEOUT_MS,
       logger,
     });

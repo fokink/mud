@@ -212,13 +212,9 @@ describe('runServerProcess two-phase activation', () => {
 });
 
 describe('readiness barrier ordering', () => {
-  test('executes a request buffered before ready that is flushed on ready', async () => {
-    // The bug this covers: `ready` was sent before the request handler was
-    // installed. Portal flushes its buffer synchronously when it sees `ready`
-    // and may deliver immediately, so the request arrived
-    // while the pre-activation handler was still installed, was ignored, and
-    // ended as FRAMEWORK_TIMEOUT with no replay. Over the in-memory channel the
-    // flush lands inside the `ready` delivery, so this reproduces every run.
+  test('executes a request buffered before ready that is flushed on granted', async () => {
+    // The in-memory channel lets Portal grant and flush inside the `ready`
+    // send. Installing handlers after that send would lose the first request.
     const [portal, serverChannel] = createInMemoryChannelPair();
     let backend: MemoryStorageBackend | undefined;
     const done = runServerProcessWithTestOptions({
@@ -239,8 +235,8 @@ describe('readiness barrier ordering', () => {
     });
 
     // Buffered before the Server is ready, so Portal can only deliver it on
-    // `ready` — the exact ordering the barrier is supposed to make safe.
-    const startPromise = executor.start();
+    // `granted` — the exact ordering the barrier is supposed to make safe.
+    const startPromise = executor.start(() => undefined);
     const outcomePromise = executor.execute({
       requestId: 'req-after-ready',
       connectionId: 'c1',

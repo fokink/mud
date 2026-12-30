@@ -230,7 +230,7 @@ describe('IpcExecutor cancel', () => {
 
     // Nothing was accepted under that id, so there is nothing to tell the
     // Server: only the handshake ever went out.
-    expectHandshake(server);
+    expectHandshake(server, true);
     expect(h.logs().some((line) => line.msg === 'request cancelled')).toBe(
       false,
     );

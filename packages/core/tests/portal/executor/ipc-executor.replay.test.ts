@@ -70,6 +70,69 @@ describe('IpcExecutor replay', () => {
     await h.executor.close();
   });
 
+  test('an old generation can settle its replayed attempt but not a new one sent elsewhere', async () => {
+    const h = harness();
+    const old = await started(h);
+    const original = h.executor.execute(request());
+    old.crash();
+    await advanceTimersByTime(1);
+    const current = serverAt(h, 1);
+    current.send(readyMessage());
+    expect(requestIds(current)).toEqual(['req-1']);
+    old.send(successMessage('req-1', 1, 'original'));
+    current.send(successMessage('req-1', 1, 'replay'));
+    expect(await original).toEqual({ ok: true, result: 'original' });
+
+    const fresh = h.executor.execute(request());
+    old.send(
+      successMessage('req-1', 2, 'not delivered', {
+        type: 'bind',
+        sessionId: 'other',
+      }),
+    );
+    current.send(successMessage('req-1', 2, 'current'));
+    expect(await fresh).toEqual({ ok: true, result: 'current' });
+    await h.executor.close();
+  });
+
+  test('a serving generation cannot settle an attempt buffered during a switch', async () => {
+    const h = harness();
+    const old = await started(h);
+    const switching = h.executor.switchTo({
+      spawn: () => h.makeServer({ readyOnActivate: true }),
+    });
+    const pending = h.executor.execute(request());
+    old.send(successMessage('req-1', 1, 'not sent'));
+    await switching;
+    const current = serverAt(h, 1);
+    expect(requestIds(old)).toEqual([]);
+    expect(requestIds(current)).toEqual(['req-1']);
+    current.send(successMessage('req-1', 1, 'delivered'));
+    expect(await pending).toEqual({ ok: true, result: 'delivered' });
+    expect(
+      h.logs().filter((line) => line.msg === 'ipc message rejected'),
+    ).toMatchObject([{ level: 'warn', reason: 'result without delivery' }]);
+    await h.executor.close();
+  });
+
+  test('accepts a synchronous result before the request send returns', async () => {
+    const h = harness();
+    const server = await started(h);
+    const channel = server.handle.channel;
+    const send = channel.send.bind(channel);
+    channel.send = (message) => {
+      send(message);
+      if (message.type === 'request')
+        server.send(
+          successMessage(message.requestId, message.attemptId, 'sync'),
+        );
+    };
+    const pending = h.executor.execute(request());
+    server.send(successMessage('req-1', 1, 'late'));
+    expect(await pending).toEqual({ ok: true, result: 'sync' });
+    await h.executor.close();
+  });
+
   test('gives up with FRAMEWORK_REPLAY_EXHAUSTED after maxReplays', async () => {
     const h = harness({ timeoutMs: 5000, maxReplays: 1 });
     const first = await started(h);
@@ -234,7 +297,7 @@ describe('IpcExecutor replay', () => {
 
   test('resumes the flush after a mid-flush delivery failure', async () => {
     const h = harness({ timeoutMs: 5000 });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const first = serverAt(h, 0);
     // The second delivery kills the link: the flush must stop, then replay
     // everything unsent on the replacement without dropping or duplicating.

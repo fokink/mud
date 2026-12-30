@@ -274,7 +274,7 @@ describe('IpcExecutor timeout', () => {
 
   test('does not deliver a buffered request whose deadline a shorter ceiling moved into the past', async () => {
     const h = harness({ timeoutMs: 5000 });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
 
     const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
@@ -338,6 +338,7 @@ describe('IpcExecutor timeout', () => {
       expect(messagesOf(server).map((sent) => sent.type)).toEqual([
         'hello',
         'activate',
+        'grant',
         'request',
       ]);
       await h.executor.close();

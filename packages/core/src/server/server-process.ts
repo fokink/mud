@@ -30,6 +30,7 @@ import {
 } from './server-shutdown.ts';
 import type { ServerStartup, StartupAbortTrigger } from './server-startup.ts';
 import { ServerStartupError } from './server-startup.ts';
+import { WorkPermit } from './work-permit.ts';
 
 export type { ServerProcessOptions };
 
@@ -118,6 +119,7 @@ class ServerProcess {
    * One flag for both: they are the same fault.
    */
   private preReadyInputLogged = false;
+  private permit?: WorkPermit;
   /**
    * What a stop request must close: the start from `activate` on, then the
    * running Server. Stored because the parent-liveness poll fires outside the
@@ -301,6 +303,35 @@ class ServerProcess {
       case 'activate':
         this.onActivate();
         return;
+      case 'grant':
+      case 'credit':
+      case 'revoke':
+        try {
+          if (
+            (this.phase === 'active' || message.type === 'credit') &&
+            this.permit?.accept(message)
+          )
+            return;
+          this.logger.warn(
+            {
+              code: 'UNEXPECTED_IPC_MESSAGE',
+              reason: `unexpected ${message.type} for generation ${message.generation}`,
+            },
+            'ipc message ignored',
+          );
+        } catch (error) {
+          const reason = messageOf(error);
+          this.logger.error(
+            {
+              code: 'WORK_GRANT_FAILED',
+              reason,
+              generation: message.generation,
+            },
+            'run permission failed',
+          );
+          this.onHandlerError(reason);
+        }
+        return;
       case 'request':
       case 'cancel':
         this.onInput(message);
@@ -308,6 +339,8 @@ class ServerProcess {
       case 'shutdown':
         this.onShutdown(message);
         return;
+      case 'notice':
+      case 'granted':
       case 'prepared':
       case 'ready':
       case 'result':
@@ -556,6 +589,12 @@ class ServerProcess {
       isActive: () => this.phase === 'active',
       attach: (runtime, runner) => {
         this.closeTarget = { runtime, runner };
+        this.permit = new WorkPermit(
+          runtime.execution,
+          runtime.triggers,
+          this.logger,
+          (message) => this.sendQuietly(message, message.type),
+        );
       },
       sendBarrier: (message, what) => {
         this.sendBarrier(message, what);

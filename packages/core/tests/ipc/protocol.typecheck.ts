@@ -51,3 +51,17 @@ export function checkAttempts(send: (message: IpcMessage) => void): void {
   // @ts-expect-error -- undefined is not a failure echo
   send({ ...failure, attemptId: undefined });
 }
+
+export function checkNotices(send: (message: IpcMessage) => void): void {
+  const target = { kind: 'connection', connectionId: 'c' } as const;
+  send({
+    type: 'notice',
+    workId: 'w',
+    // @ts-expect-error Autonomous events only name Sessions, never connections.
+    events: [{ targets: [target], event: 'tick', payload: 1 }],
+  });
+  // @ts-expect-error A request cannot be used as a notice identity.
+  send({ type: 'notice', requestId: 'r', attemptId: 1, events: [] });
+  // @ts-expect-error Bare permissions are not valid without a generation and window.
+  send({ type: 'grant' });
+}

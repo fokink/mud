@@ -88,12 +88,14 @@ export class VersionSwitchPhases {
       } catch (error) {
         // The process died between the switch and this send; the channel close
         // handler reports the same thing.
+        previous.handshakePhase = 'sealed';
         logger.warn(
           { pid: previous.pid, reason: messageOf(error) },
           'shutdown message could not be sent',
         );
       }
       const acknowledged = await this.awaitPreviousClosed(op, previous);
+      previous.handshakePhase = 'sealed';
       if (op.abortError !== undefined) {
         op.failure = op.abortError;
         return false;
@@ -185,7 +187,7 @@ export class VersionSwitchPhases {
     if (!ready || op.abortError !== undefined) {
       return;
     }
-    if (staged.closed || staged.exited) {
+    if (staged.closed || staged.exited || op.stagedLost !== undefined) {
       // The barrier resolved, but the process died before this continuation
       // ran. Promoting a dead generation would leave `status = 'ready'` with no
       // Server behind it — a state only a crash could leave, and only after the
@@ -197,15 +199,27 @@ export class VersionSwitchPhases {
       op.failure ??= op.stagedLost;
       return;
     }
-    // Promote: the replacement becomes the current Server and the barrier is
-    // the only thing that releases the buffered requests to it.
+    // Promotion selects the writer. Only grant acknowledgement releases requests.
     op.promoted = true;
-    this.deps.slot.markReady(staged);
+    this.deps.slot.selectReplacement(staged);
     // A crash after this point restarts the process factory that is now
     // serving. A rollback keeps the old one because this only runs after the
     // promotion succeeded.
     this.deps.adoptSpawn(op.spawn);
     this.deps.clearRestartTimer();
+    this.deps.grant(staged);
+    const confirmed = await this.awaitBarrier(
+      op,
+      op.granted,
+      'confirm grant',
+      this.deps.startTimeoutMs,
+    );
+    if (op.abortError !== undefined || op.promotedLost) return;
+    if (!confirmed) {
+      this.deps.lose(staged, 'grant acknowledgement timed out');
+      return;
+    }
+    this.deps.slot.markReady(staged);
     this.deps.startStableTimer();
     if (staged.declaredMaxDurationMs !== undefined) {
       this.deps.adoptCeiling(staged.declaredMaxDurationMs);

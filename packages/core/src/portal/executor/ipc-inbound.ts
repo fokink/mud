@@ -2,6 +2,7 @@ import type { ResultMessage } from '../../ipc/protocol.ts';
 import { parseIpcMessage } from '../../ipc/protocol.ts';
 import type { Logger } from '../../logging/types.ts';
 import { messageOf } from '../../shared/validation.ts';
+import type { NoticeIngress } from './notice-ingress.ts';
 import type { ServerSlot, ServerState } from './server-slot.ts';
 import type { SwitchOperation } from './version-switch.ts';
 
@@ -14,18 +15,9 @@ export interface ServerMessageContext {
   readonly logger: Logger;
   /** Sole owner of `status`, `server` and the in-flight switch. */
   readonly slot: ServerSlot<SwitchOperation>;
-  /**
-   * Marks `server` live: the slot transition, the stability clock and the
-   * backend's declared ceiling. Returns the ceiling now in force, which is what
-   * the `server ready` line reports.
-   */
-  adoptReady(server: ServerState, declaredMaxDurationMs: number): number;
-  /** Re-delivers the buffered requests to the current generation. */
-  pump(): void;
-  /** Releases a `start()` waiting for the readiness barrier. */
-  resolveStart(): void;
+  readonly notices: NoticeIngress;
   /** A `result` message: it settles through the buffer and the ledger. */
-  onResult(message: ResultMessage): void;
+  onResult(server: ServerState, message: ResultMessage): void;
   /** A send failed: the owner decides whether that is a crash or a retirement. */
   onServerLost(
     server: ServerState,
@@ -56,6 +48,9 @@ export function onServerMessage(
       { pid: server.pid, reason: parsed.reason },
       'ipc message rejected',
     );
+    if (parsed.rejectedNoticeId !== undefined) {
+      context.notices.returnCredit(server, parsed.rejectedNoticeId);
+    }
     return;
   }
   const message = parsed.message;
@@ -71,8 +66,19 @@ export function onServerMessage(
         message.capabilities.maxTransactionDurationMs,
       );
       return;
+    case 'granted':
+      context.notices.acknowledge(server, message.generation);
+      return;
+    case 'notice':
+      void context.notices.accept(server, message);
+      return;
     case 'result':
-      context.onResult(message);
+      if (server.ready) context.onResult(server, message);
+      else
+        context.logger.warn(
+          { pid: server.pid, reason: 'result before grant' },
+          'ipc message rejected',
+        );
       return;
     case 'closed':
       onClosed(context, server, message.reason);
@@ -81,6 +87,9 @@ export function onServerMessage(
     case 'request':
     case 'cancel':
     case 'shutdown':
+    case 'grant':
+    case 'revoke':
+    case 'credit':
     case 'activate':
       // Valid shape, wrong direction: a Server must not send these.
       context.logger.warn(
@@ -96,6 +105,7 @@ function onClosed(
   reason: string,
 ): void {
   server.closedSignal.resolve();
+  server.handshakePhase = 'sealed';
   if (server.retiring) {
     // The previous process finished its graceful close; the switch waits on
     // its own signal for this before it may activate the replacement.
@@ -110,22 +120,14 @@ function onClosed(
     context.resolveClosed(server);
     return;
   }
-  if (context.slot.switching?.staged === server) {
-    // A prepared process has no storage to close, so this is not a shutdown
-    // ack; the exit that follows is what the switch reacts to.
-    context.logger.warn(
-      { pid: server.pid, reason },
-      'replacement server closed before activation',
-    );
-    return;
-  }
-  // Unsolicited: the process exit that follows is what actually matters,
-  // and it arrives through `exited`/`onClose`. Not a shutdown ack, so
-  // close() must still be able to kill a process that stays alive.
+  // Unsolicited closure seals the window, but is never an exit confirmation.
   context.logger.warn(
     { pid: server.pid, reason },
-    'server closed without being asked',
+    context.slot.switching?.staged === server
+      ? 'replacement server closed before activation'
+      : 'server closed without being asked',
   );
+  context.onServerLost(server, null, null, `unexpected closed: ${reason}`);
 }
 
 /**
@@ -202,40 +204,34 @@ function onReady(
     return;
   }
   const op = context.slot.switching;
-  if (op?.staged === server) {
-    if (server.handshakePhase !== 'awaiting-ready') {
-      context.logger.debug({ pid }, 'ready before activation; ignored');
-      return;
-    }
-    server.handshakePhase = 'ready';
-    server.ready = true;
-    server.pid = pid;
-    server.declaredMaxDurationMs = declaredMaxDurationMs;
-    op.ready.seen = true;
-    op.ready.resolve();
-    return;
-  }
-  if (context.slot.server !== server || server.closed) {
+  const staged = op?.staged === server;
+  if (
+    (!staged && context.slot.server !== server) ||
+    server.closed ||
+    server.exited
+  ) {
     context.logger.debug(
       { pid },
       'ready from a server generation already given up',
     );
     return;
   }
-  if (server.ready) {
-    context.logger.debug({ pid }, 'duplicate ready ignored');
-    return;
-  }
   if (server.handshakePhase !== 'awaiting-ready') {
-    context.logger.debug({ pid }, 'ready before activation; ignored');
+    context.logger.debug(
+      { pid },
+      server.ready
+        ? 'duplicate ready ignored'
+        : 'ready before activation; ignored',
+    );
     return;
   }
-  server.handshakePhase = 'ready';
-  server.ready = true;
+  server.handshakePhase = 'initialized';
   server.pid = pid;
   server.declaredMaxDurationMs = declaredMaxDurationMs;
-  const effectiveTimeoutMs = context.adoptReady(server, declaredMaxDurationMs);
-  context.logger.info({ pid, effectiveTimeoutMs }, 'server ready');
-  context.resolveStart();
-  context.pump();
+  if (staged) {
+    op.ready.seen = true;
+    op.ready.resolve();
+    return;
+  }
+  context.notices.grant(server);
 }

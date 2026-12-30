@@ -1,13 +1,14 @@
 import type { Logger } from '../logging/types.ts';
 import type {
   BufferedServerEvent,
+  WorkEvent,
   ServerEventTarget,
 } from '../shared/events.ts';
 import type { SessionChange } from '../shared/executor.ts';
 import { elapsedMs } from '../shared/timeout.ts';
 import { assertPositiveSafeInteger, isRecord } from '../shared/validation.ts';
 import type { ReadStatement, StorageTransaction } from '../storage/types.ts';
-import type { WorkEvent, WorkLimits } from './work.ts';
+import type { WorkLimits } from './work.ts';
 
 export interface StorageScope {
   active: boolean;

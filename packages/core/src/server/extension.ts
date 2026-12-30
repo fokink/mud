@@ -1,5 +1,6 @@
 import type { StorageRequirements } from '../storage/requirements.ts';
 import type { Handler, HandlerOptions } from './dispatcher.ts';
+import type { WorkSource } from './work.ts';
 
 /**
  * What an Extension may declare for one handler. The owning Extension is
@@ -55,6 +56,8 @@ export interface Extension {
    * startup instead of being skipped.
    */
   readonly required?: boolean;
+  /** Synchronously install triggers after selection and explicit approval only. */
+  readonly startWork?: (source: WorkSource) => undefined;
   register(
     registrar: ExtensionRegistrar,
     context: StartupContext,

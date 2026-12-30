@@ -140,7 +140,7 @@ describe('IpcExecutor close', () => {
     const { logger, lines, sinkThrows } = throwingSink('request rejected');
     const h = harness({ timeoutMs: 5000, logger });
     const { executor } = h;
-    const startPromise = executor.start();
+    const startPromise = executor.start(h.receive);
     serverAt(h, 0).send(readyMessage());
     await startPromise;
 
@@ -170,7 +170,7 @@ describe('IpcExecutor close', () => {
   test('close fails a request that never reached a server', async () => {
     const h = harness({ timeoutMs: 5000 });
     // Started but never ready: the request is buffered, not delivered.
-    void h.executor.start().catch(() => undefined);
+    void h.executor.start(h.receive).catch(() => undefined);
     await flushMicrotasks();
 
     const outcomePromise = h.executor.execute(request({ requestId: 'queued' }));
@@ -203,7 +203,7 @@ describe('IpcExecutor close', () => {
     const { logger, sinkThrows } = throwingSink('pending request failed');
     const h = harness({ timeoutMs: 5000, shutdownTimeoutMs: 20, logger });
     const { executor } = h;
-    const startPromise = executor.start();
+    const startPromise = executor.start(h.receive);
     serverAt(h, 0).send(readyMessage());
     await startPromise;
 
@@ -231,7 +231,7 @@ describe('IpcExecutor close', () => {
     );
     const h = harness({ timeoutMs: 5000, shutdownTimeoutMs: 20, logger });
     const { executor } = h;
-    const startPromise = executor.start();
+    const startPromise = executor.start(h.receive);
     serverAt(h, 0).send(readyMessage());
     await startPromise;
 
@@ -327,7 +327,7 @@ describe('IpcExecutor close', () => {
     // `closed` without an exit: the acknowledgement must not be treated as
     // "the process is gone", or the storage would be reopened too early.
     const h = harness({ timeoutMs: 5000, exitOnShutdown: false });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
     server.send(readyMessage());
     await startPromise;
@@ -384,7 +384,7 @@ describe('IpcExecutor close', () => {
     // `closed` means "finished writing", not "the process is gone". close() must
     // not return while the process may still hold the storage.
     const h = harness({ timeoutMs: 5000, exitOnShutdown: false });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
     server.send(readyMessage());
     await startPromise;

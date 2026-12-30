@@ -22,7 +22,7 @@ describe('IpcExecutor health', () => {
 
   test('is starting while the first handshake is still pending', async () => {
     const h = harness({ timeoutMs: 5000 });
-    const start = h.executor.start();
+    const start = h.executor.start(h.receive);
 
     expect(h.executor.health()).toEqual({ state: 'starting', ready: false });
     await flushMicrotasks();
@@ -124,7 +124,7 @@ describe('IpcExecutor health', () => {
       killExits: false,
       shutdownTimeoutMs: 20,
     });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     serverAt(h, 0).send(readyMessage());
     await startPromise;
 
@@ -149,7 +149,7 @@ describe('IpcExecutor health', () => {
       killExits: false,
       startTimeoutMs: 20,
     });
-    const start = h.executor.start();
+    const start = h.executor.start(h.receive);
     const server = serverAt(h, 0);
 
     const failure = rejectionOf(start);
@@ -174,7 +174,7 @@ describe('IpcExecutor health', () => {
       restartBackoffMs: 1,
       startTimeoutMs: 20,
     });
-    const start = h.executor.start();
+    const start = h.executor.start(h.receive);
     const first = serverAt(h, 0);
     first.send({ type: 'prepared', pid: 4242 });
     await flushMicrotasks();
@@ -205,7 +205,7 @@ describe('IpcExecutor health', () => {
       startTimeoutMs: 20,
     });
 
-    const failure = rejectionOf(h.executor.start());
+    const failure = rejectionOf(h.executor.start(h.receive));
     await advanceTimersByTime(20);
     const error = await failure;
 

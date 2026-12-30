@@ -74,7 +74,7 @@ describe('IpcExecutor multi-generation recovery', () => {
         // so this is the production crash ordering.
         closeChannelOnExit: true,
       });
-      const startPromise = h.executor.start();
+      const startPromise = h.executor.start(h.receive);
       const gen1 = serverAt(h, 0);
       gen1.send(readyMessage());
       await startPromise;
@@ -258,7 +258,7 @@ describe('IpcExecutor multi-generation recovery', () => {
         killExits: false,
         restartBackoffMs: 100,
       });
-      const startPromise = h.executor.start();
+      const startPromise = h.executor.start(h.receive);
       const gen1 = serverAt(h, 0);
       gen1.send(readyMessage());
       await startPromise;
@@ -384,7 +384,7 @@ describe('IpcExecutor multi-generation recovery', () => {
         restartBackoffMs: 1,
         logger: createJsonLogger({ level: 'debug', sink: () => undefined }),
       });
-      const startPromise = executor.start();
+      const startPromise = executor.start(() => undefined);
       const gen1 = servers[0];
       if (gen1 === undefined) {
         throw new Error('the first server was never spawned');
@@ -448,7 +448,7 @@ describe('IpcExecutor multi-generation recovery', () => {
         maxReplays: 1,
         restartBackoffMs: 100,
       });
-      const startPromise = h.executor.start();
+      const startPromise = h.executor.start(h.receive);
       const gen1 = serverAt(h, 0);
       gen1.send(readyMessage());
       await startPromise;

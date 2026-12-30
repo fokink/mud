@@ -21,7 +21,7 @@ import {
 describe('IpcExecutor logger safety', () => {
   test('starts, executes and cancels with a throwing logger', async () => {
     const h = harness({ timeoutMs: 5000, logger: throwingLogger() });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
     server.send(readyMessage());
     // `onReady` logs before it resolves the start waiter: a throwing logger
@@ -79,7 +79,7 @@ describe('IpcExecutor logger safety', () => {
         startTimeoutMs: 10,
         logger: throwingLogger(),
       });
-      const startPromise = h.executor.start();
+      const startPromise = h.executor.start(h.receive);
 
       const failed = rejectionOf(startPromise);
       vi.advanceTimersByTime(10);

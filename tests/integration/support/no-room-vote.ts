@@ -34,6 +34,7 @@ function serverPidOf(line: string): number | undefined {
     const parsed = parseJsonLine(line);
     if (
       (parsed.msg === 'server ready' ||
+        parsed.msg === 'replacement server ready' ||
         parsed.msg === 'server process ready') &&
       typeof parsed.pid === 'number' &&
       Number.isInteger(parsed.pid) &&

@@ -421,7 +421,7 @@ describe('IpcExecutor result', () => {
       timeoutMs: 1000,
     });
 
-    const startPromise = executor.start();
+    const startPromise = executor.start(() => undefined);
     server.send(readyMessage());
     await startPromise;
 

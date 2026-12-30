@@ -1,10 +1,10 @@
 import type { Logger } from '../logging/types.ts';
+import { checkNoticeBatch } from '../shared/event-list.ts';
 import type {
   BufferedServerEvent,
   ServerEvent,
   ServerEventTarget,
 } from '../shared/events.ts';
-import { createEventId } from '../shared/events.ts';
 import type { EncodedEvent, EventDeliveryHost } from './event-frame.ts';
 import {
   closedReason,
@@ -60,6 +60,18 @@ export function deliverServerEvent(
   }
   const deliveries: Promise<void>[] = [];
   for (const target of event.targets) {
+    // A custom codec or a synchronous transport callback can re-enter stop().
+    if (!host.acceptingEvents()) {
+      warnDropped(
+        host,
+        event,
+        target.kind === 'session'
+          ? { targetKind: 'session', sessionId: target.sessionId }
+          : { targetKind: 'connection', connectionId: target.connectionId },
+        'shutdown',
+      );
+      continue;
+    }
     deliveries.push(deliverEncoded(host, event, target, encoded));
   }
   // One delivery already resolves to void when its target is done. Only a
@@ -69,31 +81,47 @@ export function deliverServerEvent(
     : Promise.all(deliveries).then(() => undefined);
 }
 
-/**
- * Delivers the events of one success, numbered `${requestId}:${index}` in
- * emission order. Called after the Session change and before the response,
- * so a Session the request bound already resolves to its new holder.
- */
-export function deliverRequestEvents(
-  host: EventDeliveryHost,
-  requestId: string,
-  events: readonly BufferedServerEvent[],
-  logger: Logger,
-): void {
-  if (!host.acceptingEvents()) {
-    // The shutdown summary counts only frames already queued, so a request
-    // that finishes during the drain reports its own.
-    logger.warn(
-      { code: 'EVENTS_DROPPED', count: events.length, reason: 'shutdown' },
-      'request events dropped at shutdown',
+/** Custom executors cannot use this entry point to address a connection. */
+export function receiveNotice(host: EventDeliveryHost, raw: unknown): void {
+  const checked = checkNoticeBatch(raw);
+  if (!checked.ok) {
+    host.logger.warn(
+      { code: 'INVALID_NOTICE', reason: checked.reason },
+      'notice rejected',
     );
     return;
   }
+  const { workId, events } = checked.batch;
+  deliverEventBatch(host, { workId }, events, host.logger.child({ workId }));
+}
+
+/** Both sources hand off to bounded buffers, never wait for socket writes. */
+export function deliverEventBatch(
+  host: EventDeliveryHost,
+  source: { requestId: string } | { workId: string },
+  events: readonly BufferedServerEvent[],
+  logger: Logger,
+): void {
   for (const [index, event] of events.entries()) {
-    // Delivery logs its own failures; this keeps an unexpected rejection off
-    // the unhandled-rejection path.
+    if (!host.acceptingEvents()) {
+      logger.warn(
+        {
+          code: 'EVENTS_DROPPED',
+          count: events.length - index,
+          reason: 'shutdown',
+        },
+        'requestId' in source
+          ? 'request events dropped at shutdown'
+          : 'work events dropped at shutdown',
+      );
+      return;
+    }
+    const eventId =
+      'requestId' in source
+        ? `${source.requestId}:${index}`
+        : `work:${source.workId}#${index}`;
     void deliverServerEvent(host, {
-      eventId: createEventId(requestId, index),
+      eventId,
       targets: event.targets,
       event: event.event,
       payload: event.payload,
