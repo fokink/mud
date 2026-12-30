@@ -63,7 +63,7 @@ export async function startAndServe(deps: ActivationDeps): Promise<void> {
     return;
   }
   const runner = new RequestRunner({
-    runtime,
+    dispatcher: runtime.dispatcher,
     logger,
     send: (message, what) => deps.sendQuietly(message, what),
     // The phase stays in the facade: `shutdown` owns it, and the runner only

@@ -1,11 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 
+import { rejectionOf } from 'mud-framework-test-support';
+
 import type { ExtensionRegistrar } from '../../src/index.ts';
+import { callbackCompletion } from '../support/dispatcher.ts';
 import {
   echoRegistration,
+  messageTypes,
   requestMessage,
   results,
   startRequestServer,
+  startupFailure,
 } from '../support/server-process.ts';
 
 function replaceEcho(registrar: ExtensionRegistrar): void {
@@ -14,30 +19,73 @@ function replaceEcho(registrar: ExtensionRegistrar): void {
   });
 }
 
-// main @ d3dea64: these overrides are observed behavior, not guarantees.
-// Update both cases when registration rejects conflicts and ends at startup.
-describe('runServerProcess registration (observed main baseline)', () => {
-  test('the second extension registering the same method wins', async () => {
-    const harness = startRequestServer({
-      extensions: [
-        { name: 'original', register: echoRegistration },
-        { name: 'replacement', register: replaceEcho },
-      ],
-    });
-    try {
-      await harness.ready;
-      harness.portal.send(requestMessage({ payload: 'original' }));
-      await harness.received();
-      expect(results(harness.messages)).toMatchObject([
-        { ok: true, result: 'replacement' },
-      ]);
-    } finally {
-      await harness.stop();
-    }
-  });
+describe('runServerProcess registration', () => {
+  test.each([true, false])(
+    'a duplicate method names both owners and refuses startup (caught: %p)',
+    async (caught) => {
+      const harness = startRequestServer({
+        extensions: [
+          { name: 'original', register: echoRegistration },
+          {
+            name: 'replacement',
+            register(registrar) {
+              if (caught)
+                expect(() => replaceEcho(registrar)).toThrow(
+                  /echo.*original.*replacement/,
+                );
+              else replaceEcho(registrar);
+            },
+          },
+        ],
+      });
+      const failure = await startupFailure(harness.done);
+      expect(failure.reason).toMatch(/echo.*original.*replacement/);
+      expect(messageTypes(harness.messages)).toEqual(['prepared']);
+      expect(
+        harness.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
+      ).toMatchObject([{ reason: failure.reason }]);
+    },
+  );
 
-  test('a retained registrar can replace a method after ready', async () => {
+  test.each(['replacement', 'later'] as const)(
+    'a duplicate method remains diagnosable when the %s extension throws another error',
+    async (failing) => {
+      const harness = startRequestServer({
+        extensions: [
+          { name: 'original', register: echoRegistration },
+          {
+            name: 'replacement',
+            register(registrar) {
+              try {
+                replaceEcho(registrar);
+              } catch (error) {
+                if (failing === 'replacement')
+                  throw new Error('hook failed', { cause: error });
+                if (error instanceof Error)
+                  error.message = 'conflict swallowed';
+              }
+            },
+          },
+          {
+            name: 'later',
+            register() {
+              throw new Error('later hook failed');
+            },
+          },
+        ],
+      });
+      const failure = await startupFailure(harness.done);
+      expect(failure.reason).toMatch(/echo.*original.*replacement/);
+      expect(messageTypes(harness.messages)).toEqual(['prepared']);
+      expect(
+        harness.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
+      ).toMatchObject([{ reason: failure.reason }]);
+    },
+  );
+
+  test('a retained registrar is revoked before the next hook and after ready', async () => {
     const saved = Promise.withResolvers<ExtensionRegistrar>();
+    const microtask = Promise.withResolvers<void>();
     const harness = startRequestServer({
       extensions: [
         {
@@ -45,24 +93,114 @@ describe('runServerProcess registration (observed main baseline)', () => {
           register(registrar) {
             echoRegistration(registrar);
             saved.resolve(registrar);
+            queueMicrotask(() => {
+              try {
+                registrar.register('extra', async () => null);
+                microtask.resolve();
+              } catch (error) {
+                microtask.reject(error);
+              }
+            });
+            void microtask.promise.catch(() => undefined);
+          },
+        },
+        {
+          name: 'other',
+          async register() {
+            const retained = await saved.promise;
+            expect(() => replaceEcho(retained)).toThrow(
+              /closed.*original.*echo/,
+            );
           },
         },
       ],
     });
     try {
       await harness.ready;
+      expect((await rejectionOf(microtask.promise)).message).toMatch(
+        /closed.*original.*extra/,
+      );
+      const registrar = await saved.promise;
+      expect(() => replaceEcho(registrar)).toThrow(/closed.*original.*echo/);
       harness.portal.send(requestMessage({ payload: 'original' }));
       await harness.received();
-
-      replaceEcho(await saved.promise);
-      harness.portal.send(requestMessage({ requestId: 'req-2', attemptId: 2 }));
-      await harness.received(2);
       expect(results(harness.messages)).toMatchObject([
-        { requestId: 'req-1', ok: true, result: 'original' },
-        { requestId: 'req-2', ok: true, result: 'replacement' },
+        { ok: true, result: 'original' },
       ]);
     } finally {
       await harness.stop();
     }
+  });
+
+  test.each(['native', 'subclass', 'thenable'] as const)(
+    'an earlier promise reaction cannot register after the async hook settled (%s)',
+    async (kind) => {
+      const completion = callbackCompletion(kind);
+      const observed: unknown[] = [];
+      const h = startRequestServer({
+        extensions: [
+          {
+            name: 'async',
+            register(registrar, ctx) {
+              void completion.promise.then(() => {
+                for (const late of [
+                  () => replaceEcho(registrar),
+                  () => ctx.onDispose(() => undefined),
+                ]) {
+                  try {
+                    late();
+                  } catch (error) {
+                    observed.push(error);
+                  }
+                }
+                return undefined;
+              });
+              completion.resolve();
+              return completion.promise;
+            },
+          },
+        ],
+      });
+      try {
+        await h.ready;
+        expect(observed).toMatchObject([
+          { message: expect.stringMatching(/closed.*async.*echo/) },
+          { message: expect.stringMatching(/closed.*async.*resource/) },
+        ]);
+      } finally {
+        await h.stop();
+      }
+    },
+  );
+
+  test('aborting registration revokes it even inside the startup abort listener', async () => {
+    const saved = Promise.withResolvers<ExtensionRegistrar>();
+    const errors: unknown[] = [];
+    const harness = startRequestServer({
+      extensions: [
+        {
+          name: 'paused',
+          register(registrar, { signal }) {
+            saved.resolve(registrar);
+            signal.addEventListener('abort', () => {
+              try {
+                replaceEcho(registrar);
+              } catch (error) {
+                errors.push(error);
+              }
+            });
+            return new Promise<void>(() => undefined);
+          },
+        },
+      ],
+    });
+    const registrar = await saved.promise;
+    harness.portal.send({ type: 'shutdown', timeoutMs: 1000 });
+    await harness.done;
+    expect(errors).toMatchObject([
+      { message: expect.stringMatching(/closed.*paused.*echo/) },
+    ]);
+    expect(() => replaceEcho(registrar)).toThrow(/closed.*paused.*echo/);
+    expect(messageTypes(harness.messages)).toEqual(['prepared', 'closed']);
   });
 });

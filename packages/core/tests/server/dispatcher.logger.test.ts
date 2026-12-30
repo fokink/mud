@@ -31,7 +31,7 @@ describe('Dispatcher logger safety', () => {
       result: 'ok',
       sessionChange: { type: 'bind', sessionId: 's1' },
     });
-    await dispatcher.close();
+    dispatcher.execution.stop();
   }, 2000);
 
   test('keeps the unknown-method rejection type when the logger throws', async () => {
@@ -46,7 +46,7 @@ describe('Dispatcher logger safety', () => {
     );
 
     expect(error).toBeInstanceOf(UnknownHandlerError);
-    await dispatcher.close();
+    dispatcher.execution.stop();
   }, 2000);
 
   test('still times out a hanging handler when the logger throws', async () => {
@@ -73,7 +73,7 @@ describe('Dispatcher logger safety', () => {
       await entered.promise;
       vi.advanceTimersByTime(10);
       expect(await failed).toBeInstanceOf(FrameworkTimeoutError);
-      await dispatcher.close();
+      dispatcher.execution.stop();
     } finally {
       vi.useRealTimers();
     }

@@ -4,11 +4,11 @@ import { checkBackendCapabilities } from '../storage/capabilities.ts';
 import { degradations } from '../storage/degradations.ts';
 import { unmetRequirements } from '../storage/requirements.ts';
 import type { StorageBackend, StorageCapabilities } from '../storage/types.ts';
-import { DispatcherExecutor } from './dispatcher-executor.ts';
-import { resolveMaxEventsPerRequest } from './dispatcher-scope.ts';
 import { Dispatcher } from './dispatcher.ts';
+import { executionLimits, type ServerExecution } from './execution.ts';
 import type { Extension, ExtensionRegistrar } from './extension.ts';
 import type { ServerProcessOptions } from './server-process-options.ts';
+import { ServerResources } from './server-resources.ts';
 
 /**
  * The process could not reach the readiness barrier: backend creation, the
@@ -51,7 +51,8 @@ export class ServerStartupAbortedError extends Error {
 /** The running pieces a started Server hands to the process that owns it. */
 export interface Runtime {
   readonly dispatcher: Dispatcher;
-  readonly executor: DispatcherExecutor;
+  readonly execution: ServerExecution;
+  readonly resources: ServerResources;
   readonly capabilities: StorageCapabilities;
 }
 
@@ -73,87 +74,40 @@ export interface StartupDeps {
   readonly onFailure: () => void;
 }
 
-/**
- * Brings a Server up to the readiness barrier: backend, capability self-check,
- * degradation warnings, dispatcher and extensions.
- *
- * It deliberately does not send `ready` and does not attach inbound handlers.
- * Both belong to the caller, in one order: install the full handler, set the
- * process active, and only then announce `ready`. A `ready` sent from here would
- * cross the barrier while requests still have nowhere to go, and a Portal that
- * delivers immediately after `ready` would lose
- * them.
- *
- * Opening and closing are split so the caller can bound the close: `run` only
- * opens, `release` stops the start at its next step and aborts the signal its
- * hooks got, and `close` closes what it opened. Business code that never
- * returns therefore cannot hold a stop: a pending `register` is no longer
- * awaited, since the framework gives it no storage to hold open, and a backend
- * still being created is closed once it arrives.
- */
+/** Registration runs only after activation. Shutdown owns cleanup even when
+ * startup fails, so it can use the same deadline for every acquired resource. */
 export class ServerStartup {
-  private readonly deps: StartupDeps;
-  /** Its signal is the one `createBackend` and every `register` get. */
+  readonly resources: ServerResources;
   private readonly stop = new AbortController();
-  /** Set before `createBackend` runs, so a close at any point finds it. */
-  private creating: Promise<StorageBackend> | undefined;
-  /** Only a creation still pending at release can overrun a stop budget. */
-  private creationAtStop: 'pending' | number | undefined;
-  private dispatcher: Dispatcher | undefined;
-  private closing: Promise<void> | undefined;
 
-  constructor(deps: StartupDeps) {
-    this.deps = deps;
+  constructor(private readonly deps: StartupDeps) {
+    this.resources = new ServerResources(deps.logger);
   }
 
-  /** Whether `release` was called; a released start takes no further step. */
   get released(): boolean {
     return this.stop.signal.aborted;
   }
 
-  /** A delayed timeout may run after both creation and close have settled. */
-  wasCreatingBackendAtExpiry(
-    budgetExpiredAt: (at: number) => boolean,
-  ): boolean {
-    return (
-      this.creationAtStop === 'pending' ||
-      (this.creationAtStop !== undefined &&
-        budgetExpiredAt(this.creationAtStop))
-    );
-  }
-
-  /**
-   * Opens the runtime; call once. Rejects with `ServerStartupError` when a step
-   * fails, logged once and with the close of whatever was opened already
-   * begun. Once released it rejects without reporting a failure, because the
-   * caller that released it owns the outcome.
-   */
   async run(): Promise<StartupResult> {
     const { options, logger } = this.deps;
-    let maxEventsPerRequest: number;
+    let limits: ReturnType<typeof executionLimits>;
     try {
-      // The cap is validated before any storage is opened, so an
-      // invalid configuration refuses startup without creating a backend. The
-      // Dispatcher validates again as its own precondition.
-      maxEventsPerRequest = resolveMaxEventsPerRequest(
-        options.maxEventsPerRequest,
-      );
+      limits = executionLimits(options);
     } catch (error) {
       throw this.failure(error);
     }
-    const created = Promise.withResolvers<StorageBackend>();
-    this.creating = created.promise;
-    this.creationAtStop = 'pending';
-    void createBackend(options, this.stop.signal)
-      .finally(() => {
-        this.creationAtStop = this.released ? performance.now() : undefined;
-      })
-      .then(created.resolve, created.reject);
     let backend: StorageBackend;
     try {
-      backend = await created.promise;
+      backend = await this.resources.open(
+        (context) => options.createBackend(context),
+        this.stop.signal,
+      );
     } catch (error) {
-      throw this.failure(error);
+      throw this.failure(
+        new ServerStartupError(
+          `storage backend could not be created: ${messageOf(error)}`,
+        ),
+      );
     }
     if (this.released) {
       throw releasedError();
@@ -187,28 +141,33 @@ export class ServerStartup {
       }
       const dispatcher = new Dispatcher({
         backend,
-        timeoutMs: options.timeoutMs,
-        maxEventsPerRequest,
+        ...limits,
         authorize: options.authorize,
         logger,
       });
-      this.dispatcher = dispatcher;
       runtime = {
         dispatcher,
-        executor: new DispatcherExecutor({ dispatcher }),
+        execution: dispatcher.execution,
+        resources: this.resources,
         capabilities: checked.capabilities,
       };
       // Every Extension is checked against the backend and
       // registered before Portal can deliver anything.
-      skippedExtensions = await registerExtensions(
-        options.extensions,
-        dispatcher,
-        checked.capabilities,
-        logger,
-        this.stop.signal,
-      );
+      try {
+        skippedExtensions = await registerExtensions(
+          options.extensions,
+          dispatcher,
+          checked.capabilities,
+          logger,
+          this.stop.signal,
+          this.resources,
+        );
+      } finally {
+        // A recorded conflict takes precedence even if a hook replaced the
+        // original error or a later extension failed for another reason.
+        dispatcher.seal();
+      }
     } catch (error) {
-      void this.close();
       throw this.failure(error);
     }
     if (this.released) {
@@ -230,53 +189,21 @@ export class ServerStartup {
     // once a request handler exists and the process is active, which cannot be
     // known here. The caller logs and sends `ready` together, so this line would
     // otherwise claim readiness before the wire did.
+    if (this.released) throw releasedError();
+    this.resources.attach(runtime.execution);
     return { runtime, skippedExtensions };
   }
 
-  /**
-   * Stops the start in this turn: the hooks' signal aborts with `trigger` as
-   * its reason before anything else runs, and the start takes no further step.
-   * Then closes what it opened; see `close`.
-   */
-  release(trigger: StartupAbortTrigger, reason: string): Promise<void> {
+  release(trigger: StartupAbortTrigger, reason: string): void {
+    this.resources.markStopping();
     this.stop.abort(new ServerStartupAbortedError(trigger, reason));
-    return this.close();
   }
 
   private failure(error: unknown): Error {
-    if (this.released) {
-      return releasedError();
-    }
+    if (this.released) return releasedError();
+    this.resources.markStopping();
     this.deps.onFailure();
     return reportStartupFailure(error, this.deps.logger);
-  }
-
-  /**
-   * Closes what the start opened, at most once. The promise settles with that
-   * close, which for a backend still being created waits for the creation; the
-   * caller bounds the wait, and settling does not mean storage was released. A
-   * failed start closes through here without `release`: none of its hooks is
-   * still running, so there is nothing to abort.
-   * Call only after `release` or a failure in `run`.
-   */
-  close(): Promise<void> {
-    if (this.closing === undefined) {
-      this.closing = this.closeOpened();
-      // A failed start begins the close before any caller waits on it, so its
-      // rejection must not surface as unhandled in the meantime.
-      void this.closing.catch(() => undefined);
-    }
-    return this.closing;
-  }
-
-  private async closeOpened(): Promise<void> {
-    if (this.dispatcher !== undefined) {
-      await this.dispatcher.close();
-      return;
-    }
-    // A failed creation opened nothing to close.
-    const backend = await this.creating?.catch(() => undefined);
-    await backend?.close();
   }
 }
 
@@ -301,30 +228,37 @@ async function registerExtensions(
   capabilities: StorageCapabilities,
   logger: Logger,
   released: AbortSignal,
+  resources: ServerResources,
 ): Promise<number> {
   let skipped = 0;
   for (const extension of extensions) {
+    if (released.aborted) break;
     const unmet = unmetRequirements(capabilities, extension.requires ?? {});
     if (unmet.length === 0) {
-      // The Extension never sees the dispatcher, so it cannot forget (or
-      // override) the name its handlers are logged under.
+      const owner = extension.name;
+      const hook = resources.hook(owner, released);
       const registrar: ExtensionRegistrar = {
         register: (method, handler, options) => {
-          dispatcher.register(method, handler, {
-            ...options,
-            extension: extension.name,
-          });
+          const registration = { ...options, extension: owner };
+          hook.assertOpen(method);
+          dispatcher.register(method, handler, registration);
         },
       };
-      // oxlint-disable-next-line eslint/no-await-in-loop -- registration order is the contract: a later Extension may rely on an earlier one's handlers
-      await untilReleased(
-        extension.register(registrar, { signal: released }),
-        released,
-      );
+      try {
+        const step = extension.register(registrar, hook.context);
+        // Synchronous registration must lose its authority before even a
+        // queued microtask can run. For async hooks revoke at settlement.
+        if (step !== undefined) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- registration order determines resource acquisition order
+          await untilReleased(hook.track(step), released);
+        }
+      } finally {
+        hook.revoke();
+      }
       if (released.aborted) {
         return skipped;
       }
-      logger.info({ extension: extension.name }, 'extension registered');
+      logger.info({ extension: owner }, 'extension registered');
       continue;
     }
     if (extension.required === true) {
@@ -349,35 +283,18 @@ async function registerExtensions(
  * Waits for `step` unless `released` aborts first. The race also consumes a
  * rejection that lands after the release, which nobody reads any more.
  */
-function untilReleased(
-  step: void | Promise<void>,
+async function untilReleased(
+  step: Promise<void>,
   released: AbortSignal,
 ): Promise<void> {
   const abandoned = Promise.withResolvers<void>();
-  if (released.aborted) {
-    abandoned.resolve();
-  } else {
-    released.addEventListener(
-      'abort',
-      () => {
-        abandoned.resolve();
-      },
-      { once: true },
-    );
-  }
-  return Promise.race([step, abandoned.promise]);
-}
-
-async function createBackend(
-  options: ServerProcessOptions,
-  signal: AbortSignal,
-): Promise<StorageBackend> {
+  const stop = () => abandoned.resolve();
+  if (released.aborted) stop();
+  else released.addEventListener('abort', stop, { once: true });
   try {
-    return await options.createBackend({ signal });
-  } catch (error) {
-    throw new ServerStartupError(
-      `storage backend could not be created: ${messageOf(error)}`,
-    );
+    await Promise.race([step, abandoned.promise]);
+  } finally {
+    released.removeEventListener('abort', stop);
   }
 }
 

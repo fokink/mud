@@ -171,7 +171,7 @@ describe('Dispatcher.timeout', () => {
       } finally {
         release.resolve();
         await outcome;
-        await dispatcher.close();
+        await backend.close();
       }
     });
   });
@@ -251,7 +251,7 @@ describe('Dispatcher.timeout', () => {
         await Promise.resolve();
         await Promise.resolve();
         expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
-        await dispatcher.close();
+        await backend.close();
       });
     },
   );
@@ -346,7 +346,7 @@ describe('Dispatcher.timeout', () => {
           ).toMatch(/transaction expired/);
         } finally {
           release.resolve();
-          await dispatcher.close();
+          await backend.close();
         }
       });
     },

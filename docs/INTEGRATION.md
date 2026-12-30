@@ -7,11 +7,11 @@
 先按[贡献指南](CONTRIBUTING.md#开发环境)安装依赖，再按[最小示例](../examples/minimal/README.md#运行)分别启动 Portal 与客户端，检查登录、登出后的访问控制和[健康端点](../examples/minimal/README.md#数据与健康检查)。只由 Portal 启动 Server。下文参数、对象形状与方法调用均说明相应组件的使用上下文，只有标明运行方式的代码块是独立示例。
 
 - [Portal 入口](../examples/minimal/src/portal.ts)用 `spawn`、`timeoutMs` 构造 [IpcExecutor](../packages/core/src/portal/executor/ipc-executor-options.ts)，把它和具体 `Transport` 注入 [ConnectionLayer](../packages/core/src/portal/connection-layer-options.ts)。执行器就绪后才启动传输。
-- [Server 入口](../examples/minimal/src/server.ts)每个 OS 进程只调用一次 `runServerProcess`，传入 `createBackend`、`extensions` 和 `timeoutMs`。可选 `authorize`、`maxEventsPerRequest`、`logger` 和 `channel` 见 [ServerProcessOptions](../packages/core/src/server/server-process-options.ts)。
+- [Server 入口](../examples/minimal/src/server.ts)每个 OS 进程只调用一次 `runServerProcess`，传入 `createBackend`、`extensions` 和 `timeoutMs`。可选 `authorize`、`maxEventsPerRequest`、[内部工作上限](#server-内部工作)、`logger` 和 `channel` 见 [ServerProcessOptions](../packages/core/src/server/server-process-options.ts)。
 - 自定义 [RequestExecutor](../packages/core/src/shared/executor.ts) 须实现启动、执行、取消、关闭与健康快照。`execute` 必须在请求时限内结算，失败返回 `ok: false`；`execute` 和 `cancel` 均不得抛错。连接层对[执行器抛错或返回畸形结果](../packages/core/tests/portal/connection-layer.request.outcome.test.ts)的保护不能代替执行器履约。
 - [`spawnBunServer`](../packages/core/src/ipc/bun-spawn.ts) 只支持 Bun 子进程；使用裸命令名时，部署环境的 `PATH` 必须包含 Bun。
-- 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或[准备阶段](PROTOCOL.md#启动与恢复)执行；初始化失败时应用关闭已打开的后端。
-- `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由排空与 `backend.close()` 负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程以退出码 1 退出。该轮内关闭可能已发出 `closed`，也可能被截断；框架不保证抛错后的关闭完整，入口或父进程可能同时观察到 `closed` 与退出码 1。
+- 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或[准备阶段](PROTOCOL.md#启动与恢复)执行；后端成功返回后由 Server 独占关闭责任；`createBackend` 自身失败时，应用须关闭未交给 Server 的后端。
+- `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由停收、排空和[资源释放](#停止与故障)负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程以退出码 1 退出。该轮内关闭可能已发出 `closed`，也可能被截断；框架不保证抛错后的关闭完整，入口或父进程可能同时观察到 `closed` 与退出码 1。
 - `runServerProcess` 正常关闭时 resolve；启动失败、关闭前丢失父进程、IPC 断链或 [IPC 回调故障](PROTOCOL.md#ipc-handler-故障日志)时 reject。它不负责退出进程。[Server 入口](../examples/minimal/src/server.ts)等待结算，正常结束用退出码 0，捕获失败后设置 `process.exitCode = 1`。
 - 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
 - `stderrTailLines` 捕获并转发子进程 stderr 尾部，尾部只经 `SpawnedServer.stderrTail()` 与切换失败详情提供诊断，不参与退出确认；`exited` 与 `lastExit()` 只报告退出状态。每行只保留前 2000 个码点。转发尽力而为：Portal stderr 写失败只停止转发，不改变 Portal 的退出码与退出观测。
@@ -30,15 +30,15 @@
 
 接口与能力字段见 [`StorageBackend` / `StorageCapabilities`](../packages/core/src/storage/types.ts)。后端必须显式声明全部能力字段，不支持的能力不得省略；判定标准如下：
 
-| 能力声明                   | 判定标准                                                                                    |
-| -------------------------- | ------------------------------------------------------------------------------------------- |
-| `transactions: 'full'`     | 同一事务内的多实体、多键写入可原子提交或整体回滚                                            |
-| `transactions: 'limited'`  | 仅保证单实体、单键原子性，不保证跨实体、跨键写入原子性                                      |
-| `transactions: 'none'`     | 无回滚，失败前已生效的写入保留                                                              |
-| `snapshotRead`             | `true` 表示事务内读取一致快照；`false` 不保证事务内重复读一致                               |
-| `uniqueConstraint`         | `true` 表示后端提供原子唯一约束，唯一性检查与写入不可分割；`false` 时框架不补足该保证       |
-| `concurrency`              | `single` 由后端串行化事务；`pooled` 允许多个事务并发，实际并行度仍受池容量限制              |
-| `maxTransactionDurationMs` | 有限正数以毫秒为单位，`Infinity` 表示后端不另设上限；用于收紧请求时限，不代表驱动能抢占执行 |
+| 能力声明                   | 判定标准                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------- |
+| `transactions: 'full'`     | 同一事务内的多实体、多键写入可原子提交或整体回滚                                                  |
+| `transactions: 'limited'`  | 仅保证单实体、单键原子性，不保证跨实体、跨键写入原子性                                            |
+| `transactions: 'none'`     | 无回滚，失败前已生效的写入保留                                                                    |
+| `snapshotRead`             | `true` 表示事务内读取一致快照；`false` 不保证事务内重复读一致                                     |
+| `uniqueConstraint`         | `true` 表示后端提供原子唯一约束，唯一性检查与写入不可分割；`false` 时框架不补足该保证             |
+| `concurrency`              | `single` 由后端串行化事务；`pooled` 允许多个事务并发，实际并行度仍受池容量限制                    |
+| `maxTransactionDurationMs` | 有限正数以毫秒为单位，`Infinity` 表示后端不另设上限；用于收紧请求及工作时限，不代表驱动能抢占执行 |
 
 现有后端差异（实现见 [SqliteBackend](../packages/storage-sqlite/src/sqlite-backend.ts)、[PostgresBackend](../packages/storage-postgres/src/postgres-backend.ts)）：
 
@@ -85,6 +85,14 @@ try {
 }
 ```
 
+## 扩展注册与资源
+
+- 启动按 `extensions` 顺序检查能力并调用 `register`；已跳过的扩展不占方法名。方法名在同一 Server 内唯一，同一扩展重复声明也会导致启动失败。错误指出方法名和双方扩展名；装配方须先选定实现，不能靠顺序覆盖访问策略。
+- 每次 `register` 独占一个 `registrar`。同步返回、异步结算或启动中止后，再调用它会抛错；注册完成后封印方法表。不要将注册器交给后台回调。
+- `createBackend`、`register` 和两类 Handler 的异步权限以回调返回的原生 Promise（含子类）为准。它一旦结算，先前排队的 `.then()` 也不能再使用这些权限。普通 thenable 无法同步检查结算状态，框架仍等待结果，但权限在回调同步返回时结束；需要异步操作时请使用 `async` 函数或返回原生 Promise。
+- `createBackend` 与每次 `register` 均有自己的 [`StartupContext.onDispose`](../packages/core/src/server/extension.ts)。每取得一项资源就立即调用 `context.onDispose(() => resource.close())`，按取得顺序逐项登记；只接受无参清理函数，可返回 `Promise<void>`。该钩子返回或启动中止后拒绝新登记。中断后才取得、尚未交给框架的资源由应用自行释放；迟到返回的后端仍由 Server 关闭。不要重复登记后端本身。
+- `context.stopping` 是独立的停收信号，启动失败、中断或运行期关闭时触发。监听器应同步停用触发源，不抛错，不在此销毁仍可能被使用的资源；需要等待的释放动作放在 `onDispose`。它和启动 `signal` 都不是自主运行许可。
+
 ## Handler 与 Session
 
 - Handler 默认 `access: 'session'`；登录等入口声明 `access: 'public'`，需要绑定或解绑时另声明 `mayChangeSession: true`。
@@ -95,9 +103,26 @@ try {
 - Handler 通过 `ctx.storage` 的 `read` / `query` 读取、`write` / `execute` 写入（见[存储](#存储)），不自行开启事务；正常返回提交，异常、超时或取消时尝试回滚未进入 COMMIT 的事务，实际强度受后端能力限制。
 - 超时或取消会 abort `ctx.signal`，但不抢占 JavaScript Handler，也不撤销框架外副作用或已开始的 COMMIT。[迟到提交](PROTOCOL.md#请求与存储日志)不返回成功、Session 变更或事件。
 
+## Server 内部工作
+
+[工作类型](../packages/core/src/server/work.ts)与[执行入口](../packages/core/src/server/execution.ts)分开：包公开 `WorkContext`、`WorkHandler`、`WorkOptions`、`WorkOutcome` 类型。当前仅 Server 运行时持有 `execution.runWork(extension, handler, options?)`，不从 `register`、客户端方法或 `ready` 发放入口；本阶段不启动自主触发源，也没有自主通知 IPC。后续运行许可须绑定扩展和当前服务世代，不能把注册成功当作许可。
+
+- 每次调用独立分配 `workId`，没有客户端请求、尝试或重放身份，不自动重试或持久恢复。`WorkHandler` 返回 `void` 或 `Promise<void>`；上下文仅有 `workId`、`extension?`、`logger`、`signal`、`storage`、`emitToSession`、`emitToSessions`，不能寻址当前连接、绑定或解绑。应用确定获准的目标，指定 Session 不取得其输入屏障。
+- `WorkOptions.timeoutMs` 仅在为有限正数时收紧 Server `timeoutMs` 和后端 `maxTransactionDurationMs` 的较小值，等待事务槽也计时。传入的 `signal` 可取消本次工作。与请求共用事务、写失败屏障、期限判定、取消及上下文失效规则；到期或取消不等待回调退出，已开始的提交可能成功，但不补发事件。
+- `WorkOutcome` 含 `workId` 和 `ok`。仅成功提交且未被抑制时可有非空 `events`；无事件时省略。失败只带诊断 `code` 与 `reason`，不生成客户端响应。事件 payload 按 JSON 语义在发射时快照，须可序列化；`undefined` 在对象中省略。批次字节数按完整事件数组（含标点、事件名、目标和 payload）JSON 的 UTF-8 长度计算，不是客户端帧或 IPC 封包大小。
+
+以下 `ServerProcessOptions` 均为正安全整数，开库前校验。恰好装满允许；工作容量耗尽时立即返回失败，不排队。单批超限拒绝该次发射并抛可捕获错误，不扣本次额度；未捕获则工作失败。详见[诊断](PROTOCOL.md#请求与存储日志)。
+
+| 选项                     |    默认 | 计量                                                                     |
+| ------------------------ | ------: | ------------------------------------------------------------------------ |
+| `maxPendingWork`         |      64 | 全 Server 待执行及执行中内部工作，含已取消或超时但未收尾者，不占请求额度 |
+| `maxEventsPerWork`       |    1024 | 每次工作发射条数，广播计一条，空目标列表不计                             |
+| `maxEventTargetsPerWork` |    4096 | 每批累计 Session 目标数，重复目标逐次计入                                |
+| `maxEventBytesPerWork`   | 1048576 | 每批 JSON 快照字节数                                                     |
+
 ## 主动事件
 
-在 Handler 的 `ctx` 上调用，先写入请求缓冲，不立即发送：
+在请求 Handler 的 `ctx` 上调用，先写入请求缓冲，不立即发送：
 
 | API                                       | 目标                                                 |
 | ----------------------------------------- | ---------------------------------------------------- |
@@ -157,7 +182,8 @@ try {
 - 确认旧写者退出要观察进程退出，不能只看 [`closed` 消息](PROTOCOL.md#关闭)。
 - 执行器关闭、传输关闭依次执行，前一步失败不跳过后一步；单项失败直接传播，两项都失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误。之后的 `stop()` 复用关闭操作，按该次等待的结果报告失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。见 [failed start bounds transport cleanup](../packages/core/tests/portal/connection-layer.lifecycle.test.ts) 和 [preserves both close failures](../packages/core/tests/portal/connection-layer.shutdown.test.ts)。
 - Portal 崩溃会丢失内存中的未确认输入。Server 检测到父进程丢失后尝试排空并关闭后端。
-- 启动中收到 `shutdown` 按消息的 `timeoutMs` 收尾；断链、父进程丢失、IPC 回调故障或启动失败时，清理限时 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts)。到期不再等 `register` 或 `createBackend`；迟到的后端在返回后关闭，失败见[关闭日志](PROTOCOL.md#关闭日志)。入口 Promise 结算不代表后端已关闭。
+- Server 收到 `shutdown` 后，按消息的 `timeoutMs` 收尾；断链、父进程丢失、IPC 回调故障或启动失败时用 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts)。[收尾](../packages/core/src/server/server-resources.ts)共用一个截止点：停收请求和内部工作，触发 `stopping`，等待已准入工作的授权、Handler、事务和结果处理实际结束，逆序调用已登记清理函数，最后关库。超时或取消只释放对外终态屏障，不能提前释放使用中的资源。
+- 启动中止立即撤销注册权限，不等待不合作的 `register`；失败或中止同样释放已登记资源。单项失败不跳过后续项。预算耗尽时记录[残留和超时](PROTOCOL.md#关闭日志)，仍按序发起余下清理，不再等待；异步清理可能重叠，阻塞事件循环的同步代码无法抢占。入口 Promise 结算不代表资源已释放。
 
 ### 外部停止预算
 

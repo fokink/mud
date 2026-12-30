@@ -1,13 +1,18 @@
 import type { CancelMessage, RequestMessage } from '../ipc/protocol.ts';
 import type { LogFields } from '../logging/types.ts';
-import type { ExecutorOutcome } from '../shared/executor.ts';
+import type { ExecutorOutcome, ExecutorRequest } from '../shared/executor.ts';
 import { requestLogFields } from '../shared/identity.ts';
-import { elapsedMs, settleWithin } from '../shared/timeout.ts';
+import { elapsedMs } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
-import { FRAMEWORK_SHUTDOWN, INTERNAL_ERROR } from '../shared/wire-codes.ts';
+import {
+  describeFailure,
+  FRAMEWORK_SHUTDOWN,
+  INTERNAL_ERROR,
+} from '../shared/wire-codes.ts';
+import type { Dispatcher } from './dispatcher.ts';
+import type { Admission } from './execution.ts';
 import type { ResultWriterDeps } from './request-result-writer.ts';
 import { report, resultEnvelope } from './request-result-writer.ts';
-import type { Runtime } from './server-startup.ts';
 
 interface PendingRequest {
   readonly message: RequestMessage;
@@ -21,7 +26,7 @@ interface PendingRequest {
 }
 
 export interface RequestRunnerDeps extends ResultWriterDeps {
-  readonly runtime: Runtime;
+  readonly dispatcher: Dispatcher;
   /**
    * Whether the process still takes new work. A refused request is answered
    * with `FRAMEWORK_SHUTDOWN` rather than dropped.
@@ -29,24 +34,12 @@ export interface RequestRunnerDeps extends ResultWriterDeps {
   readonly accepting: () => boolean;
 }
 
-/**
- * Owns the request half of the Server process: which requests are in flight,
- * which handlers are still running, and every log line and result that follows
- * from one of them.
- *
- * `drain` is here because it is the one consumer that needs both collections at
- * once. What the process itself reports about them — a count in a `hello` or
- * `shutdown` line, the ids in a stuck close — goes through the getters, which
- * exist only to fill those fields.
- */
+/** Correlates IPC attempts until terminal settlement, independently of drain. */
 export class RequestRunner {
   private readonly deps: RequestRunnerDeps;
   // Portal settles locally before forwarding cancel, so a fresh attempt can
   // arrive before the old cancel. Keep both independently addressable.
   private readonly inFlight = new Map<string, Map<number, PendingRequest>>();
-  /** Shutdown waits for execution to unwind, even after an id is released. */
-  private readonly executing = new Map<PendingRequest, Promise<void>>();
-
   constructor(deps: RequestRunnerDeps) {
     this.deps = deps;
   }
@@ -56,23 +49,6 @@ export class RequestRunner {
     let count = 0;
     for (const attempts of this.inFlight.values()) count += attempts.size;
     return count;
-  }
-
-  /** Count of handler executions still running. */
-  get running(): number {
-    return this.executing.size;
-  }
-
-  /** One id per pending attempt, in admission order even when ids repeat. */
-  get pendingRequestIds(): readonly string[] {
-    const ids: string[] = [];
-    for (const entry of this.executing.keys()) {
-      const { requestId, attemptId } = entry.message;
-      if (this.inFlight.get(requestId)?.get(attemptId) === entry) {
-        ids.push(requestId);
-      }
-    }
-    return ids;
   }
 
   /** Accepts one request: duplicate check, then execution. */
@@ -95,7 +71,7 @@ export class RequestRunner {
       }
       return;
     }
-    if (!this.deps.accepting()) {
+    if (!this.deps.accepting() || !this.deps.dispatcher.execution.accepting) {
       // A refused input gets a stable code rather than silence.
       // Portal may already have the request on the wire and will not settle it
       // until a result or its own deadline arrives, so dropping it here would
@@ -137,25 +113,23 @@ export class RequestRunner {
     }
     // Added synchronously so a `shutdown` in the same batch has a fixed set of
     // requests to wait for, including ones still inside the pre-start window.
-    const work = this.executeRequest(entry).catch((error: unknown) => {
-      // `executeRequest` is written not to throw; this keeps one unexpected
-      // throw from becoming an unhandled rejection in the IPC callback.
-      this.deps.logger.error(
-        {
-          ...this.requestFields(message),
-          code: INTERNAL_ERROR,
-          reason: messageOf(error),
-        },
-        'request execution failed unexpectedly',
-      );
-    });
-    this.executing.set(entry, work);
-    // `work` already maps every failure to a log line, so it never rejects and
-    // a single fulfilled handler is enough to retire it from the drain set.
-    void work.then(() => {
-      this.executing.delete(entry);
-      return undefined;
-    });
+    const admission = this.deps.dispatcher.execution.admitRequest(
+      message.requestId,
+    );
+    void this.executeRequest(entry, admission)
+      .catch((error: unknown) => {
+        // `executeRequest` is written not to throw; this keeps one unexpected
+        // throw from becoming an unhandled rejection in the IPC callback.
+        this.deps.logger.error(
+          {
+            ...this.requestFields(message),
+            code: INTERNAL_ERROR,
+            reason: messageOf(error),
+          },
+          'request execution failed unexpectedly',
+        );
+      })
+      .finally(() => admission.release());
   }
 
   /** Cancels an in-flight request; no-op for unknown or finished ids. */
@@ -192,7 +166,7 @@ export class RequestRunner {
     // terminal its result is still owed; only an accepted cancel retires it.
     if (
       entry.started &&
-      !this.deps.runtime.dispatcher.cancel(
+      !this.deps.dispatcher.cancel(
         message.requestId,
         message.code,
         entry.message.attemptId,
@@ -237,31 +211,6 @@ export class RequestRunner {
   }
 
   /**
-   * Waits for the accepted requests to settle, but not forever. A backend whose
-   * `close` awaits its queue (SQLite does) makes `executor.close()` wait for the
-   * handler too, so an unbounded drain would postpone `closed` past any budget
-   * Portal is willing to wait for. Unfinished requests are reported rather than
-   * silently abandoned; their ids say which handler is holding the process.
-   */
-  async drain(limitMs: number): Promise<void> {
-    const drained = await settleWithin(
-      Promise.allSettled(this.executing.values()),
-      limitMs,
-    );
-    if (drained.status === 'timeout') {
-      this.deps.logger.error(
-        {
-          code: 'SHUTDOWN_DRAIN_TIMEOUT',
-          timeoutMs: limitMs,
-          pendingRequests: this.pending,
-          requestIds: this.pendingRequestIds,
-        },
-        'shutdown drain exceeded its budget; closing anyway',
-      );
-    }
-  }
-
-  /**
    * Log fields for one request: its ids, plus the Extension that registered the
    * handler when one did. The registration metadata lives in the
    * dispatcher, so the lookup goes through it; a method no Extension owns gets
@@ -269,7 +218,7 @@ export class RequestRunner {
    */
   private requestFields(message: RequestMessage): LogFields {
     const fields: LogFields = requestLogFields(message);
-    const extension = this.deps.runtime.dispatcher.extensionOf(message.method);
+    const extension = this.deps.dispatcher.extensionOf(message.method);
     if (extension !== undefined) {
       fields.extension = extension;
     }
@@ -281,7 +230,10 @@ export class RequestRunner {
    * rejects: its only caller is the IPC callback, which has no one to hand a
    * failure to, and `run`'s shutdown wait relies on it settling.
    */
-  private async executeRequest(entry: PendingRequest): Promise<void> {
+  private async executeRequest(
+    entry: PendingRequest,
+    admission: Admission,
+  ): Promise<void> {
     const { message } = entry;
     let startedAt: number;
     let outcome: ExecutorOutcome;
@@ -308,7 +260,7 @@ export class RequestRunner {
       }
       entry.started = true;
       startedAt = performance.now();
-      outcome = await this.executeSafely(message);
+      outcome = await requestOutcome(this.deps.dispatcher, message, admission);
       if (entry.cancelledCode !== undefined) {
         // An accepted cancel is the only terminal state this request may have,
         // whatever the outcome says. Portal settled the id when it sent the
@@ -340,22 +292,21 @@ export class RequestRunner {
       elapsedMs(startedAt),
     );
   }
+}
 
-  private async executeSafely(
-    message: RequestMessage,
-  ): Promise<ExecutorOutcome> {
-    try {
-      // Pass the message intact: DispatcherExecutor forwards attemptId as
-      // internal metadata without exposing it to the Handler. Its timeoutMs
-      // also preserves the remaining Portal deadline.
-      return await this.deps.runtime.executor.execute(message);
-    } catch (error) {
-      // The executor contract forbids throwing, but an escaping throw still
-      // has to produce a result, or Portal waits for one that never comes.
-      return {
-        ok: false,
-        error: { code: INTERNAL_ERROR, message: messageOf(error) },
-      };
-    }
+/** The only conversion from local dispatch exceptions to public failures. */
+export async function requestOutcome(
+  dispatcher: Dispatcher,
+  request: ExecutorRequest & { readonly attemptId: number },
+  admission?: Admission,
+): Promise<ExecutorOutcome> {
+  try {
+    const { method, payload, ...meta } = request;
+    return {
+      ok: true,
+      ...(await dispatcher.dispatch(method, payload, meta, admission)),
+    };
+  } catch (error) {
+    return { ok: false, error: describeFailure(error) };
   }
 }

@@ -2,8 +2,8 @@ import { describe, expect, vi, spyOn, test } from 'bun:test';
 
 import { nextTurn, rejectionOf } from 'mud-framework-test-support';
 
-import { DispatcherExecutor } from '../../src/server/dispatcher-executor.ts';
 import type { AccessContext } from '../../src/server/dispatcher.ts';
+import { requestOutcome } from '../../src/server/request-runner.ts';
 import {
   AUTH_REQUIRED,
   AuthenticationRequiredError,
@@ -239,9 +239,8 @@ describe('Dispatcher access policy', () => {
       throw new Error('policy exploded');
     });
     dispatcher.register('look', async () => null, { access: 'public' });
-    const executor = new DispatcherExecutor({ dispatcher });
 
-    const outcome = await executor.execute({
+    const outcome = await requestOutcome(dispatcher, {
       attemptId: 1,
       requestId: 'r1',
       connectionId: 'c1',
@@ -257,7 +256,7 @@ describe('Dispatcher access policy', () => {
     expect(outcome.error.code).toBe('INTERNAL_ERROR');
     expect(outcome.error.message).toContain('policy exploded');
     expect(backend.transactions).toBe(0);
-    await executor.close();
+    await backend.close();
   });
 
   test('a truthy non-boolean decision is an invalid policy result', async () => {
@@ -276,9 +275,8 @@ describe('Dispatcher access policy', () => {
       },
       { access: 'public' },
     );
-    const executor = new DispatcherExecutor({ dispatcher });
 
-    const outcome = await executor.execute({
+    const outcome = await requestOutcome(dispatcher, {
       attemptId: 1,
       requestId: 'r1',
       connectionId: 'c1',
@@ -295,17 +293,16 @@ describe('Dispatcher access policy', () => {
     expect(outcome.error.message).toContain('boolean');
     expect(calls).toBe(0);
     expect(backend.transactions).toBe(0);
-    await executor.close();
+    await backend.close();
   });
 
   test('a policy throwing a BusinessError still becomes INTERNAL_ERROR', async () => {
-    const { dispatcher } = harness(() => {
+    const { dispatcher, backend } = harness(() => {
       throw new BusinessError('POLICY_SAYS_NO', 'not a business refusal');
     });
     dispatcher.register('look', async () => null, { access: 'public' });
-    const executor = new DispatcherExecutor({ dispatcher });
 
-    const outcome = await executor.execute({
+    const outcome = await requestOutcome(dispatcher, {
       attemptId: 1,
       requestId: 'r1',
       connectionId: 'c1',
@@ -321,7 +318,7 @@ describe('Dispatcher access policy', () => {
         message: expect.stringContaining('not a business refusal'),
       },
     });
-    await executor.close();
+    await backend.close();
   });
 
   test.each(['true', 'false', 'throw', 'invalid'] as const)(

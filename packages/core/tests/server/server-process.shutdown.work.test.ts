@@ -10,14 +10,12 @@ import {
   startRequestServer,
 } from '../support/server-process.ts';
 
-// main @ d3dea64: preserve prompt settlement (INV-007, INV-014). Starting
-// close while the handler still runs is an observation, not a drain guarantee.
-describe('runServerProcess shutdown (observed main baseline)', () => {
+describe('runServerProcess shutdown tracks actual resource use', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
   test.each(['timeout', 'cancel'] as const)(
-    'after %s, shutdown reports zero pending requests and starts close before the handler returns',
+    'after %s, shutdown counts the pending request until the handler and transaction finish',
     async (ending) => {
       const entered = Promise.withResolvers<AbortSignal>();
       const release = Promise.withResolvers<void>();
@@ -90,14 +88,19 @@ describe('runServerProcess shutdown (observed main baseline)', () => {
         await nextTurn();
         expect(
           harness.logs().find((line) => line.msg === 'server shutting down'),
-        ).toMatchObject({ pendingRequests: 0 });
-        expect(events).toEqual(['close started']);
+        ).toMatchObject({
+          pendingRequests: 1,
+          requestIds: ['req-1'],
+          pendingWork: 0,
+          workIds: [],
+        });
+        expect(events).toEqual([]);
 
         release.resolve();
         await harness.done;
         expect(events).toEqual([
-          'close started',
           'handler returned',
+          'close started',
           'close finished',
           'closed',
         ]);

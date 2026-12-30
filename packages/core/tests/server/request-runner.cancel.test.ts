@@ -93,29 +93,30 @@ describe('RequestRunner', () => {
     expect(harness.sent).toEqual([]);
   });
 
-  test('an accepted cancel sends nothing even when the executor reports success', async () => {
+  test('an accepted cancel sends nothing even when the dispatcher reports success', async () => {
     const harness = startRunner();
     const held = heldHandler('done');
     harness.register('slow', held.handler, { access: 'public' });
     // The real dispatch still runs, so the cancel is genuinely accepted; only
     // the outcome is replaced, standing in for a layer below that reports
     // success anyway.
-    const execute = harness.executor.execute.bind(harness.executor);
-    spyOn(harness.executor, 'execute').mockImplementation(async (request) => {
-      await execute(request);
-      return {
-        ok: true,
-        result: 'done',
-        sessionChange: { type: 'bind', sessionId: 'session-1' },
-        events: [
-          {
-            targets: [{ kind: 'connection', connectionId: 'c1' }],
-            event: 'committed',
-            payload: null,
-          },
-        ],
-      };
-    });
+    const dispatch = harness.dispatcher.dispatch.bind(harness.dispatcher);
+    spyOn(harness.dispatcher, 'dispatch').mockImplementation(
+      async (...args) => {
+        await dispatch(...args).catch(() => undefined);
+        return {
+          result: 'done',
+          sessionChange: { type: 'bind', sessionId: 'session-1' },
+          events: [
+            {
+              targets: [{ kind: 'connection', connectionId: 'c1' }],
+              event: 'committed',
+              payload: null,
+            },
+          ],
+        };
+      },
+    );
 
     harness.runner.accept(requestMessage({ method: 'slow' }));
     await held.entered;

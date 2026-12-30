@@ -12,7 +12,6 @@ import { read } from '../../src/storage/types.ts';
 import type { StorageCapabilities } from '../../src/storage/types.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import {
-  CountingBackend,
   SlowCommitBackend,
   deferred,
   parseLines,
@@ -340,7 +339,7 @@ describe('Dispatcher.transaction', () => {
           (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
         ),
       ).toEqual([]);
-      await dispatcher.close();
+      await backend.close();
     },
   );
 
@@ -391,7 +390,7 @@ describe('Dispatcher.transaction', () => {
           (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
         ),
       ).toEqual([]);
-      await dispatcher.close();
+      await backend.close();
     } finally {
       vi.useRealTimers();
     }
@@ -413,38 +412,16 @@ describe('Dispatcher.transaction', () => {
     });
   });
 
-  test('close shuts down the backend', async () => {
+  test('stopping admission refuses dispatch without closing the Server-owned backend', async () => {
     const backend = new MemoryStorageBackend();
     const dispatcher = new Dispatcher({ backend, timeoutMs: 1000 });
-
-    await dispatcher.close();
-
-    expect(() => backend.capabilities()).toThrow(/closed/);
-    const error = await rejectionOf(
-      dispatcher.dispatch('anything', null, { attemptId: 1 }),
-    );
-    expect(error.message).toMatch(/closed/);
-  });
-
-  test('a failed backend close stays observable on every later close', async () => {
-    const backend = new CountingBackend();
-    const failure = new Error('db close failed');
-    let closes = 0;
-    backend.close = () => {
-      closes += 1;
-      return Promise.reject(failure);
-    };
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-
-    const first = dispatcher.close();
-    const second = dispatcher.close();
-
-    // A second close joins the first attempt: returning a fresh resolved
-    // promise would report a success that never happened.
-    expect(second).toBe(first);
-    expect(await rejectionOf(first)).toBe(failure);
-    expect(await rejectionOf(second)).toBe(failure);
-    expect(closes).toBe(1);
-    expect(dispatcher.isClosed()).toBe(true);
+    dispatcher.execution.stop();
+    expect(() => backend.capabilities()).not.toThrow();
+    expect(
+      await rejectionOf(
+        dispatcher.dispatch('anything', null, { attemptId: 1 }),
+      ),
+    ).toMatchObject({ message: expect.stringContaining('closed') });
+    await backend.close();
   });
 });

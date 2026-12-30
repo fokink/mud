@@ -276,7 +276,7 @@ describe('runServerProcess requests', () => {
         result: 'hi',
       },
     ]);
-    // `DispatcherExecutor` omits the key entirely for an unbound success, so
+    // `requestOutcome` omits the key entirely for an unbound success, so
     // "absent" is literally what "unbound" looks like in the result.
     // `toBeUndefined` would also pass on a present-but-undefined key, i.e. on
     // the shape this asserts against, so the assertion is on the key's

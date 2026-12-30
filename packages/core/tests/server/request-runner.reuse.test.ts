@@ -47,7 +47,7 @@ describe('RequestRunner requestId reuse', () => {
       ]);
       expect(harness.backend.stats()).toEqual({ committed: 2, rolledBack: 0 });
       expect(harness.runner.pending).toBe(0);
-      expect(harness.runner.running).toBe(0);
+      expect(harness.dispatcher.execution.pending.pendingRequests).toBe(0);
     },
   );
 
@@ -74,7 +74,7 @@ describe('RequestRunner requestId reuse', () => {
     // its replacement before forwarding the old cancel to this Server.
     harness.runner.accept(fresh);
     await tick();
-    const pending = harness.runner.pendingRequestIds;
+    const pending = harness.dispatcher.execution.pending.requestIds;
     for (const message of [old, fresh]) {
       harness.runner.accept({ ...message, replayCount: 1 });
       harness.runner.accept({ ...message, replayCount: 2 });

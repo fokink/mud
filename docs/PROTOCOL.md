@@ -61,7 +61,7 @@ Portal、Server 与自定义对端须同版升级或回滚。发送、校验、�
 **准入与结算的查证顺序**：
 
 1. [readAttemptId](../packages/core/src/ipc/protocol-parse.ts) 与[类型负例](../packages/core/tests/ipc/protocol.typecheck.ts)：[require a positive safe integer](../packages/core/tests/ipc/protocol.validation.test.ts) 覆盖缺号、非法值和边界。双端拒收见 [missing only its attemptId](../packages/core/tests/server/server-process.requests.test.ts)、[rejects untagged cancels](../packages/core/tests/server/server-process.cancel.test.ts)、[an untagged success](../packages/core/tests/portal/executor/ipc-executor.events.test.ts)。
-2. [IpcExecutor.execute](../packages/core/src/portal/executor/ipc-executor.ts) 先拒绝[显式空 `clientRequestId`](../packages/core/tests/portal/executor/ipc-executor.result.test.ts)，再查执行器状态。未启动、启动失败或恢复阻塞时返回 `INTERNAL_ERROR`，关闭中或已关闭时返回 `FRAMEWORK_SHUTDOWN`。可准入时先查缓冲容量，再查重复在途 `requestId` 和[序号耗尽](../packages/core/src/portal/executor/ipc-pending.ts)，后两者拒绝为 `INTERNAL_ERROR`。见 [before start / reports a full buffer ahead of a duplicate](../packages/core/tests/portal/executor/ipc-executor.handshake.test.ts)、[after a failed start / an exit wait timeout](../packages/core/tests/portal/executor/ipc-executor.restart.test.ts) 和 [while closing / after close](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)。通用 [ExecutorRequest](../packages/core/src/shared/executor.ts) 不带尝试号，`RequestExecutor.cancel(requestId, code)` 仍为两参；[Server 内部执行](../packages/core/src/server/dispatcher-executor.ts)和 [Dispatcher.cancel](../packages/core/src/server/dispatcher.ts) 则按尝试定位。
+2. [IpcExecutor.execute](../packages/core/src/portal/executor/ipc-executor.ts) 先拒绝[显式空 `clientRequestId`](../packages/core/tests/portal/executor/ipc-executor.result.test.ts)，再查执行器状态。未启动、启动失败或恢复阻塞时返回 `INTERNAL_ERROR`，关闭中或已关闭时返回 `FRAMEWORK_SHUTDOWN`。可准入时先查缓冲容量，再查重复在途 `requestId` 和[序号耗尽](../packages/core/src/portal/executor/ipc-pending.ts)，后两者拒绝为 `INTERNAL_ERROR`。见 [before start / reports a full buffer ahead of a duplicate](../packages/core/tests/portal/executor/ipc-executor.handshake.test.ts)、[after a failed start / an exit wait timeout](../packages/core/tests/portal/executor/ipc-executor.restart.test.ts) 和 [while closing / after close](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)。通用 [ExecutorRequest](../packages/core/src/shared/executor.ts) 不带尝试号，`RequestExecutor.cancel(requestId, code)` 仍为两参；[请求出口 requestOutcome](../packages/core/src/server/request-runner.ts)和 [Dispatcher.cancel](../packages/core/src/server/dispatcher.ts) 则按尝试定位。
 3. [RequestRunner.accept / cancel](../packages/core/src/server/request-runner.ts) 先忽略精确重复的在途投递，再判断是否停收。每个尝试首次重复时记 warn `DUPLICATE_REQUEST`，含[请求身份](#请求与存储日志)、`code`、`reason` 和重复投递的 `replayCount`，已知时带 `extension`。取消获准后不回报结果，执行前收到取消可跳过 Handler。未知请求的取消记 debug，带 `requestId`、`code`、`reason`；错号同为 debug，不带 `code`，仅同 ID 恰有一个在途尝试时可补该尝试的身份与 Extension 供诊断。释放准入位后，排空仍独立跟踪执行工作。见 [logs DUPLICATE_REQUEST once](../packages/core/tests/server/server-process.requests.test.ts)、[a new admission can overtake / synchronous result callback](../packages/core/tests/server/request-runner.reuse.test.ts)、[an accepted cancel sends nothing / cancel of an unknown request](../packages/core/tests/server/request-runner.cancel.test.ts) 和 [rejects untagged cancels / same delivery batch](../packages/core/tests/server/server-process.cancel.test.ts)。
 4. [resultEnvelope / report](../packages/core/src/server/request-result-writer.ts) 回显身份；[DeliveryLedger.acceptResult](../packages/core/src/portal/executor/delivery-ledger.ts) 先匹配尝试，再比较单调截止点。错号结果不能触发当前请求过期，匹配但到点即超时。见 [echoes the attemptId](../packages/core/tests/server/server-process.requests.test.ts)、[refusing during shutdown](../packages/core/tests/server/request-runner.result.test.ts)、[falls back to the bare result](../packages/core/tests/server/request-runner.events.test.ts)、[an old success cannot bind](../packages/core/tests/portal/executor/ipc-executor.cancel.test.ts) 和 [a stale attempt cannot expire / sends and enforces](../packages/core/tests/portal/executor/ipc-executor.clock.test.ts)。
 
@@ -70,7 +70,7 @@ Portal、Server 与自定义对端须同版升级或回滚。发送、校验、�
 1. Portal spawn Server，发送 `{type: 'hello'}`。
 2. Server 返回 `{type: 'prepared', pid}`；此时不打开存储、不注册 Extension、不执行 Handler。
 3. Portal 在写者屏障允许时发送 `{type: 'activate'}`。
-4. Server 初始化后端、校验能力并注册 Extension，安装请求处理器后返回 `{type: 'ready', pid, capabilities}`。
+4. Server 初始化后端、校验能力并注册 Extension。重名方法拒绝启动，记录 error `SERVER_STARTUP_FAILED`，`reason` 含首次冲突的方法名和双方扩展名；即使扩展捕获冲突后改抛其他错误或后续扩展失败，仍优先报告该冲突。每个注册器仅在所属钩子运行期间有效，详见[注册契约](INTEGRATION.md#扩展注册与资源)。封印注册表、安装请求处理器后返回 `{type: 'ready', pid, capabilities}`。
 5. Portal 收到 `ready` 后才投递请求；初次启动时也在此后开始接受连接。
 
 初次 `IpcExecutor.start()` 的总等待受 `startTimeoutMs` 限制，重试不延长总时限；自动恢复的每一代分别受同值握手时限约束。重复或不合阶段的屏障消息不推进握手，退役世代的握手消息不改变当前世代状态。`generation` 区分进程世代，不代替结果的尝试匹配。
@@ -94,11 +94,11 @@ Portal、Server 与自定义对端须同版升级或回滚。发送、校验、�
 
 `IpcExecutor.close()` 的 [doClose](../packages/core/src/portal/executor/executor-shutdown.ts) 先中止切换。[failUndelivered](../packages/core/src/portal/executor/delivery-ledger.ts) 以 `FRAMEWORK_SHUTDOWN` 结束未投递的请求；若没有当前 Server 或其链路已关闭，则结束全部未确认请求。执行器给其余请求 `shutdownTimeoutMs` 排空，超时后同样以 `FRAMEWORK_SHUTDOWN` 结算，不再重启。见 [never reached a server / fails pending requests / does not restart while closing](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)。
 
-1. Portal 向仍就绪且链路未关闭的 Server 发送 `{type: 'shutdown', timeoutMs}`，声明 Server 排空请求与关闭后端的整体预算；`timeoutMs` 必须是不超过 2147483647（`setTimeout` 的最大延迟）的正数，否则 Server 记录 `INVALID_IPC_MESSAGE` 并忽略这条 `shutdown`。
-2. Server 的有界关闭流程结束后尝试发送 `{type: 'closed', reason: 'shutdown'}`，再关闭 IPC。未激活时不打开存储；已激活但尚未 `ready` 时不等待启动完成。
+1. Portal 向仍就绪且链路未关闭的 Server 发送 `{type: 'shutdown', timeoutMs}`，声明 Server 停收、排空两种工作、释放扩展资源与关库的整体预算；`timeoutMs` 必须是不超过 2147483647（`setTimeout` 的最大延迟）的正数，否则 Server 记录 `INVALID_IPC_MESSAGE` 并忽略这条 `shutdown`。
+2. Server 的有界关闭流程结束后尝试发送 `{type: 'closed', reason: 'shutdown'}`，再关闭 IPC。未激活时不打开存储；已激活但尚未 `ready` 时中断启动，撤销注册权限并释放已取得的资源。
 3. Portal 有界等待确认与进程退出，必要时 kill 后再次有界等待；仍无法确认退出则关闭失败，并保留写者屏障。
 
-`closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放。后端关闭失败、超时或创建仍未完成时都可能发送 `closed`，详见[关闭日志](#关闭日志)。旧写者退出必须以进程退出观测为准。
+`closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放。回调或事务仍未退出、扩展清理失败、后端关闭失败、超时或创建仍未完成时都可能发送 `closed`，详见[关闭日志](#关闭日志)。旧写者退出必须以进程退出观测为准。
 
 处理器仍在时，停收后的新请求记 warn `SERVER_SHUTTING_DOWN`（`code`、`reason`、[请求身份](#请求与存储日志)和可得的 `extension`）并回报 `FRAMEWORK_SHUTDOWN`；原在途请求可正常完成。重复关闭不刷新预算，记 warn `SHUTDOWN_IN_PROGRESS`（`code`、`reason`）。见 [readTimerDelay](../packages/core/src/ipc/protocol-parse.ts) 与 [bounds a shutdown budget](../packages/core/tests/ipc/protocol.request.test.ts)、[ServerShutdown.begin](../packages/core/src/server/server-shutdown.ts) 与 [answers every request / shares one deadline](../packages/core/tests/server/server-process.shutdown.test.ts)、[doClose](../packages/core/src/portal/executor/executor-shutdown.ts) 与 [another generation / acknowledges closed but never exits](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)。
 
@@ -118,7 +118,7 @@ Portal、Server 与自定义对端须同版升级或回滚。发送、校验、�
 | `UNKNOWN_METHOD`             | 未注册该 method                          | [Dispatcher.dispatch](../packages/core/src/server/dispatcher.ts) · [an unknown method stays UNKNOWN_METHOD](../packages/core/tests/server/dispatcher.access.test.ts)                               |
 | `INTERNAL_ERROR`             | 内部失败、未声明的业务异常或结果编码失败 | [encodeReply](../packages/core/src/portal/connection-reply.ts) · [a response that cannot be encoded](../packages/core/tests/portal/connection-layer.events.outcome.test.ts)                        |
 | `AUTH_REQUIRED`              | Handler 要求 Session，入口未携带         | [Dispatcher.dispatch](../packages/core/src/server/dispatcher.ts) · [a default handler requires a session](../packages/core/tests/server/dispatcher.access.test.ts)                                 |
-| `FORBIDDEN`                  | `authorize` 返回 `false`                 | [Dispatcher.decideAccess](../packages/core/src/server/dispatcher.ts) · [a false decision refuses](../packages/core/tests/server/dispatcher.authorize.test.ts)                                      |
+| `FORBIDDEN`                  | `authorize` 返回 `false`                 | [decideAccess](../packages/core/src/server/dispatcher.ts) · [a false decision refuses](../packages/core/tests/server/dispatcher.authorize.test.ts)                                                 |
 
 按 method、入口 Session、`authorize` 的顺序检查。授权抛错（包括 `BusinessError`）或返回非布尔值映射为 `INTERNAL_ERROR`；超时或取消已胜出时不采纳迟到决定。见 [a truthy non-boolean / a policy throwing / an accepted cancel wins](../packages/core/tests/server/dispatcher.authorize.test.ts)。
 
@@ -133,7 +133,13 @@ Portal、Server 与自定义对端须同版升级或回滚。发送、校验、�
 [请求身份](../packages/core/src/shared/identity.ts)包含 `requestId`、`connectionId`，入口有值时加 `clientRequestId`、`sessionId`。`sessionChange` 不覆盖入口身份，见 [keeps a newly bound session distinct](../packages/core/tests/server/request-runner.result.test.ts)。Server 已知注册信息时可带 `extension`；`attemptId` 不是通用日志字段。
 
 - `storage capability degraded`（warn）：Server 启动时按[降级维度](../packages/core/src/storage/degradations.ts)各记一次：`transactions` 非 `full`、`concurrency` 为 `single`、`snapshotRead` 或 `uniqueConstraint` 为 `false`。字段为 `capability`、`declared`、`consequence`。见 [four weak dimensions](../packages/core/tests/server/server-process.degradation.test.ts)。
-- `CANCEL_LOST_TO_COMMIT`（warn）：请求因超时或取消结束，但事务已提交。[logLostCommit](../packages/core/src/server/dispatcher-scope.ts) 在请求日志上记录 `code`、`durationMs`。见 [logs CANCEL_LOST_TO_COMMIT](../packages/core/tests/server/dispatcher.cancel.test.ts) 和 [times out when a synchronous COMMIT](../packages/core/tests/server/dispatcher.timeout.test.ts)。
+- `CANCEL_LOST_TO_COMMIT`（warn）：请求或内部工作因超时或取消结束，但事务已提交。[logLostCommit](../packages/core/src/server/dispatcher-scope.ts) 在对应身份的日志上记录 `code`、`durationMs`，不补发成功结果、绑定或事件。见 [logs CANCEL_LOST_TO_COMMIT](../packages/core/tests/server/dispatcher.cancel.test.ts) 和 [times out when a synchronous COMMIT](../packages/core/tests/server/dispatcher.timeout.test.ts)。
+
+[内部工作](INTEGRATION.md#server-内部工作)使用独立 `workId` 和 `extension`，没有请求、连接、尝试或入口 Session 身份。以下日志码仅用于进程内诊断，不加入客户端错误码或 IPC 消息：
+
+- `WORK_CAPACITY` / `WORK_STOPPED`（warn）：容量已满 / 已停收，含 `code`、`reason`、`pendingWork`、`limit`。已终态但未退出的工作仍占容量。
+- `WORK_EVENT_LIMIT`（warn）：单次发射超限，含 `code`、`dimension`（`maxEventsPerWork`、`maxEventTargetsPerWork` 或 `maxEventBytesPerWork`）和 `limit`。捕获错误后可继续使用剩余额度。
+- `WORK_TIMEOUT` / `WORK_CANCELLED`（warn）：工作到期 / 主动取消，含 `code`，前者带 `timeoutMs`，后者带 `durationMs`。`WORK_FAILED`（error）表示其他执行失败，带 `code`、`reason`。失败结局均不含事件。见 [ServerExecution](../packages/core/src/server/execution.ts)、[work event budgets / a queued cancellation](../packages/core/tests/server/execution.work.test.ts) 和 [SQLite 与 PostgreSQL 提交窗口](../tests/integration/server-execution.test.ts)。
 
 ## 积压日志
 
@@ -184,16 +190,19 @@ Portal 的以下四种积压日志均为 warn：
 
 ## 关闭日志
 
-Server 下列日志为 error。超时仅结束等待；记录不代表资源释放，也不阻止有序关闭继续。
+Server 的 info `server shutting down` 记录 `budgetMs` 和停收时的未收尾快照。它与 `SHUTDOWN_DRAIN_TIMEOUT`、运行期的 `STORAGE_CLOSE_TIMEOUT` 使用同一口径，分别取记日志时的快照：`pendingRequests`、`requestIds` 统计尚未实际收尾的请求尝试，含等待执行、已取消或超时但回调尚未退出或事务未结算者；同一 `requestId` 可重复。`pendingWork`、`workIds` 单列未收尾的内部工作，不计入请求。释放 IPC 尝试准入位不等于实际收尾。
 
-- `SHUTDOWN_DRAIN_TIMEOUT`：`code`、`timeoutMs`、`pendingRequests`、`requestIds`。排空等待执行工作，后两项却只统计仍占准入位的尝试，同一个 `requestId` 可重复。不能据此推断 Handler 都已退出。关闭开始的 info `server shutting down` 中 `pendingRequests` 统计的是执行工作，另带 `budgetMs`。
+Server 下列日志为 error。停收、排空、逆序清理、关库共享截止点；超时仅结束等待，不证明资源释放，也不阻止有序关闭继续。
+
+- `SHUTDOWN_DRAIN_TIMEOUT`：`code`、`timeoutMs` 和未收尾快照。排空超预算，不代表后端关闭失败。
+- `EXTENSION_DISPOSE_FAILED` / `EXTENSION_DISPOSE_TIMEOUT`：`code`、`extension`，另带失败的 `reason` 或该项开始时剩余的 `timeoutMs`；后端工厂登记的附属资源以 `createBackend` 标识。失败或超时后继续调用其余清理函数，剩余时间可以为 0。
 - `STORAGE_CLOSE_FAILED`：`code`、`reason`，等待期间后端关闭失败。
-- `STORAGE_CLOSE_TIMEOUT`：`code`、`timeoutMs`、`pendingRequests`、`requestIds`；后两项只在 Server 已安装请求处理器时出现。
+- `STORAGE_CLOSE_TIMEOUT`：`code`、`timeoutMs`（发起关闭后剩余等待时间），只在 Server 已安装请求处理器时附未收尾快照。未开库或创建失败时没有后端可关，不记此码。
 - `STORAGE_CREATE_TIMEOUT`：`code`、`timeoutMs`。启动中被停止，预算耗尽而 `createBackend` 仍未返回；所建后端在返回后关闭。
 - `STORAGE_LATE_CLOSE_FAILED`：`code`、`reason`；记录 `STORAGE_CREATE_TIMEOUT` 之后，`createBackend` 才返回的后端关闭失败时记录。此时关闭流程已经结束，所以不用流程内的 `STORAGE_CLOSE_FAILED`，一次关闭流程只报告一种存储结局。
 - `IPC_CLOSE_FAILED`：`code`、`stage`、`reason`；关闭 IPC 抛错时记录，`stage` 为 `shutdown`（有序关闭）、`abort`（父进程丢失或 IPC handler 故障后的中止）或 `startup`（启动失败的清理）。Portal 已关闭的链路不再关闭。
 
-见 [RequestRunner.drain](../packages/core/src/server/request-runner.ts)、[ServerShutdown.drainAndClose / logOverrun](../packages/core/src/server/server-shutdown.ts)、[ServerProcess.closeChannel](../packages/core/src/server/server-process.ts)。用例 [drain returns when the budget runs out](../packages/core/tests/server/request-runner.lifecycle.test.ts)、[a new admission can overtake](../packages/core/tests/server/request-runner.reuse.test.ts)、[shares one deadline](../packages/core/tests/server/server-process.shutdown.test.ts)、[a creation still running / a backend created after / a close that fails](../packages/core/tests/server/server-process.activation.stop-budget.test.ts)、[a throwing channel close](../packages/core/tests/server/server-process.lifecycle.test.ts)。
+见 [ServerExecution.drain](../packages/core/src/server/execution.ts)、[ServerResources.release](../packages/core/src/server/server-resources.ts)、[ServerProcess.closeChannel](../packages/core/src/server/server-process.ts)。用例 [shutdown snapshots / one deadline covers every extension](../packages/core/tests/server/server-resources.test.ts)、[after timeout / after cancel](../packages/core/tests/server/server-process.shutdown.work.test.ts)、[a new admission can overtake](../packages/core/tests/server/request-runner.reuse.test.ts)、[shares one deadline](../packages/core/tests/server/server-process.shutdown.test.ts)、[a creation still running / a backend created after / a close that fails](../packages/core/tests/server/server-process.activation.stop-budget.test.ts)、[a throwing channel close](../packages/core/tests/server/server-process.lifecycle.test.ts)。
 
 Portal 的等待超时与 Server 的诊断分开，以下日志不带上述 Server 码：
 

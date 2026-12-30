@@ -11,6 +11,28 @@ import type {
   StorageTransaction,
 } from '../../src/storage/types.ts';
 
+class CallbackPromise<T> extends Promise<T> {}
+
+/** Each can have a reaction queued before the framework observes the return. */
+export function callbackCompletion<T = void>(
+  kind: 'native' | 'subclass' | 'thenable',
+): PromiseWithResolvers<T> {
+  if (kind === 'subclass') return CallbackPromise.withResolvers<T>();
+  const completion = Promise.withResolvers<T>();
+  if (kind === 'native') return completion;
+  // A forwarding proxy is awaitable but has no native Promise state of its own.
+  return {
+    ...completion,
+    promise: new Proxy(completion.promise, {
+      get(target, key): unknown {
+        return key === 'then'
+          ? target.then.bind(target)
+          : Reflect.get(target, key);
+      },
+    }),
+  };
+}
+
 export function registerSessionBinding(
   dispatcher: Dispatcher,
   method: string,

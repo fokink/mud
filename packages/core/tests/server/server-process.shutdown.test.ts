@@ -259,7 +259,7 @@ describe('runServerProcess shutdown deadlines', () => {
 
   test('bounds the shutdown close when the backend waits on a stuck handler', async () => {
     // A backend whose `close` awaits its queue (SQLite does) makes
-    // `executor.close()` wait for the handler as well, so an unbounded close
+    // storage shutdown wait for the handler as well, so an unbounded close
     // would keep `closed` from ever being sent when a handler never returns.
     const { harness, release, isStorageClosed } = startStuckServer({
       timeoutMs: 10,
@@ -283,14 +283,25 @@ describe('runServerProcess shutdown deadlines', () => {
       .logs()
       .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
     expect(closeTimeouts).toHaveLength(1);
-    // The drain settled first (the dispatcher answers at `timeoutMs` even while
-    // the handler runs), so the close step got the budget minus the drain time:
-    // at most the declared 20ms, never twice it.
-    const closeBudget = numberField(closeTimeouts[0], 'timeoutMs');
-    expect(closeBudget).toBe(10);
-    // The dispatcher already answered the request at `timeoutMs` while the
-    // handler kept running, so nothing is left in flight to name here.
-    expect(closeTimeouts[0]?.pendingRequests).toBe(0);
+    // A timeout settles the request, not the callback or rollback.
+    expect(closeTimeouts[0]).toMatchObject({
+      timeoutMs: 0,
+      pendingRequests: 1,
+      requestIds: ['req-1'],
+      pendingWork: 0,
+      workIds: [],
+    });
+    expect(
+      harness.logs().filter((line) => line.code === 'SHUTDOWN_DRAIN_TIMEOUT'),
+    ).toMatchObject([
+      {
+        timeoutMs: 20,
+        pendingRequests: 1,
+        requestIds: ['req-1'],
+        pendingWork: 0,
+        workIds: [],
+      },
+    ]);
     // The code alone says the close overran; a pending creation has its own.
     expect(closeTimeouts[0]).not.toHaveProperty('stage');
     expect(isStorageClosed()).toBe(false);

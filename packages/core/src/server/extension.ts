@@ -34,6 +34,10 @@ export interface StartupContext {
    * `backend.close()`, and a failed start has no hook still running.
    */
   readonly signal: AbortSignal;
+  /** Stop trigger sources synchronously; this is not permission to start them. */
+  readonly stopping: AbortSignal;
+  /** Register each acquired resource immediately, during this hook only. */
+  readonly onDispose: (dispose: () => void | Promise<void>) => void;
 }
 
 /**
