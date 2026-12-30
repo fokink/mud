@@ -9,13 +9,13 @@ import type { FakeServerOptions } from '../fixtures/fake-server-process.ts';
 import { FakeServerProcess } from '../fixtures/fake-server-process.ts';
 import { readyMessage } from './ipc-messages.ts';
 
-export interface HarnessOptions {
+interface HarnessOptions {
   timeoutMs: number;
   /** Replaces the collecting logger: `logs()` then stays empty. */
   logger?: Logger;
   maxReplays?: number;
   autoClose?: boolean;
-  autoPrepare?: boolean;
+  silentOnHello?: boolean;
   crashOnActivate?: boolean;
   restartBackoffMs?: number;
   maxRestartBackoffMs?: number;
@@ -70,7 +70,7 @@ export function harness(options: Partial<HarnessOptions> = {}): Harness {
       confirmGrant: options.confirmGrant,
       autoCloseOnShutdown: options.autoClose ?? true,
       exitOnShutdown: options.exitOnShutdown,
-      autoPrepare: options.autoPrepare,
+      silentOnHello: options.silentOnHello,
       crashOnActivate: options.crashOnActivate,
       killExits: options.killExits,
       closeChannelOnExit: options.closeChannelOnExit,

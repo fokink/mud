@@ -83,11 +83,10 @@ export interface RequestExecutor {
   /**
    * Install the receiver before permitting work. Aborting `stopping` closes
    * autonomous ingress immediately; requests already queued may still drain.
-   * Brings the executor to a state where `execute` can succeed: a remote
-   * executor spawns and handshakes with its Server, an in-process one has
-   * nothing to do. Required rather than optional so the compiler forces every
-   * caller to start it; a forgotten start used to surface only as requests that
-   * silently waited out their deadline.
+   * A remote executor spawns its Server and waits for grant confirmation
+   * before resolving. Even request-only executors must implement `start`:
+   * a forgotten start used to surface only as requests that silently waited
+   * out their deadline.
    */
   start(receive: NoticeReceiver, stopping?: AbortSignal): Promise<void>;
   /**
@@ -110,9 +109,8 @@ export interface RequestExecutor {
    */
   cancel(requestId: string, code: string): Promise<void>;
   /**
-   * Releases what this executor owns. In process that closes the dispatcher and
-   * through it the storage backend; a remote executor can only ask the other
-   * side to shut down, so the interface must not assume it owns storage.
+   * Releases only what this executor owns. A remote executor requests Server
+   * shutdown; the Server drains execution and releases its own resources.
    */
   close(): Promise<void>;
   /**

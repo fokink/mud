@@ -14,12 +14,6 @@ export interface FakeServerOptions {
   /** Record the exit right after `closed`. False models a process that lingers. */
   exitOnShutdown?: boolean;
   /**
-   * Answer `hello` with `prepared`. On by default: the two-phase
-   * handshake is the only startup path, so a fake that stayed silent on `hello`
-   * would model a Server that can never start.
-   */
-  autoPrepare?: boolean;
-  /**
    * Answer `prepared` to `hello`, `ready` to `activate`, and exit at once: the
    * "ready, then die on the first request" loop.
    */
@@ -37,6 +31,7 @@ export interface FakeServerOptions {
   silentOnHello?: boolean;
   /** Answer `activate` with `ready` (after `prepared`). Default false. */
   readyOnActivate?: boolean;
+  /** Echo the grant generation by default. False leaves confirmation pending. */
   confirmGrant?: boolean;
   /** Reported in `prepared`/`ready`; defaults to 4242. */
   pid?: number;
@@ -76,7 +71,6 @@ export class FakeServerProcess {
   private readonly exit = Promise.withResolvers<ServerExitStatus>();
   private readonly autoCloseOnShutdown: boolean;
   private readonly exitOnShutdown: boolean;
-  private readonly autoPrepare: boolean;
   private readonly crashOnActivate: boolean;
   private readonly killExits: boolean;
   private readonly closeChannelOnExit: boolean;
@@ -101,7 +95,6 @@ export class FakeServerProcess {
     const [portal, server] = createInMemoryChannelPair();
     this.autoCloseOnShutdown = options.autoCloseOnShutdown;
     this.exitOnShutdown = options.exitOnShutdown ?? true;
-    this.autoPrepare = options.autoPrepare ?? true;
     this.crashOnActivate = options.crashOnActivate ?? false;
     this.killExits = options.killExits ?? true;
     this.closeChannelOnExit = options.closeChannelOnExit ?? false;
@@ -174,10 +167,8 @@ export class FakeServerProcess {
           this.recordExit({ code: 0, signal: null, observed: true });
         }
       }
-      if (this.autoPrepare && parsed.message.type === 'hello') {
-        if (!this.silentOnHello) {
-          this.send(preparedMessage(this.pid));
-        }
+      if (parsed.message.type === 'hello' && !this.silentOnHello) {
+        this.send(preparedMessage(this.pid));
       }
       if (parsed.message.type === 'grant' && options.confirmGrant !== false) {
         this.send({ type: 'granted', generation: parsed.message.generation });
@@ -232,20 +223,6 @@ export class FakeServerProcess {
   /** Kills the link once this many requests have been received. */
   closeOnRequest(count: number): void {
     this.closeOnRequestAt = count;
-  }
-
-  /** Records a real exit after a delay, modelling a slow SIGKILL. */
-  exitAfter(
-    delayMs: number,
-    status: ServerExitStatus = {
-      code: null,
-      signal: 'SIGKILL',
-      observed: true,
-    },
-  ): void {
-    setTimeout(() => {
-      this.recordExit(status);
-    }, delayMs);
   }
 
   get killCount(): number {

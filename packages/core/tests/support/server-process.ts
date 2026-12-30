@@ -99,16 +99,14 @@ export interface HarnessOptions {
   readParentPid?: () => number;
   /** Access policy forwarded to the Server's dispatcher. */
   authorize?: DispatcherOptions['authorize'];
-  /**
-   * Drives `hello` and, once `prepared` arrives, `activate`. On by default so a
-   * test that only cares about the started Server does not repeat the two-phase
-   * handshake. Off for the tests that own the handshake themselves.
-   */
-  autoHandshake?: boolean;
+  /** Delay the initial `hello` only in tests that inject pre-handshake input. */
+  autoHello?: boolean;
 }
 
-export interface Harness {
+interface Harness {
   portal: IpcChannel;
+  /** Portal may deliver requests only after the matching grant acknowledgement. */
+  ready: Promise<void>;
   /** Raw messages Portal received, in arrival order. */
   messages: unknown[];
   /** Parsed log lines, in emission order. */
@@ -120,16 +118,32 @@ export interface Harness {
   stop: () => Promise<void>;
 }
 
+export const TEST_GRANT = { type: 'grant', generation: 1, credits: 1 } as const;
+
+/** One Server per pair, including when no extension starts autonomous work. */
+export function answerHandshake(portal: IpcChannel, raw: unknown): boolean {
+  const parsed = parseIpcMessage(raw);
+  if (!parsed.ok) throw new Error(parsed.reason);
+  const { message } = parsed;
+  if (message.type === 'prepared') portal.send({ type: 'activate' });
+  if (message.type === 'ready') portal.send(TEST_GRANT);
+  return isGranted(message);
+}
+
+export function isGranted(message: IpcMessage | undefined): boolean {
+  return (
+    message?.type === 'granted' && message.generation === TEST_GRANT.generation
+  );
+}
+
 export function startServer(options: HarnessOptions = {}): Harness {
   const [portal, serverChannel] = createInMemoryChannelPair();
-  const autoHandshake = options.autoHandshake ?? true;
+  const ready = Promise.withResolvers<void>();
   const messages: unknown[] = [];
   portal.onMessage((raw) => {
     messages.push(raw);
     options.onPortalMessage?.(raw);
-    if (autoHandshake && isRecord(raw) && raw.type === 'prepared') {
-      portal.send({ type: 'activate' });
-    }
+    if (answerHandshake(portal, raw)) ready.resolve();
   });
   const lines: string[] = [];
   const logger =
@@ -154,11 +168,12 @@ export function startServer(options: HarnessOptions = {}): Harness {
     parentCheckIntervalMs: options.parentCheckIntervalMs ?? 0,
     readParentPid: options.readParentPid,
   });
-  if (autoHandshake) {
+  if (options.autoHello !== false) {
     portal.send({ type: 'hello' });
   }
   return {
     portal,
+    ready: ready.promise,
     messages,
     logs: () => lines.map(parseLine),
     done,
@@ -222,7 +237,6 @@ export function startRequestServer(
   options: Omit<HarnessOptions, 'logger'>,
   level: LogLevel = 'info',
 ) {
-  const ready = Promise.withResolvers<void>();
   const resultWaits = new Map<number, PromiseWithResolvers<void>>();
   let resultCount = 0;
   const entries: Record<string, unknown>[] = [];
@@ -265,9 +279,7 @@ export function startRequestServer(
     }),
     onPortalMessage: (raw) => {
       options.onPortalMessage?.(raw);
-      if (!isRecord(raw)) return;
-      if (raw.type === 'ready') ready.resolve();
-      if (raw.type === 'result') {
+      if (isRecord(raw) && raw.type === 'result') {
         resultCount += 1;
         resultWaits.get(resultCount)?.resolve();
         resultWaits.delete(resultCount);
@@ -276,7 +288,6 @@ export function startRequestServer(
   });
   return {
     ...harness,
-    ready: ready.promise,
     logs: () => [...entries],
     logged(field: 'code' | 'msg', value: string, count = 1): Promise<void> {
       const remaining =

@@ -16,8 +16,8 @@ export interface StorageScope {
   handler?: Promise<unknown>;
   /**
    * Set after a write fails on a backend that declares `transactions: 'none'`.
-   * Such a backend cannot roll back, so later writes would land on top of a
-   * half-applied request. Scoped per request, never shared.
+   * Without rollback, further writes could compound a partial update.
+   * Each request or work item gets its own scope.
    */
   writeFailed: boolean;
 }
@@ -36,7 +36,7 @@ export interface SessionChangeHolder {
  * plain handler error (catchable), not a framework terminal state, because the
  * handler that emits in a loop is the one that has to decide what to drop.
  */
-export const DEFAULT_MAX_EVENTS_PER_REQUEST = 1024;
+const DEFAULT_MAX_EVENTS_PER_REQUEST = 1024;
 
 /**
  * Constructor-time validation, not a per-request check: a bad value is a
@@ -132,8 +132,7 @@ export function recordEvent(
   event: string,
   payload: unknown,
 ): void {
-  // The same gate as bindSession/storage: a request past its terminal state
-  // must not enqueue anything, because no result will carry it.
+  // Neither requests nor work may emit after their execution scope expires.
   assertActive(scope);
   if (typeof event !== 'string' || event.length === 0) {
     throw new Error('emit requires a non-empty event name');
@@ -149,7 +148,7 @@ export function recordEvent(
 
 /**
  * Records one broadcast addressed to every named Session. The
- * whole list is one entry in the success result — one Portal-side encode,
+ * whole list is one entry in a result or notice — one Portal-side encode,
  * one shared `eventId`. Work also counts targets against a separate cap. An
  * empty list records nothing: there is no address to buffer, and the caller
  * said so deliberately. Duplicate ids are kept as given and deliver twice,
@@ -195,13 +194,11 @@ export const EXPIRED_MESSAGE =
   'storage transaction expired: the handler or execution has ended';
 
 export const WRITE_ABORTED_MESSAGE =
-  'write rejected: an earlier write in this request failed and the backend declares transactions "none" (no rollback), so later writes in this request are aborted';
+  'write rejected: an earlier write in this transaction failed and the backend declares transactions "none" (no rollback), so later writes in this transaction are aborted';
 
 /**
- * Records a commit whose request ended as a cancel or a timeout, whether the
- * commit landed after that terminal state or just before the dispatcher acted
- * on it. A cancel and a timeout are the same defect from the operator's side —
- * a write nobody is waiting for.
+ * Records a transaction that committed even though its request or work item
+ * timed out or was cancelled. COMMIT may precede detection of the interruption.
  */
 export function logLostCommit(
   logger: Logger,

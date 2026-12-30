@@ -127,7 +127,7 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
   }
 
   /**
-   * The Server is serving: a completed handshake, or a promoted replacement.
+   * The Server has confirmed its grant, including after promotion.
    * A switch's own finish step still releases its operation and reports the
    * outcome.
    */

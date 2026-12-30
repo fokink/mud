@@ -15,13 +15,13 @@ core 只收纳多个真实消费方共用、且不引入游戏领域模型的机
 - 存储适配包负责[事务接口与能力声明](INTEGRATION.md#存储)。消费方负责弱事务补偿和重放幂等，不能用请求标识代替业务去重策略。
 - 框架管理[内部工作](INTEGRATION.md#server-内部工作)的世代许可、事务和实际收尾，按[接收额度](PROTOCOL.md#自主运行许可与通知)限制未处理批次。消费方批准扩展，决定何时触发工作，收到停收信号即停用触发源。
 - 框架按[指定目标](INTEGRATION.md#主动事件)尽力投递，不维护业务订阅表。消费方决定哪些 Session 有资格收件，控制扇出速率，按需实现可靠存储、补偿和去重。部署方设置[容量与告警](INTEGRATION.md#容量健康与部署)。
-- 部署方负责[同步升级或回滚 IPC 对端](INTEGRATION.md#迁移执行器与-ipc-对端)；消费方判断[切换业务版本](PROTOCOL.md#版本切换)时的数据兼容性。
+- 消费方判断[切换业务版本](PROTOCOL.md#版本切换)时的存档兼容性并验证迁移；部署方负责[整套发布与退回](INTEGRATION.md#发布与退回)，验证备份和恢复。
 
 装配约束见 [INTEGRATION](INTEGRATION.md)，协议见 [PROTOCOL](PROTOCOL.md)，产品承诺见 [INVARIANTS](INVARIANTS.md)。
 
 ## 成员资格与路由观察
 
-步骤 4 的[类型中立验证](INTEGRATION.md#类型中立验证)未在 core 引入全量路由观察接口或在线名册。两种应用都能在 Server 事务内确定**哪些 Session 有资格收件**，无需枚举 Portal 上的连接：
+**哪些 Session 有资格收件**由应用在 Server 事务内决定。core 不提供全量路由观察接口或在线名册。[两种示例](INTEGRATION.md#类型中立验证)采用不同的成员规则，都无需枚举 Portal 上的连接：
 
 - [游戏切片](../examples/game-slice/src/world.ts)从 `players` 选出指定房间内除本人外、`session_id` 非空的玩家。[游戏扩展](../examples/game-slice/src/game.ts)对移动和物品事件逐个调用 `emitToSession`，对同房间发言用 `emitToSessions` 广播。
 - [无房间表决](../examples/vote/vote.ts)从 `vote_subscribers` 读取通过 `vote.join` 登记的 Session。`vote.total` 和 `vote.snapshot` 都用 `emitToSessions` 通知订阅者，不按位置筛选。

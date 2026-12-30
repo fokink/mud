@@ -32,7 +32,7 @@ describe('runServerProcess access policy', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'look' }));
     await tick();

@@ -7,11 +7,7 @@ import { VersionSwitchRecovery } from './version-switch.recovery.ts';
 import { newBarrier } from './version-switch.types.ts';
 import type { SwitchOperation } from './version-switch.types.ts';
 
-export type {
-  SwitchBarrier,
-  SwitchDeps,
-  SwitchOperation,
-} from './version-switch.types.ts';
+export type { SwitchDeps, SwitchOperation } from './version-switch.types.ts';
 
 /**
  * Coordinates a switch from entry through stage, retire, activate and recovery.
@@ -157,9 +153,9 @@ export class VersionSwitch extends VersionSwitchRecovery {
   }
 
   /**
-   * Interrupts a `switchTo` in flight and waits (bounded) for it to release its
-   * staged process. `close()` owns the old Server from here, so the switch only
-   * abandons what it spawned and never restarts or promotes anything.
+   * Interrupts a `switchTo` and waits (bounded) for it to settle. `close()`
+   * takes over the current Server, which can already be the replacement if
+   * the switch is awaiting `granted`. No rollback or restart follows.
    */
   async abortSwitchForClose(): Promise<void> {
     const op = this.deps.slot.switching;

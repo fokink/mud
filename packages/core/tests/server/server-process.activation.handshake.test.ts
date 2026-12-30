@@ -9,6 +9,7 @@ import { runServerProcessWithTestOptions } from '../support/run-server-process.t
 import {
   activate,
   activationHarness,
+  grant,
   hello,
   linkedServer,
   types,
@@ -65,9 +66,10 @@ describe('runServerProcess two-phase activation', () => {
       reason: 'no handler can run before the server is ready',
     });
 
-    // Activation still works on its own; the ignored input did not poison it.
+    // The ignored input must not poison the rest of the handshake.
     activate(h);
     await tick();
+    grant(h);
     h.portal.send(requestMessage({ requestId: 'req-c', attemptId: 3 }));
     await tick();
     expect(calls).toBe(1);

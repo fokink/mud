@@ -145,7 +145,7 @@ describe('IpcExecutor health', () => {
   test('reports a timed-out startup as blocked until its process exit is observed', async () => {
     const h = harness({
       timeoutMs: 5000,
-      autoPrepare: false,
+      silentOnHello: true,
       killExits: false,
       startTimeoutMs: 20,
     });
@@ -169,7 +169,7 @@ describe('IpcExecutor health', () => {
   test('reports a timed-out recovery generation as blocked until its exit is observed', async () => {
     const h = harness({
       timeoutMs: 5000,
-      autoPrepare: false,
+      silentOnHello: true,
       killExits: false,
       restartBackoffMs: 1,
       startTimeoutMs: 20,
@@ -201,7 +201,7 @@ describe('IpcExecutor health', () => {
   test('reports a terminal failed start as closed', async () => {
     const h = harness({
       timeoutMs: 5000,
-      autoPrepare: false,
+      silentOnHello: true,
       startTimeoutMs: 20,
     });
 

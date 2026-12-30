@@ -35,7 +35,7 @@ export type ResponseEnvelope = { id: string } & (
  */
 export interface EventEnvelope {
   kind: 'event';
-  /** `${requestId}:${index}`; stable across a replay with the same order. */
+  /** Portal assigns `${requestId}:${index}` or `work:${workId}#${index}`. */
   eventId: string;
   event: string;
   payload: unknown;

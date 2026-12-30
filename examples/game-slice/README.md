@@ -19,7 +19,7 @@ PORTAL_PORT=9090 bun run examples/game-slice/src/client.ts --name alice
 GAME_SLICE_URL=ws://127.0.0.1:9090/ bun run examples/game-slice/src/demo.ts
 ```
 
-演示每次以带随机后缀的新玩家（`alice-<后缀>`、`bob-<后缀>`）登录，从 `square` 出发，因此可在同一数据上重复运行。前提是 `market` 地面上有 `bread`：演示拾取后会放回，后续步骤失败时也放回；若 `bread` 被其他玩家持有，或演示在拾取与放回之间被强制终止或断线，按下文重置数据。
+演示每次以带随机后缀的新玩家（`alice-<后缀>`、`bob-<后缀>`）登录，从 `square` 出发，因此可在同一数据上重复运行。前提是 `market` 地面上有 `bread`：[演示](src/demo.ts)拾取后会放回，中途失败时也会尝试放回。若 `bread` 被其他玩家持有，或演示在拾取与放回之间被强制终止或断线，按下文重置数据。
 
 | 配置                      | 用途                                                              |
 | ------------------------- | ----------------------------------------------------------------- |
@@ -56,7 +56,7 @@ Handler 注册、返回值、参数限制、业务错误与事件 payload 见 [`
 
 ## 热升级演练
 
-Server 的 argv 版本为 `v1` 或 `v2`，缺省 `v1`，共用 schema 与种子；v2 的 `room.say` 文本带 `[v2] ` 前缀。
+这里演练的是[业务版本切换](../../docs/INTEGRATION.md#业务版本切换)。Portal 和 IPC 协议不变；两个 Server 版本共用 schema 与种子。Server 从 argv 读取 `v1` 或 `v2`，缺省 `v1`。`v2` 的 `room.say` 文本带 `[v2] ` 前缀。
 
 启用控制端点后，Portal 打印 `http://127.0.0.1:<port>/switch`；`POST /switch` 接受 `{"version":"v1"}` 或 `{"version":"v2"}`，并发切换返回 409，成功返回 `{ok: true, durationMs, fromPid?, toPid?}`，失败返回 500 与 `error`。
 

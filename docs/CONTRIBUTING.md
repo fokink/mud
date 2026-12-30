@@ -4,7 +4,7 @@
 
 开发和验证使用 [.bun-version](../.bun-version) 指定的 Bun 版本。[package.json](../package.json) 的 `engines.bun` 声明最低版本，`@types/bun` 固定类型版本。以下命令均在仓库根目录执行。
 
-1. 运行 `bun install` 安装依赖。
+1. 运行 `bun install --frozen-lockfile` 按锁文件安装依赖。
 2. 运行 `git config --get core.hooksPath`，确认输出为 `.githooks`。若安装时使用了 `--ignore-scripts`，需手动运行 `git config core.hooksPath .githooks`。多个工作树可能共享配置，修改前先确认不会覆盖他人的设置。
 
 ### PostgreSQL 测试库
@@ -24,7 +24,7 @@
 - `tests/support/` 放当前套件复用的辅助函数和装配逻辑；`tests/fixtures/` 放测试替身、数据和子进程入口。需要显式启动的夹具不要命名为 `*.test.ts`，避免 Bun 自动执行。跨包通用助手放在 [test-support](../packages/test-support/src/index.ts)。
 - 仓库级架构检查放在 [tests/architecture](../tests/architecture/)，跨包行为放在 [tests/integration](../tests/integration/)。框架核心测试不依赖真实数据库或网络；涉及真实实现的测试放在后端包、传输包或仓库级集成测试中。
 
-开发时可按需运行 `bun run test:unit` 或 `bun run test:integration`。单独验证一个包可运行 `bun test ./packages/storage-sqlite/tests`（以 SQLite 为例）。
+开发时可按需运行 `bun run test:unit` 或 `bun run test:integration`。单独验证一个包可运行 `bun test ./packages/storage-sqlite/tests`（以 SQLite 为例）。集成测试中的[无房间表决](../examples/vote/README.md)和[自主通知](INTEGRATION.md#类型中立验证)用例需要支持 `SIGUSR2` 的系统。
 
 ### 本地门禁
 

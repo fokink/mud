@@ -6,6 +6,7 @@ import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import {
   activate,
   activationHarness,
+  grant,
   hello,
   types,
 } from '../support/server-process.activation.ts';
@@ -74,7 +75,7 @@ describe('runServerProcess two-phase activation', () => {
     );
     expect(ready).toMatchObject({ type: 'ready', pid: process.pid });
 
-    // The full request path is only attached after the readiness barrier.
+    grant(h);
     h.portal.send(requestMessage({ payload: 'ping' }));
     await tick();
     expect(results(h.messages)).toEqual([

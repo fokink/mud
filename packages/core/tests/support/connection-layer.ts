@@ -1,7 +1,3 @@
-export type {
-  ScriptedExecutor,
-  ScriptedTransport,
-} from '../fixtures/layer-fakes.ts';
 export {
   Base64Codec,
   fakeConnection,
@@ -9,9 +5,8 @@ export {
   scriptedExecutor,
   scriptedTransport,
 } from '../fixtures/layer-fakes.ts';
-export type { ControlledExecutor } from '../fixtures/layer-controlled.ts';
 export { controlledExecutor } from '../fixtures/layer-controlled.ts';
-export type { Harness, SessionHarness } from './layer-harness.ts';
+export type { SessionHarness } from './layer-harness.ts';
 export {
   deliverEvent,
   executorHarness,

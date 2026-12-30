@@ -1,7 +1,7 @@
 /**
- * Absence already means none, so a present list must be non-empty. One bad
- * event refuses them all: partial delivery would publish a set no request
- * produced. Getters and Proxy traps must refuse, never escape as exceptions.
+ * Result events may be absent; each notice requires events. A present list
+ * must be non-empty and valid as a whole: partial delivery would change the
+ * committed batch. Getters and Proxy traps must refuse, never throw through.
  */
 import type {
   BufferedServerEvent,
@@ -11,7 +11,7 @@ import type {
 } from './events.ts';
 import { describeValue, isRecord, messageOf } from './validation.ts';
 
-export type EventListCheck =
+type EventListCheck =
   | { readonly ok: true; readonly events: BufferedServerEvent[] }
   | { readonly ok: false; readonly reason: string };
 

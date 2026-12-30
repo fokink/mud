@@ -20,7 +20,7 @@ import {
 import type { ServerSlot, ServerState } from './server-slot.ts';
 import type { SwitchOperation, VersionSwitch } from './version-switch.ts';
 
-export interface ServerSupervisorOptions {
+interface ServerSupervisorOptions {
   readonly logger: Logger;
   readonly slot: ServerSlot<SwitchOperation>;
   readonly ledger: DeliveryLedger;
@@ -420,9 +420,8 @@ export class ServerSupervisor {
   }
 
   /**
-   * Re-delivers the buffered requests when the Server is not ready or a switch
-   * is in progress. The hot path sends a single request directly through the
-   * ledger; this is the catch-up path after a barrier or a failed switch.
+   * Delivers requests buffered during a handshake or switch once a granted
+   * Server can serve them. The hot path sends one request through the ledger.
    *
    * The switching gate lives here because it is executor state: while a
    * replacement is being staged or the previous process is being retired,

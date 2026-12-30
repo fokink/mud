@@ -22,8 +22,8 @@ export interface ServerProcessOptions extends WorkLimits {
   /** Ceiling for both sources; effective = min(this, backend max, source budget). */
   timeoutMs: number;
   /**
-   * How many events one request may buffer. `ctx.emit` and
-   * `ctx.emitToSession` share the budget, which resets for each request.
+   * `ctx.emit`, `ctx.emitToSession` and `ctx.emitToSessions` share one
+   * per-request event budget. A nonempty broadcast counts as one event.
    * Defaults to 1024. Must be a safe integer of at least 1; an invalid value
    * refuses startup. The overflow is an ordinary handler error: caught, the
    * request can still succeed; uncaught, it fails with `INTERNAL_ERROR`.

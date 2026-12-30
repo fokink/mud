@@ -35,7 +35,6 @@ import type { WorkLimits } from './work.ts';
 
 export type {
   AccessContext,
-  DispatchMeta,
   DispatchResult,
   Handler,
   HandlerAccess,

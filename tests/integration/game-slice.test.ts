@@ -538,27 +538,21 @@ describe('game slice move replay', () => {
     let harness: ReturnType<typeof startServer> | undefined;
     try {
       await initializeWorld(backend);
-      const ready = Promise.withResolvers<void>();
       let reply: (() => void) | undefined;
       const server = startServer({
         backend,
         extensions: [gameExtension()],
         onPortalMessage(raw) {
-          if (!isRecord(raw)) {
-            return;
-          }
-          if (raw.type === 'ready') {
-            ready.resolve();
-          } else if (raw.type === 'result') {
+          if (isRecord(raw) && raw.type === 'result') {
             reply?.();
           }
         },
       });
       harness = server;
       await withDeadline(
-        ready.promise,
+        server.ready,
         REQUEST_TIMEOUT_MS,
-        'game replay server ready',
+        'game replay server did not confirm the grant',
       );
 
       async function command(

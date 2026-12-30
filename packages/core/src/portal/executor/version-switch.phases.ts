@@ -59,9 +59,8 @@ export class VersionSwitchPhases {
   }
 
   /**
-   * Stops the current Server and waits until it is known to be gone. Nothing is
-   * activated until this resolves true: `closed` says the Server finished
-   * writing, and the exit wait is what says the storage is released.
+   * Stops the current Server. `closed` ends its bounded shutdown, not necessarily
+   * its writes. Only an observed exit lets us activate the replacement.
    */
   protected async retirePrevious(op: SwitchOperation): Promise<boolean> {
     // A replacement lost after `prepared` is only recorded; this is the last
@@ -143,9 +142,8 @@ export class VersionSwitchPhases {
   }
 
   /**
-   * Opens the replacement's storage and waits for `ready`, bounded by
-   * `startTimeoutMs`. This is the first moment the new process can write, which
-   * is why it comes last.
+   * Opening storage must follow the previous writer's exit. After local
+   * `ready`, select the replacement and wait separately for `granted`.
    */
   protected async activateReplacement(op: SwitchOperation): Promise<void> {
     // Before the phase moves: a replacement lost during retirement is reported
@@ -188,11 +186,8 @@ export class VersionSwitchPhases {
       return;
     }
     if (staged.closed || staged.exited || op.stagedLost !== undefined) {
-      // The barrier resolved, but the process died before this continuation
-      // ran. Promoting a dead generation would leave `status = 'ready'` with no
-      // Server behind it — a state only a crash could leave, and only after the
-      // switch had already reported success. Fail the switch instead, so the
-      // ordinary rollback restarts.
+      // The process died before this continuation ran. Fail before promotion
+      // so recovery still uses the previous version, not the dead candidate.
       op.stagedLost ??= new Error(
         'replacement server exited before it could be promoted',
       );
@@ -202,9 +197,8 @@ export class VersionSwitchPhases {
     // Promotion selects the writer. Only grant acknowledgement releases requests.
     op.promoted = true;
     this.deps.slot.selectReplacement(staged);
-    // A crash after this point restarts the process factory that is now
-    // serving. A rollback keeps the old one because this only runs after the
-    // promotion succeeded.
+    // From selection onward, even a missing grant acknowledgement recovers
+    // with the replacement's spawn rather than rolling back.
     this.deps.adoptSpawn(op.spawn);
     this.deps.clearRestartTimer();
     this.deps.grant(staged);

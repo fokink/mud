@@ -4,7 +4,7 @@
 
 ## 运行与切换
 
-在支持 `SIGUSR2` 的系统上，从仓库根[安装依赖](../../docs/CONTRIBUTING.md#开发环境)，使用新的临时 SQLite 文件启动 [Portal](portal.ts)：
+在支持 `SIGUSR2` 的系统上，从仓库根[安装依赖](../../docs/CONTRIBUTING.md#开发环境)，使用新的临时 SQLite 文件启动 [Portal](portal.ts)。下文的 `v1`、`v2` 是共享同一存档和 IPC 协议的[业务版本](../../docs/INTEGRATION.md#业务版本切换)：
 
 ```sh
 PORTAL_PORT=0 VOTE_DATABASE_PATH="$(mktemp -d)/vote.sqlite" bun run examples/vote/portal.ts
@@ -15,6 +15,8 @@ PORTAL_PORT=0 VOTE_DATABASE_PATH="$(mktemp -d)/vote.sqlite" bun run examples/vot
 3. 向日志 `vote portal: control on` 给出的本地 `/switch` 地址发送 HTTP `POST`，JSON 请求体为 `{"version":"v2"}`。等成功响应后继续使用原 WebSocket 连接，无需重新加入。发送 `{"id":"3","method":"vote.submit","payload":{"value":5}}`，预期结果为 `{"version":"v2","count":2,"total":8}`。
 4. 等 `vote.total` 到达后，保持连接，不再发请求。从 Portal 最新一条 `server ready` 或 `replacement server ready` 日志取得**当前 Server** 的 `pid`，替换 `kill -USR2 <server-pid>` 中的占位符后执行。不要向 Portal、候选或退役进程发信号；`server process ready` 只表示[初始化完成](../../docs/PROTOCOL.md#启动与恢复)。
 5. 在订阅连接上观察 `vote.snapshot` 事件，预期 `payload` 仍为 `{"version":"v2","count":2,"total":8}`。这次没有请求响应，快照不累计票数、不改变绑定。
+
+示例中的 [`vote.submit`](vote.ts) 每次执行都累加，没有业务去重。若 Server 在提交后、回报前退出，[请求重放](../../docs/INTEGRATION.md#请求时限与恢复)可能重复计票。使用 `Ctrl+C` 或 `SIGTERM` 停止 Portal。
 
 ## 自主快照
 

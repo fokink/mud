@@ -68,7 +68,8 @@ type Phase =
  * storage exists, and only `activate` runs `ServerStartup` (backend, capability
  * self-check, Extensions) and then `ready`. A Portal that never activates never
  * makes this process a writer, which is what lets a replacement Server be
- * spawned before the old one released storage.
+ * spawned before the old one released storage. `ready` is local: Portal must
+ * wait for `granted` before sending requests, even without work triggers.
  *
  * A library function rather than an entry point, because the Extension and the
  * backend belong to the business and the framework ships neither:

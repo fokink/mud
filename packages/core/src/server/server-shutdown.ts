@@ -32,7 +32,7 @@ export type CloseTarget =
  */
 export type ChannelCloseStage = 'shutdown' | 'abort' | 'startup';
 
-export interface ServerShutdownDeps {
+interface ServerShutdownDeps {
   readonly logger: Logger;
   /** Reads the abort budget: the test override, else `ABORT_TIMEOUT_MS`. */
   readonly readAbortBudgetMs: () => number;
@@ -64,8 +64,7 @@ export class ServerShutdown {
   begin(target: CloseTarget, message: ShutdownMessage): void {
     resourcesOf(target).markStopping();
     this.deps.markShuttingDown();
-    // Stop accepting before draining, so the drain below has a closed set of
-    // requests and nothing new can enter the backend.
+    // Stop admitting both requests and work before taking the drain snapshot.
     const budgetMs = message.timeoutMs;
     const pending =
       'runtime' in target
@@ -87,12 +86,9 @@ export class ServerShutdown {
 
   private async shutdown(target: CloseTarget, limitMs: number): Promise<void> {
     const startedAt = performance.now();
-    // Every accepted request settles to a terminal state, bounded by the
-    // per-request timeout the dispatcher already enforces, and its result still
-    // goes out before `closed`. The backend close is attempted, not confirmed:
-    // one that fails or overruns the budget is logged and `closed` still goes
-    // out, so `closed` marks the end of this bounded flow and the writer
-    // barrier waits for the process exit instead.
+    // Within one budget, wait for actual request and work completion before
+    // disposing extension resources and closing storage. `closed` only marks
+    // the end of this bounded flow; the writer barrier still waits for exit.
     await this.drainAndClose(target, limitMs);
     this.deps.sendQuietly({ type: 'closed', reason: 'shutdown' }, 'closed');
     // The link itself goes last, after the final message.

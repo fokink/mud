@@ -6,7 +6,7 @@ import { RequestRunner } from '../../src/server/request-runner.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { parseLine } from './server-process.ts';
 
-export interface RunnerHarness {
+interface RunnerHarness {
   readonly runner: RequestRunner;
   /** Lets a test tell whether a transaction committed before its cancel. */
   readonly backend: MemoryStorageBackend;
@@ -22,7 +22,7 @@ export interface RunnerHarness {
   ) => void;
 }
 
-export interface RunnerOptions {
+interface RunnerOptions {
   /**
    * What `send` reports. The default records the message and reports success;
    * returning false models a dead IPC channel without changing what the runner

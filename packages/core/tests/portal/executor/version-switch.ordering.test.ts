@@ -131,7 +131,7 @@ describe('IpcExecutor switchTo', () => {
   });
 
   test('rejects a switch that is not started from ready', async () => {
-    const h = harness({ timeoutMs: 5000, autoPrepare: false });
+    const h = harness({ timeoutMs: 5000, silentOnHello: true });
     const startPromise = h.executor.start(h.receive);
     serverAt(h, 0).send(preparedMessage());
     await flushMicrotasks();
@@ -259,7 +259,7 @@ describe('IpcExecutor switchTo', () => {
         h.makeServer({
           label: 'new',
           pid: NEW_PID,
-          autoPrepare: false,
+          silentOnHello: true,
           readyOnActivate: false,
         }),
     });

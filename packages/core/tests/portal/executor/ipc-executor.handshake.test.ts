@@ -20,13 +20,12 @@ import {
 } from '../../support/ipc-executor.ts';
 
 describe('IpcExecutor handshake', () => {
-  test('sends hello, then activate once the server is prepared, and holds requests until ready', async () => {
-    const h = harness({ timeoutMs: 500 });
+  test('sends hello, then activate once the server is prepared, and holds requests until granted', async () => {
+    const h = harness({ timeoutMs: 500, confirmGrant: false });
     const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
 
-    // The fake answers `hello` with `prepared`, so the two-phase
-    // handshake is already complete before the first await.
+    // The synchronous `prepared` response gets us as far as `activate`.
     expectHandshake(server);
 
     const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
@@ -35,6 +34,15 @@ describe('IpcExecutor handshake', () => {
     expect(server.received).toHaveLength(2);
 
     server.send(readyMessage());
+    expectHandshake(server, true);
+    // Local initialization is complete even while confirmation is pending.
+    server.send(readyMessage());
+    await flushMicrotasks();
+    expectHandshake(server, true);
+    expect(
+      h.logs().filter((line) => line.msg === 'duplicate ready ignored'),
+    ).toHaveLength(1);
+    server.send({ type: 'granted', generation: 1 });
     await startPromise;
     await flushMicrotasks();
     expect(requestIds(server)).toEqual(['req-1']);
@@ -55,7 +63,7 @@ describe('IpcExecutor handshake', () => {
   });
 
   test('sends nothing but hello until the server is prepared', async () => {
-    const h = harness({ timeoutMs: 500, autoPrepare: false });
+    const h = harness({ timeoutMs: 500, silentOnHello: true });
     const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
     expectOnlyHello(server);
@@ -75,7 +83,7 @@ describe('IpcExecutor handshake', () => {
   });
 
   test('does not accept ready before this generation was activated', async () => {
-    const h = harness({ timeoutMs: 500, autoPrepare: false });
+    const h = harness({ timeoutMs: 500, silentOnHello: true });
     const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);
 
@@ -83,6 +91,11 @@ describe('IpcExecutor handshake', () => {
     await flushMicrotasks();
 
     expect(h.executor.health()).toEqual({ state: 'starting', ready: false });
+    expect(
+      h
+        .logs()
+        .filter((line) => line.msg === 'ready before activation; ignored'),
+    ).toHaveLength(1);
     expect(messagesOf(server).map((message) => message.type)).toEqual([
       'hello',
     ]);
@@ -112,7 +125,7 @@ describe('IpcExecutor handshake', () => {
   });
 
   test('does not activate a server that prepared while the executor is closing', async () => {
-    const h = harness({ timeoutMs: 500, autoPrepare: false });
+    const h = harness({ timeoutMs: 500, silentOnHello: true });
     void h.executor.start(h.receive).catch(() => undefined);
     const server = serverAt(h, 0);
     expectOnlyHello(server);

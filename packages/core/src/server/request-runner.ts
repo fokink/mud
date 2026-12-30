@@ -25,7 +25,7 @@ interface PendingRequest {
   duplicateLogged: boolean;
 }
 
-export interface RequestRunnerDeps extends ResultWriterDeps {
+interface RequestRunnerDeps extends ResultWriterDeps {
   readonly dispatcher: Dispatcher;
   /**
    * Whether the process still takes new work. A refused request is answered
@@ -226,9 +226,9 @@ export class RequestRunner {
   }
 
   /**
-   * Runs one accepted request to a terminal state and reports it. Never
-   * rejects: its only caller is the IPC callback, which has no one to hand a
-   * failure to, and `run`'s shutdown wait relies on it settling.
+   * Runs one accepted request to terminal settlement and reports it. The
+   * admission also tracks the underlying handler and transaction, which can
+   * outlive this promise after a timeout or cancellation.
    */
   private async executeRequest(
     entry: PendingRequest,

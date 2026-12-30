@@ -12,7 +12,7 @@ import type { RequestIdentity } from '../shared/identity.ts';
 import type { StorageCapabilities } from '../storage/types.ts';
 
 /** Portal -> Server: handshake. */
-export interface HelloMessage {
+interface HelloMessage {
   readonly type: 'hello';
 }
 
@@ -34,7 +34,7 @@ export interface PreparedMessage {
  * Sent only after the previous Server process is known to be gone, so the
  * storage never has two writers. The Server answers with `ready`.
  */
-export interface ActivateMessage {
+interface ActivateMessage {
   readonly type: 'activate';
 }
 
@@ -75,9 +75,9 @@ export interface CancelMessage {
 /**
  * Portal -> Server: shut down in an orderly fashion.
  *
- * `timeoutMs` is the budget the Server has for the whole graceful close (drain
- * plus backend close), declared by the Portal that is waiting for it. It is a
- * one-way derivation: the Portal knows how long it will wait, so the Server must
+ * Portal sets `timeoutMs` for the whole graceful close: stop admission,
+ * drain requests and work, dispose resources, close storage. The budget is
+ * one-way: the Portal knows how long it will wait, so the Server must
  * fit inside that rather than derive its own budget from its request ceiling —
  * the two used to be unrelated, and a Server closing inside its own budget was
  * killed by a Portal that had already given up.
@@ -90,7 +90,7 @@ export interface ShutdownMessage {
   readonly timeoutMs: number;
 }
 
-/** Server -> Portal: readiness barrier, sent only after init and self-check. */
+/** Server -> Portal: local initialization completed; `grant` still follows. */
 export interface ReadyMessage {
   readonly type: 'ready';
   readonly pid: number;
@@ -107,10 +107,9 @@ export interface ReadyMessage {
  * fields: the two sides are the same value, and a second declaration only
  * creates a second place to forget a field. Only the envelope is added here.
  *
- * A success carries the events its request emitted, so an event cannot reach
- * the Portal apart from the result that decides whether it may be delivered:
- * a result the Portal discards takes its events with it. Omitted when the
- * request emitted none.
+ * A success carries its own request's events; they cannot reach the Portal
+ * separately from the result. Discarding the result discards those events.
+ * Independent work uses `notice` instead.
  */
 export type ResultMessage = {
   readonly type: 'result';
@@ -129,8 +128,8 @@ export type ResultMessage = {
   readonly requestSessionId?: string;
 } & ExecutorOutcome;
 
-/** Server -> Portal: shutdown finished. */
-export interface ClosedMessage {
+/** Server -> Portal: bounded shutdown ended; not proof of exit or release. */
+interface ClosedMessage {
   readonly type: 'closed';
   readonly reason: string;
 }
@@ -141,7 +140,7 @@ export interface GrantMessage {
   readonly generation: number;
   readonly credits: number;
 }
-export interface GrantedMessage {
+interface GrantedMessage {
   readonly type: 'granted';
   readonly generation: number;
 }

@@ -320,7 +320,7 @@ describe('runServerProcess requests', () => {
     // early is out of protocol. The fault is logged instead of
     // silently tolerated.
     const harness = startServer({
-      autoHandshake: false,
+      autoHello: false,
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
 
@@ -339,7 +339,7 @@ describe('runServerProcess requests', () => {
     // The timing fault stays diagnosable without letting the log volume track
     // the request rate.
     const harness = startServer({
-      autoHandshake: false,
+      autoHello: false,
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
 
@@ -360,14 +360,13 @@ describe('runServerProcess requests', () => {
 
   test('starts executing requests once ready, without a second warning', async () => {
     const harness = startServer({
-      autoHandshake: false,
+      autoHello: false,
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
 
     harness.portal.send(requestMessage({ requestId: 'req-1' }));
     await harness.logged('code', 'REQUEST_BEFORE_READY');
     harness.portal.send({ type: 'hello' });
-    harness.portal.send({ type: 'activate' });
     await harness.ready;
     harness.portal.send(requestMessage({ requestId: 'req-2', attemptId: 2 }));
     await harness.received();

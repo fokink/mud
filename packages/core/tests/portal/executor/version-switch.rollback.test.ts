@@ -602,9 +602,8 @@ describe('IpcExecutor switchTo', () => {
   });
 
   test('does not promote a replacement that exited right after ready', async () => {
-    // `ready` resolves the barrier, but the process dies before the promotion
-    // continuation runs. Promoting it would report success with no live Server
-    // behind it; the switch must fail and roll back instead.
+    // `ready` resolves the local barrier, but the process dies before the
+    // promotion continuation runs. Recovery must still use the old version.
     const h = switchable({ startTimeoutMs: 5000, restartBackoffMs: 5 });
     await started(h);
 
@@ -614,14 +613,16 @@ describe('IpcExecutor switchTo', () => {
     await flushUntil(() => h.timeline.includes('new:recv:activate'));
     const replacement = serverAt(h, 1);
 
-    // Same tick: the barrier resolves, then the process is gone. Without the
-    // promote guard the switch would report success and leave `ready` with no
-    // Server behind it, so the assertion that matters is that it rejects.
+    // Same tick: the barrier resolves, then the process is gone. A rejected
+    // switch after promotion would restart the wrong version, not roll back.
     replacement.send(readyMessage());
     replacement.crash(1);
 
     const error = await rejectionOf(switching);
     expect(error.message).toMatch(/replacement/);
+    expect(error).toMatchObject({
+      details: { promoted: false, rolledBack: true },
+    });
 
     // No Server was left behind: the rollback restarts the previous version.
     await advanceTimersByTime(1);

@@ -110,15 +110,12 @@ const { createJsonLogger } = await import(${JSON.stringify(CORE_URL)});
 const broken = process.argv[1] === 'broken';
 const duringShutdown = process.argv[1] === 'shutdown-fault';
 const bufferedReplay = process.argv[1] === 'buffered-replay';
-const drainBudget = process.argv[1] === 'abort-budget';
 const logger = createJsonLogger({ bindings: { pid: process.pid } });
 const backend = new MemoryStorageBackend();
 const close = backend.close.bind(backend);
-let closeCalls = 0;
 backend.close = async () => {
-  closeCalls += 1;
   logger.info({ stage: 'backend-close-called' }, 'backend close started');
-  if ((broken && process.argv[2] === 'hanging') || drainBudget) await new Promise(() => undefined);
+  if (broken && process.argv[2] === 'hanging') await new Promise(() => undefined);
   await close();
   logger.info({ stage: 'backend-closed' }, 'fault cleanup finished');
 };
@@ -129,13 +126,7 @@ try {
     abortTimeoutMs: ${TEST_ABORT_TIMEOUT_MS},
     createBackend: () => backend,
     extensions: [{ name: 'probe', register(registrar) {
-      registrar.register('probe', async () => {
-        if (drainBudget) {
-          logger.info({ stage: 'request-started' }, 'handler kept in flight');
-          await new Promise(() => undefined);
-        }
-        return { replayCount };
-      }, { access: 'public' });
+      registrar.register('probe', async () => ({ replayCount }), { access: 'public' });
     } }],
     wrapChannel: (channel) => ({
       ...channel,
@@ -146,10 +137,6 @@ try {
       onMessage: (handler) => channel.onMessage((raw) => {
         if (raw.type === 'request') {
           replayCount = raw.replayCount;
-          if (drainBudget) {
-            handler(raw);
-            throw new Error('server drain fault');
-          }
           if (broken) throw new Error('server handler broke');
         }
         handler(raw);
@@ -164,6 +151,37 @@ try {
   logger.info({ stage: 'entry-failed' }, 'Server entry mapped failure to exit 1');
 }
 `;
+
+/** Even a request-only Server must confirm the selected generation. */
+function handshake() {
+  const grant = {
+    type: 'grant',
+    generation: 1,
+    credits: 1,
+  } satisfies IpcMessage;
+  const prepared = Promise.withResolvers<void>();
+  const granted = Promise.withResolvers<void>();
+  const received: IpcMessage[] = [];
+  return {
+    prepared: prepared.promise,
+    granted: granted.promise,
+    received,
+    ipc: (raw: unknown, child: Pick<Bun.Subprocess, 'send'>) => {
+      const parsed = parseIpcMessage(raw);
+      if (!parsed.ok) return;
+      const { message } = parsed;
+      received.push(message);
+      if (message.type === 'prepared') prepared.resolve();
+      if (message.type === 'ready') child.send(grant);
+      if (
+        message.type === 'granted' &&
+        message.generation === grant.generation
+      ) {
+        granted.resolve();
+      }
+    },
+  };
+}
 
 function portalCode(
   side: 'server' | 'portal' | 'portal-replay',
@@ -457,19 +475,11 @@ describe('IPC handler fault supervision over real Bun processes', () => {
     'the 5s default and injected abort budget preserve drain-before-close ordering',
     async () => {
       expect(ABORT_TIMEOUT_MS).toBe(5000);
-      const prepared = Promise.withResolvers<void>();
-      const ready = Promise.withResolvers<void>();
+      const { prepared, granted, received, ipc } = handshake();
       const entryFailed = Promise.withResolvers<void>();
-      const received: IpcMessage[] = [];
       const server = Bun.spawn({
         cmd: [process.execPath, '-e', ABORT_BUDGET_SERVER],
-        ipc: (raw: unknown) => {
-          const parsed = parseIpcMessage(raw);
-          if (!parsed.ok) return;
-          received.push(parsed.message);
-          if (parsed.message.type === 'prepared') prepared.resolve();
-          if (parsed.message.type === 'ready') ready.resolve();
-        },
+        ipc,
         stdout: 'pipe',
         stderr: 'pipe',
       });
@@ -490,15 +500,15 @@ describe('IPC handler fault supervision over real Bun processes', () => {
       try {
         server.send({ type: 'hello' });
         await withDeadline(
-          prepared.promise,
+          prepared,
           START_TIMEOUT_MS,
           'Server did not prepare',
         );
         server.send({ type: 'activate' });
         await withDeadline(
-          ready.promise,
+          granted,
           START_TIMEOUT_MS,
-          'Server did not become ready',
+          'Server did not confirm the grant',
         );
         const startedAt = performance.now();
         server.send({
@@ -566,6 +576,7 @@ describe('IPC handler fault supervision over real Bun processes', () => {
         expect(received.map((message) => message.type)).toEqual([
           'prepared',
           'ready',
+          'granted',
         ]);
       } finally {
         if (server.exitCode === null) server.kill('SIGKILL');
@@ -588,18 +599,10 @@ describe('IPC handler fault supervision over real Bun processes', () => {
   );
 
   test('a handler fault after shutdown starts only logs and preserves one successful close', async () => {
-    const prepared = Promise.withResolvers<void>();
-    const ready = Promise.withResolvers<void>();
-    const received: IpcMessage[] = [];
+    const { prepared, granted, received, ipc } = handshake();
     const server = Bun.spawn({
       cmd: [process.execPath, '-e', SERVER, 'shutdown-fault', 'normal'],
-      ipc: (raw: unknown) => {
-        const parsed = parseIpcMessage(raw);
-        if (!parsed.ok) return;
-        received.push(parsed.message);
-        if (parsed.message.type === 'prepared') prepared.resolve();
-        if (parsed.message.type === 'ready') ready.resolve();
-      },
+      ipc,
       stdout: 'pipe',
       stderr: 'pipe',
     });
@@ -608,9 +611,9 @@ describe('IPC handler fault supervision over real Bun processes', () => {
 
     try {
       server.send({ type: 'hello' });
-      await withDeadline(prepared.promise, WAIT_MS, 'Server did not prepare');
+      await withDeadline(prepared, WAIT_MS, 'Server did not prepare');
       server.send({ type: 'activate' });
-      await withDeadline(ready.promise, WAIT_MS, 'Server did not become ready');
+      await withDeadline(granted, WAIT_MS, 'Server did not confirm the grant');
       server.send({ type: 'shutdown', timeoutMs: 1000 });
       const code = await withDeadline(
         server.exited,
@@ -628,6 +631,7 @@ describe('IPC handler fault supervision over real Bun processes', () => {
       expect(received.map((message) => message.type)).toEqual([
         'prepared',
         'ready',
+        'granted',
         'closed',
       ]);
       expect(received.filter((message) => message.type === 'closed')).toEqual([

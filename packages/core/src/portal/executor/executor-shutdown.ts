@@ -173,9 +173,8 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
       server.handshakePhase === 'awaiting-grant';
     if (initialized && !server.shutdownSent) {
       try {
-        // The Server gets exactly the grace `waitForClosed` will wait for, so
-        // its drain and backend close share one deadline that ends with the
-        // Portal's patience rather than twice its own request ceiling.
+        // One Server budget covers drain, resource disposal and storage close.
+        // Only the Portal's acknowledgement wait gets the extra slack below.
         server.shutdownSent = true;
         server.channel.send({
           type: 'shutdown',
@@ -201,9 +200,8 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
       await host.waiters.waitForClosed(server, ackWaitMs);
     }
     if (!server.closed && !server.shutdownAcknowledged) {
-      // A stalled graceful shutdown, or a Server that never finished
-      // starting, must not hold the Portal open. The logged wait is the one
-      // `waitForClosed` actually performed, not the declared grace.
+      // A stalled shutdown or startup must not hold the Portal open. Only
+      // initialized Servers get the acknowledgement wait reported below.
       host.logger.warn(
         {
           pid: server.pid,
@@ -215,8 +213,8 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
       killQuietly(server, host.logger);
     }
   }
-  // A `closed` message says the Server finished its work, not that the
-  // process is gone; the storage must not be reopened while it lingers.
+  // `closed` ends the bounded shutdown even when work or storage close timed
+  // out. Storage must not be reopened until the process is known to be gone.
   // This also covers a process that was already killed from the
   // channel-loss path. Waiting is bounded, and a lingering process is logged.
   //
