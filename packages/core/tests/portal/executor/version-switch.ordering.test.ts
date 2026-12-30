@@ -34,7 +34,7 @@ describe('IpcExecutor switchTo', () => {
     // The initial process holds delivered requests until `shutdown`, so the
     // in-flight request settles on the old generation during the drain.
     const h = switchable({ holdRequests: true, readyOnActivate: true });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     serverAt(h, 0).send(readyMessage());
     await startPromise;
 
@@ -123,16 +123,16 @@ describe('IpcExecutor switchTo', () => {
     // Message sequence, not final state: the replacement may only be told to
     // open storage once the old one announced it finished closing.
     const oldTypes = messagesOf(old).map((message) => message.type);
-    expect(oldTypes).toEqual(['hello', 'activate', 'shutdown']);
+    expect(oldTypes).toEqual(['hello', 'activate', 'grant', 'shutdown']);
     const newServer = serverAt(h, 1);
-    expect(messagesTo(newServer)).toEqual(['hello', 'activate']);
+    expect(messagesTo(newServer)).toEqual(['hello', 'activate', 'grant']);
 
     await h.executor.close();
   });
 
   test('rejects a switch that is not started from ready', async () => {
     const h = harness({ timeoutMs: 5000, autoPrepare: false });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     serverAt(h, 0).send(preparedMessage());
     await flushMicrotasks();
 

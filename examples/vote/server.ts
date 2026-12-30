@@ -8,10 +8,12 @@ if (databasePath === undefined || databasePath.length === 0) {
   throw new Error('VOTE_DATABASE_PATH must name the SQLite database file');
 }
 
+const vote = voteExtension(readVoteVersion(process.argv[2]));
 try {
   await runServerProcess({
     createBackend: () => openVoteBackend(databasePath),
-    extensions: [voteExtension(readVoteVersion(process.argv[2]))],
+    extensions: [vote],
+    allowWork: (extension) => extension === vote,
     timeoutMs: 5000,
   });
 } catch (error) {

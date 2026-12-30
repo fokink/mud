@@ -137,8 +137,8 @@ export class ServerResources {
 
   markStopping(): number {
     if (this.stopStartedAt !== undefined) return this.stopStartedAt;
-    this.execution?.stop();
     this.stopStartedAt = performance.now();
+    this.execution?.stop();
     this.creatingAtStop =
       this.creating !== undefined && this.createdAt === undefined;
     return this.stopStartedAt;

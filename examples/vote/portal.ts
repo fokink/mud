@@ -29,6 +29,7 @@ function spawnServer(version: VoteVersion): () => SpawnedServer {
 }
 
 const executor = new IpcExecutor({
+  maxPendingNotices: 1,
   spawn: spawnServer(INITIAL_VERSION),
   timeoutMs: 5000,
   startTimeoutMs: 10_000,

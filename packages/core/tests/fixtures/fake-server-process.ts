@@ -37,6 +37,7 @@ export interface FakeServerOptions {
   silentOnHello?: boolean;
   /** Answer `activate` with `ready` (after `prepared`). Default false. */
   readyOnActivate?: boolean;
+  confirmGrant?: boolean;
   /** Reported in `prepared`/`ready`; defaults to 4242. */
   pid?: number;
   /**
@@ -177,6 +178,9 @@ export class FakeServerProcess {
         if (!this.silentOnHello) {
           this.send(preparedMessage(this.pid));
         }
+      }
+      if (parsed.message.type === 'grant' && options.confirmGrant !== false) {
+        this.send({ type: 'granted', generation: parsed.message.generation });
       }
       if (parsed.message.type === 'activate') {
         this.mark('activate');

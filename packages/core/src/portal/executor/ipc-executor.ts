@@ -15,6 +15,7 @@ import type {
   ExecutorHealth,
   ExecutorOutcome,
   ExecutorRequest,
+  NoticeReceiver,
   RequestExecutor,
 } from '../../shared/executor.ts';
 import { requestLogFields } from '../../shared/identity.ts';
@@ -50,9 +51,9 @@ import { VersionSwitch } from './version-switch.ts';
  * The Portal side of the process split: ships Requests to a Server
  * process over IPC and keeps them buffered until the Server acknowledges them.
  *
- * The recovery barrier is the handshake: nothing is delivered before `ready`,
+ * The recovery barrier is the handshake: nothing is delivered before `granted`,
  * so a Request that arrives while the Server is starting or being
- * restarted waits instead of failing. The handshake itself is two-phase:
+ * restarted waits instead of failing. Activation precedes the run grant:
  * `hello` is answered with `prepared`, and `activate` is what opens
  * the Server's storage. This class activates immediately after `prepared`; the
  * ordering that retires a previous process first belongs to a switching caller.
@@ -175,6 +176,7 @@ export class IpcExecutor implements RequestExecutor {
       slot: this.slot,
       ledger: this.ledger,
       versionSwitch: this.versionSwitch,
+      maxPendingNotices: options.maxPendingNotices,
       restart,
       startTimeoutMs,
       portalTimeoutMs: options.timeoutMs,
@@ -197,6 +199,9 @@ export class IpcExecutor implements RequestExecutor {
       shutdownTimeoutMs: this.shutdownTimeoutMs,
       adoptSpawn: (spawn) => this.supervisor.adoptSpawn(spawn),
       attach: (server) => this.supervisor.attach(server),
+      grant: (server) => this.supervisor.notices.grant(server),
+      lose: (server, reason) =>
+        this.supervisor.onServerLost(server, null, null, reason),
       pump: () => this.supervisor.pump(),
       resolveClosed: (server) => this.supervisor.resolveClosed(server),
       clearRestartTimer: () => this.supervisor.clearRestartTimer(),
@@ -207,9 +212,25 @@ export class IpcExecutor implements RequestExecutor {
     };
   }
 
-  /** Spawns the Server, sends `hello` and resolves once the Server is `ready`. */
-  start(): Promise<void> {
-    return this.supervisor.start();
+  /** Install ingress before spawning. Readiness includes permission acknowledgement. */
+  async start(receive: NoticeReceiver, stopping?: AbortSignal): Promise<void> {
+    if (this.slot.status !== 'idle')
+      throw new Error(`ipc executor cannot start while ${this.slot.status}`);
+    if (stopping?.aborted)
+      throw new Error('notice receiver stopped before start');
+    if (stopping) {
+      const stop = () => {
+        this.supervisor.notices.stop();
+        // Do not select a new generation after the Portal has stopped.
+        if (this.slot.status !== 'ready')
+          void this.close().catch(() => undefined);
+      };
+      // The caller's other abort listeners cannot suppress revocation.
+      AbortSignal.any([stopping]).addEventListener('abort', stop, {
+        once: true,
+      });
+    }
+    await this.supervisor.start(receive);
   }
 
   execute(request: ExecutorRequest): Promise<ExecutorOutcome> {
@@ -389,6 +410,7 @@ export class IpcExecutor implements RequestExecutor {
     // Memoised here so the sequence runs once: a second `close()` joins the
     // first rather than shutting the same process down twice.
     this.closePromise ??= doClose(this.shutdownHost());
+    this.supervisor.notices.stop();
     return this.closePromise;
   }
 
@@ -413,6 +435,11 @@ export class IpcExecutor implements RequestExecutor {
    * `VersionSwitch`; this class only hands over the process factory.
    */
   switchTo(options: { spawn: () => SpawnedServer }): Promise<void> {
+    if (this.slot.status === 'ready' && !this.supervisor.notices.opened) {
+      return Promise.reject(
+        new Error('ipc executor cannot switch after notice shutdown'),
+      );
+    }
     return this.versionSwitch.switchTo(options);
   }
 

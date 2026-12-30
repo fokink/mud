@@ -44,6 +44,21 @@ export const validMessages: IpcMessage[] = [
   { type: 'shutdown', timeoutMs: 5000 },
   { type: 'prepared', pid: 4242 },
   { type: 'activate' },
+  { type: 'grant', generation: 1, credits: 4 },
+  { type: 'granted', generation: 1 },
+  { type: 'revoke', generation: 1 },
+  { type: 'credit', generation: 1, workId: 'w' },
+  {
+    type: 'notice',
+    workId: 'w',
+    events: [
+      {
+        event: 'done',
+        targets: [{ kind: 'session', sessionId: 's' }],
+        payload: null,
+      },
+    ],
+  },
   { type: 'ready', pid: 4242, capabilities },
   {
     type: 'result',

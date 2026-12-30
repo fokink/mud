@@ -254,7 +254,7 @@ const executor = new IpcExecutor({
   },
 });
 try {
-  await executor.start();
+  await executor.start(() => undefined);
   const outcome = await executor.execute({ requestId: 'fault-request', connectionId: 'c1',
     method: 'probe', payload: null });
   let rejectedSend = false;

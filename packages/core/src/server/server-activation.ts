@@ -71,10 +71,8 @@ export async function startAndServe(deps: ActivationDeps): Promise<void> {
     accepting: () => deps.isActive(),
   });
   deps.attach(runtime, runner);
-  // In this order and no other: the runner is attached, the
-  // phase says requests may run, and only then is the barrier crossed. A
-  // Portal is entitled to deliver the instant it sees `ready`, so anything
-  // sent before this point would arrive with nowhere to go and be dropped.
+  // A synchronous Portal can answer `ready` with a grant and flush requests
+  // on `granted` before this send returns. Install both handlers first.
   deps.activate();
   try {
     deps.sendBarrier(readyMessage(process.pid, runtime.capabilities), 'ready');

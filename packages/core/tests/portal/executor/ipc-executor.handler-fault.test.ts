@@ -83,6 +83,12 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
               case 'activate':
                 server.send(readyMessage(2000, 100 + generation));
                 return;
+              case 'grant':
+                server.send({
+                  type: 'granted',
+                  generation: message.generation,
+                });
+                return;
               case 'request':
                 attempts.push(message.replayCount);
                 if (generation === 0 && side === 'server') {
@@ -101,6 +107,10 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
                 finish({ code: 0, signal: null, observed: true });
                 server.close();
                 break;
+              case 'notice':
+              case 'credit':
+              case 'granted':
+              case 'revoke':
               case 'cancel':
               case 'closed':
               case 'prepared':
@@ -115,7 +125,7 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
       });
 
       try {
-        await executor.start();
+        await executor.start(() => undefined);
         const outcome = executor.execute(request());
         await flushUntil(() => kills === 1);
         expect(servers).toHaveLength(1);

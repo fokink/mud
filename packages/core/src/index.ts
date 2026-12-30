@@ -50,6 +50,7 @@ export type {
   WorkContext,
   WorkHandler,
   WorkOptions,
+  WorkSource,
   WorkOutcome,
 } from './server/work.ts';
 export type {
@@ -84,6 +85,8 @@ export type {
 export { JsonCodec } from './shared/codec.ts';
 export type {
   BufferedServerEvent,
+  NoticeBatch,
+  WorkEvent,
   ServerEventTarget,
 } from './shared/events.ts';
 export type {
@@ -91,6 +94,7 @@ export type {
   ExecutorHealthState,
   ExecutorOutcome,
   ExecutorRequest,
+  NoticeReceiver,
   RequestExecutor,
   SessionChange,
 } from './shared/executor.ts';

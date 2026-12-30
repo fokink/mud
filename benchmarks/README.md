@@ -2,14 +2,14 @@
 
 基准不进 CI、不做性能断言；全部在同一主机运行，结果不作为跨机器容量或性能承诺。各组排除 warmup，配置默认值以对应入口与配置源码为准。
 
-| 命令                      | 测量对象                          |
-| ------------------------- | --------------------------------- |
-| `bun run bench:logger`    | `safeLogger` 每调用开销           |
-| `bun run bench:broadcast` | 携带一次广播的请求与结果 IPC 往返 |
-| `bun run bench:game`      | 游戏请求热路径与空闲崩溃恢复      |
-| `bun run bench:switch`    | 一次真实版本切换期间的等待与耗时  |
-| `bun run bench:load`      | 独立生成器进程驱动的玩家级负载    |
-| `bun run bench`           | 仅聚合 logger 与 game             |
+| 命令                      | 测量对象                              |
+| ------------------------- | ------------------------------------- |
+| `bun run bench:logger`    | `safeLogger` 每调用开销               |
+| `bun run bench:broadcast` | 请求广播 IPC 往返及单额度自主通知周期 |
+| `bun run bench:game`      | 游戏请求热路径与空闲崩溃恢复          |
+| `bun run bench:switch`    | 一次真实版本切换期间的等待与耗时      |
+| `bun run bench:load`      | 独立生成器进程驱动的玩家级负载        |
+| `bun run bench`           | 仅聚合 logger 与 game                 |
 
 ## Logger
 
@@ -17,13 +17,17 @@
 
 ## 广播往返
 
-在仓库根[安装依赖](../docs/CONTRIBUTING.md#开发环境)后运行 `bun run bench:broadcast`。[脚本](broadcast.ts)在同一对 Bun 进程中按下表顺序运行，每组先预热 10 次，再串行测 100 次，始终只有一个在途请求。
+在仓库根[安装依赖](../docs/CONTRIBUTING.md#开发环境)后运行 `bun run bench:broadcast`。[脚本](broadcast.ts)在同一对 Bun 进程中先测自主通知，再按下表测请求广播。每组先预热 10 次，再串行测 100 次。两种测量都直接使用 `IpcExecutor`，不经过连接层，不含客户端帧编码、逐目标投递或网络写出。
 
-- **计时边界**：在 Portal 侧用 `Bun.nanoseconds()` 记录调用 `IpcExecutor.execute()` 到其 Promise 结算的耗时。包括请求与结果的双向 IPC、Server 调度、内存 SQLite 空事务、`emitToSessions` 构造目标和 Portal 解析校验；不含启动、握手、客户端帧编码、逐目标投递或网络写出。不是单独的序列化耗时。
-- **负载**：请求 `payload: null`，每次只发射一条 `notice`。成功的 [`result`](../docs/PROTOCOL.md#进程间握手顺序) 带 `result: null` 和 `events: [{targets, event: 'notice', payload}]`。Server 预建不同的 Session ID（`s0` 起递增）和共享的 ASCII 字符串（重复 `x`），每次发射生成 `{kind: 'session', sessionId}` 目标数组。[Bun IPC](../packages/core/src/ipc/bun-spawn.ts) 使用默认的 `advanced` 序列化；表中大小仅指事件 payload，不是整个 result 的线字节数。
+**自主通知周期（`cycle ms`）**：Portal 调用 `executor.start(receive)` 安装接收函数，设 `maxPendingNotices: 1`。Server 仅批准基准扩展，获许可后由 `startWork` 发起首批工作；此后基准监听 `credit` 触发下一批，不靠客户端请求驱动。每批是一个名为 `sample` 的事件，含 1,024 个 Session 目标和 1 KiB 字符串。计时取相邻两次进入 `NoticeReceiver` 的间隔，涵盖[额度归还](../docs/PROTOCOL.md#自主运行许可与通知)、下一次事务、事件快照与 IPC 传递和校验，不是客户端收件延迟。启动后 30 秒内未收齐样本或批次校验失败则非零退出。
+
+**请求广播往返（`latency ms`）**：
+
+- **计时边界**：在 Portal 侧用 `Bun.nanoseconds()` 记录调用 `IpcExecutor.execute()` 到其 Promise 结算的耗时。包括请求与结果的双向 IPC、Server 调度、内存 SQLite 空事务、`emitToSessions` 构造目标和 Portal 解析校验，不是单独的序列化耗时。
+- **负载**：请求 `payload: null`，每次只发射一条名为 `notice` 的请求事件，**不是** `type: 'notice'` 的自主通知。成功的 [`result`](../docs/PROTOCOL.md#进程间握手顺序) 带 `result: null` 和 `events: [{targets, event: 'notice', payload}]`。Server 预建不同的 Session ID（`s0` 起递增）和共享的 ASCII 字符串（重复 `x`），每次发射生成 `{kind: 'session', sessionId}` 目标数组。[Bun IPC](../packages/core/src/ipc/bun-spawn.ts) 使用默认的 `advanced` 序列化；表中大小仅指事件 payload，不是整个 result 的线字节数。
 - **统计**：请求时限 30 秒，不重放。每次计时后检查结果、事件、目标数和字符串长度；请求失败或校验不符（包括去掉事件的重发）时非零退出，不报告延迟。排除预热后按耗时升序取第 `ceil(p × 100)` 个样本（从 1 起），见 [latencyStats](game/support.ts)。执行器确认 Server 退出后才输出结果；stderr 中的 SQLite 单连接和关停诊断不计入样本。
 
-一次实测：Bun 1.4.5，Linux x64（WSL2，内核 `6.18.58.1-microsoft-standard-WSL2`），AMD Ryzen 5 7500F，12 个逻辑核，系统可见内存 15.4 GiB。耗时单位为 ms。
+以下是请求广播往返的历史样本，不包含新增的自主通知周期。环境：Bun 1.4.5，Linux x64（WSL2，内核 `6.18.58.1-microsoft-standard-WSL2`），AMD Ryzen 5 7500F，12 个逻辑核，系统可见内存 15.4 GiB。耗时单位为 ms。
 
 | Session 目标数 | 事件 payload |   min |   p50 |  p95 |  p99 |  max |
 | -------------: | -----------: | ----: | ----: | ---: | ---: | ---: |

@@ -39,13 +39,13 @@ export interface ShutdownHost {
   readonly recovery: { clear(): void; block(): void };
   /**
    * The two promises the executor may be parked on. Both must be ended by the
-   * close: a start still waiting for `ready` is rejected rather than left
+   * close: a start still waiting for `granted` is rejected rather than left
    * hanging, and a `closed` wait is what the shutdown handshake resolves.
    */
   readonly waiters: {
     /** Stops the start timeout so it cannot fire mid-close. */
     clearStartTimer(): void;
-    /** Fails a `start()` still waiting for `ready`. */
+    /** Fails a `start()` still waiting for `granted`. */
     rejectStart(error: Error): void;
     waitForClosed(server: ServerState, waitMs: number): Promise<void>;
   };
@@ -113,7 +113,7 @@ export async function doClose(host: ShutdownHost): Promise<void> {
     'ipc executor closed',
     'executor closed',
   );
-  // A start() still waiting for `ready` must not be told "ready" by a close.
+  // A start() still waiting for `granted` must not be told "ready" by a close.
   host.waiters.rejectStart(
     new Error('ipc executor closed before the server became ready'),
   );
@@ -165,7 +165,13 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
     return true;
   }
   if (!server.closed) {
-    if (server.ready && !server.shutdownSent) {
+    // A grant may have reached an initialized writer even if its acknowledgement
+    // never arrived. Let that writer drain rather than assuming it is idle.
+    const initialized =
+      server.ready ||
+      server.handshakePhase === 'initialized' ||
+      server.handshakePhase === 'awaiting-grant';
+    if (initialized && !server.shutdownSent) {
       try {
         // The Server gets exactly the grace `waitForClosed` will wait for, so
         // its drain and backend close share one deadline that ends with the
@@ -191,7 +197,7 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
     const ackWaitMs = clampTimerDelay(
       host.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS,
     );
-    if (server.ready) {
+    if (initialized) {
       await host.waiters.waitForClosed(server, ackWaitMs);
     }
     if (!server.closed && !server.shutdownAcknowledged) {
@@ -202,7 +208,7 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
         {
           pid: server.pid,
           timeoutMs: ackWaitMs,
-          ready: server.ready,
+          ready: initialized,
         },
         'server did not finish shutting down; killing it',
       );

@@ -1,5 +1,9 @@
 import { BusinessError, read } from 'mud-framework-core';
-import type { Extension, RequestContext } from 'mud-framework-core';
+import type {
+  Extension,
+  RequestContext,
+  WorkContext,
+} from 'mud-framework-core';
 
 export type VoteVersion = 'v1' | 'v2';
 
@@ -51,23 +55,44 @@ export function voteExtension(version: VoteVersion): Extension {
       registrar.register('vote.submit', async (ctx, payload) => {
         const value = readValue(payload);
         const total = await accumulate(ctx, value);
-        const subscribers = await ctx.storage.query<{ session_id: string }>(
-          read('SELECT session_id FROM vote_subscribers ORDER BY session_id'),
-        );
-        ctx.emitToSessions(
-          subscribers.map((subscriber) => subscriber.session_id),
-          'vote.total',
-          { version, count: total.count, total: total.total },
-        );
+        await broadcast(ctx, 'vote.total', version, total);
         return { version, count: total.count, total: total.total };
       });
+    },
+    startWork({ run, stopping }) {
+      const snapshot = () => {
+        void run(async (ctx) =>
+          broadcast(ctx, 'vote.snapshot', version, await readTotal(ctx)),
+        );
+      };
+      process.on('SIGUSR2', snapshot);
+      stopping.addEventListener(
+        'abort',
+        () => process.off('SIGUSR2', snapshot),
+        { once: true },
+      );
     },
   };
 }
 
-async function accumulate(
-  ctx: RequestContext,
-  value: number,
+async function broadcast(
+  ctx: WorkContext | RequestContext,
+  event: string,
+  version: VoteVersion,
+  total: VoteTotalRow,
+): Promise<void> {
+  const subscribers = await ctx.storage.query<{ session_id: string }>(
+    read('SELECT session_id FROM vote_subscribers ORDER BY session_id'),
+  );
+  ctx.emitToSessions(
+    subscribers.map((subscriber) => subscriber.session_id),
+    event,
+    { version, count: total.count, total: total.total },
+  );
+}
+
+async function readTotal(
+  ctx: RequestContext | WorkContext,
 ): Promise<VoteTotalRow> {
   const rows = await ctx.storage.query<VoteTotalRow>(
     read('SELECT count, total FROM vote_totals WHERE singleton = 1'),
@@ -76,6 +101,14 @@ async function accumulate(
   if (current === undefined) {
     throw new Error('vote_totals singleton row is missing');
   }
+  return current;
+}
+
+async function accumulate(
+  ctx: RequestContext,
+  value: number,
+): Promise<VoteTotalRow> {
+  const current = await readTotal(ctx);
   const next = { count: current.count + 1, total: current.total + value };
   await ctx.storage.execute(
     `UPDATE vote_totals

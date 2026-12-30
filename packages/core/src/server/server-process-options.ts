@@ -17,6 +17,8 @@ export interface ServerProcessOptions extends WorkLimits {
    * before its `register` runs.
    */
   extensions: readonly Extension[];
+  /** Explicit opt-in for registered extensions with a startWork hook. */
+  allowWork?: (extension: Extension) => boolean;
   /** Ceiling for both sources; effective = min(this, backend max, source budget). */
   timeoutMs: number;
   /**

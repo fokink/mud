@@ -51,7 +51,7 @@ describe('Dispatcher.cancel', () => {
       },
       { access: 'public' },
     );
-    await executor.start();
+    await executor.start(() => undefined);
     try {
       const old = executor.execute(request);
       await nextTurn();

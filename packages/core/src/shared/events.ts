@@ -1,6 +1,6 @@
 /**
  * Server-initiated events. A handler buffers these during a
- * request; the framework sends them only after the request commits, so an
+ * transaction; the framework sends them only after the transaction commits, so an
  * event never announces a state that rolled back.
  *
  * `ServerEventTarget` is the handler's address, not a connection: `session`
@@ -25,17 +25,20 @@ export interface BufferedServerEvent {
   readonly payload: unknown;
 }
 
-/**
- * One emission on its way out. `eventId` is `${requestId}:${index}`: stable
- * for a replay with the same emission order, so a client can dedupe an event
- * it received twice without the framework keeping delivery state. Every
- * delivery of this emission carries the same id; dedupe is judged within one
- * connection's stream only.
- */
-export interface ServerEvent extends BufferedServerEvent {
-  readonly eventId: string;
+export interface WorkEvent extends BufferedServerEvent {
+  readonly targets: readonly {
+    readonly kind: 'session';
+    readonly sessionId: string;
+  }[];
 }
 
-export function createEventId(requestId: string, index: number): string {
-  return `${requestId}:${index}`;
+/** A committed batch; its origin is the receiving channel, never a request. */
+export interface NoticeBatch {
+  readonly workId: string;
+  readonly events: readonly WorkEvent[];
+}
+
+/** Each emission has one Portal-assigned id shared by all its targets. */
+export interface ServerEvent extends BufferedServerEvent {
+  readonly eventId: string;
 }

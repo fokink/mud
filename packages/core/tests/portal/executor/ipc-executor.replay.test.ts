@@ -234,7 +234,7 @@ describe('IpcExecutor replay', () => {
 
   test('resumes the flush after a mid-flush delivery failure', async () => {
     const h = harness({ timeoutMs: 5000 });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const first = serverAt(h, 0);
     // The second delivery kills the link: the flush must stop, then replay
     // everything unsent on the replacement without dropping or duplicating.

@@ -194,7 +194,7 @@ describe('ConnectionLayer session routing', () => {
       const layer = new ConnectionLayer({
         transport: scriptedTransport([]).transport,
         executor: {
-          start: () => local.start(),
+          start: (receive, stopping) => local.start(receive, stopping),
           execute: (request) => {
             events.push(`execute ${request.method}`);
             return local.execute(request);

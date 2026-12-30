@@ -3,7 +3,7 @@ import type { Logger } from '../../logging/types.ts';
 import type { ServerSlot, ServerState } from './server-slot.ts';
 import type { SwitchFailureStage } from './switch-failure.ts';
 
-/** A bounded wait for `prepared` or `ready` from the staged process. */
+/** A bounded wait for `prepared`, `ready` or `granted` from the replacement. */
 export interface SwitchBarrier {
   readonly promise: Promise<void>;
   resolve: () => void;
@@ -56,6 +56,7 @@ export interface SwitchOperation {
   stagedLost: Error | undefined;
   readonly prepared: SwitchBarrier;
   readonly ready: SwitchBarrier;
+  readonly granted: SwitchBarrier;
   /** Why the switch is failing; read by `runSwitch` to pick the failure path. */
   failure: Error | undefined;
 }
@@ -81,6 +82,8 @@ export interface SwitchDeps {
   adoptSpawn(spawn: () => SpawnedServer): void;
   /** Installs the owner's message and loss handlers on a freshly built process. */
   attach(server: ServerState): void;
+  grant(server: ServerState): void;
+  lose(server: ServerState, reason: string): void;
   /** Delivers the buffered requests to the current generation. */
   pump(): void;
   /** Wakes the `closed` wait a `close()` may be parked on, for that Server only. */

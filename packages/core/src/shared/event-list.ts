@@ -3,7 +3,12 @@
  * event refuses them all: partial delivery would publish a set no request
  * produced. Getters and Proxy traps must refuse, never escape as exceptions.
  */
-import type { BufferedServerEvent, ServerEventTarget } from './events.ts';
+import type {
+  BufferedServerEvent,
+  NoticeBatch,
+  ServerEventTarget,
+  WorkEvent,
+} from './events.ts';
 import { describeValue, isRecord, messageOf } from './validation.ts';
 
 export type EventListCheck =
@@ -25,6 +30,42 @@ export function checkEventList(
     return {
       ok: false,
       reason: `"${scope}" field "${field}" could not be read: ${messageOf(error)}`,
+    };
+  }
+}
+
+/** Preserve a readable identity for credit return even when the list getter throws. */
+export function checkNoticeBatch(
+  raw: unknown,
+):
+  | { ok: true; batch: NoticeBatch }
+  | { ok: false; reason: string; workId?: string } {
+  let workId: string | undefined;
+  try {
+    if (!isRecord(raw))
+      return { ok: false, reason: 'expected a notice object' };
+    const id = raw.workId;
+    if (!isNonEmptyString(id)) {
+      return { ok: false, reason: stringRefusal('notice', 'workId', id) };
+    }
+    workId = id;
+    const events = readEvents(raw.events, 'notice', 'events');
+    if (typeof events === 'string')
+      return { ok: false, reason: events, workId };
+    // Check copied targets, never re-read a potentially mutable raw list.
+    if (
+      !events.every((event): event is WorkEvent =>
+        event.targets.every((target) => target.kind === 'session'),
+      )
+    ) {
+      return { ok: false, reason: 'notice targets must be Sessions', workId };
+    }
+    return { ok: true, batch: { workId, events } };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `notice could not be read: ${messageOf(error)}`,
+      workId,
     };
   }
 }

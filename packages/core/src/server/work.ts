@@ -1,5 +1,5 @@
 import type { Logger } from '../logging/types.ts';
-import type { BufferedServerEvent } from '../shared/events.ts';
+import type { WorkEvent } from '../shared/events.ts';
 import { assertPositiveSafeInteger } from '../shared/validation.ts';
 import type { StorageTransaction } from '../storage/types.ts';
 
@@ -27,11 +27,13 @@ export interface WorkOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface WorkEvent extends BufferedServerEvent {
-  readonly targets: readonly {
-    readonly kind: 'session';
-    readonly sessionId: string;
-  }[];
+/** Issued only to the owning extension on the selected Server. */
+export interface WorkSource {
+  readonly stopping: AbortSignal;
+  readonly run: (
+    handler: WorkHandler,
+    options?: WorkOptions,
+  ) => Promise<WorkOutcome>;
 }
 
 /** A local outcome, never a client response. A batch is not a delivery receipt. */

@@ -4,6 +4,7 @@ import { isPromise } from 'node:util/types';
 import { createJsonLogger } from '../logging/json-logger.ts';
 import { safeLogger } from '../logging/safe-logger.ts';
 import type { Logger } from '../logging/types.ts';
+import type { NoticeBatch } from '../shared/events.ts';
 import { elapsedMs, tightenTimeout } from '../shared/timeout.ts';
 import { MAX_TIMER_DELAY_MS, messageOf } from '../shared/validation.ts';
 import {
@@ -128,6 +129,15 @@ export class ServerExecution {
   private readonly requests = new Set<Admission>();
   private readonly work = new Set<Admission>();
   private stopped = false;
+  private readonly workStop = new AbortController();
+
+  get workStopping(): AbortSignal {
+    return this.workStop.signal;
+  }
+
+  stopWork(): void {
+    this.workStop.abort();
+  }
 
   constructor(options: ExecutionOptions) {
     this.backend = options.backend;
@@ -139,6 +149,7 @@ export class ServerExecution {
 
   stop(): void {
     this.stopped = true;
+    this.stopWork();
   }
 
   get accepting(): boolean {
@@ -180,15 +191,15 @@ export class ServerExecution {
     extension: string,
     handler: WorkHandler,
     options: WorkOptions = {},
+    publish?: (batch: NoticeBatch) => void,
   ): Promise<WorkOutcome> {
     const workId = randomUUID();
     const logger = this.logger.child({ workId, extension });
     const limit = this.limits.maxPendingWork;
-    if (this.stopped || this.work.size >= limit) {
-      const code = this.stopped ? 'WORK_STOPPED' : 'WORK_CAPACITY';
-      const reason = this.stopped
-        ? 'server is stopping'
-        : 'work capacity exhausted';
+    const stopped = this.stopped || this.workStopping.aborted;
+    if (stopped || this.work.size >= limit) {
+      const code = stopped ? 'WORK_STOPPED' : 'WORK_CAPACITY';
+      const reason = stopped ? 'server is stopping' : 'work capacity exhausted';
       logger.warn(
         { code, reason, pendingWork: this.work.size, limit },
         'work refused',
@@ -204,9 +215,10 @@ export class ServerExecution {
         invoke: (context) => handler({ workId, extension, ...context }),
       });
       const events = buffer.sessionBatch();
-      return events === undefined
-        ? { workId, ok: true }
-        : { workId, ok: true, events };
+      if (events === undefined) return { workId, ok: true };
+      // Report before releasing the admission, including during hot retirement.
+      publish?.({ workId, events });
+      return { workId, ok: true, events };
     } catch (error) {
       const code = WorkInterruption.is(error) ? error.code : 'WORK_FAILED';
       const reason = messageOf(error);

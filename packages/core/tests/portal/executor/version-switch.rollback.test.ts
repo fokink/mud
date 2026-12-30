@@ -50,7 +50,7 @@ describe('IpcExecutor switchTo', () => {
     expect(old.killCount).toBe(0);
 
     // The old process was never told to stop and still answers.
-    expect(messagesTo(old)).toEqual(['hello', 'activate']);
+    expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
     const outcome = h.executor.execute(request({ requestId: 'after' }));
     expect(requestIds(old)).toEqual(['after']);
     old.send(successMessage('after', 1, 'still-old'));
@@ -81,7 +81,7 @@ describe('IpcExecutor switchTo', () => {
     const replacement = serverAt(h, 1);
     expect(replacement.killCount).toBeGreaterThanOrEqual(1);
     // The old process still holds the storage and was never asked to stop.
-    expect(messagesTo(old)).toEqual(['hello', 'activate']);
+    expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
     expect(old.killCount).toBe(0);
 
     const outcome = h.executor.execute(request({ requestId: 'after' }));
@@ -321,7 +321,7 @@ describe('IpcExecutor switchTo', () => {
     expect(error.message).toMatch(/replacement/);
 
     // The old process was never asked to stop and still serves.
-    expect(messagesTo(old)).toEqual(['hello', 'activate']);
+    expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
     const outcome = h.executor.execute(request({ requestId: 'after' }));
     old.send(successMessage('after', 1, 'still-old'));
     expect(await outcome).toEqual({ ok: true, result: 'still-old' });
@@ -347,7 +347,7 @@ describe('IpcExecutor switchTo', () => {
     replacement.crash(1);
 
     const error = await rejectionOf(switching);
-    expect(messagesTo(old)).toEqual(['hello', 'activate']);
+    expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
     expect(old.killCount).toBe(0);
     if (!isServerSwitchError(error)) {
       throw new Error(`expected a ServerSwitchError, got: ${error.message}`);
@@ -445,7 +445,7 @@ describe('IpcExecutor switchTo', () => {
 
     // Diagnostics must not change the failure semantics: the old process still
     // serves, exactly as without a tail.
-    expect(messagesTo(old)).toEqual(['hello', 'activate']);
+    expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
     expect(old.killCount).toBe(0);
     await h.executor.close();
   });

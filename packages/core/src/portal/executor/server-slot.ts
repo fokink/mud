@@ -16,7 +16,14 @@ export interface ServerState {
   readonly lastExit: () => ServerExitStatus | undefined;
   /** The spawn's `stderrTail()`, the only source of its captured stderr. */
   readonly stderrTail?: () => readonly string[] | undefined;
-  handshakePhase: 'awaiting-prepared' | 'prepared' | 'awaiting-ready' | 'ready';
+  handshakePhase:
+    | 'awaiting-prepared'
+    | 'prepared'
+    | 'awaiting-ready'
+    | 'initialized'
+    | 'awaiting-grant'
+    | 'ready'
+    | 'sealed';
   ready: boolean;
   closed: boolean;
   /** True once the child process itself is known to be gone. */
@@ -129,7 +136,11 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
     this.currentStatus = 'ready';
   }
 
-  /** A `switchTo` took ownership of the current Server and its replacement. */
+  /** Selection precedes grant; request delivery is still paused. */
+  selectReplacement(server: ServerState): void {
+    this.currentServer = server;
+  }
+
   beginSwitch(op: Op): void {
     this.currentSwitch = op;
     this.currentStatus = 'switching';

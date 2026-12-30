@@ -167,6 +167,31 @@ describe('no-room vote across a real Portal and Server switch', () => {
       });
       expect(bobSecondEvent.eventId).toEqual(aliceSecondEvent.eventId);
       expect(typeof bobSecondEvent.eventId).toBe('string');
+      expect(portal.serverPids).toHaveLength(2);
+      const pid = portal.serverPids[1];
+      if (!pid) throw new Error('missing promoted Server pid');
+      const snapshots = new Set<string>();
+      for (let i = 0; i < 2; i += 1) {
+        if (i === 1) {
+          // Receiving a WebSocket frame does not mean the Server processed its
+          // only credit. An idempotent join travels behind that credit on the
+          // same ordered IPC channel, unlike a second OS signal.
+          const rejoin = await join(alice, aliceFrames, 'alice-rejoin');
+          expect(rejoin).toEqual({ ...aliceJoin, id: 'alice-rejoin' });
+        }
+        process.kill(pid, 'SIGUSR2');
+        const a = await nextWithin(aliceFrames, 'A autonomous snapshot');
+        const b = await nextWithin(bobFrames, 'B autonomous snapshot');
+        expect(a).toEqual({
+          kind: 'event',
+          eventId: expect.stringMatching(/^work:.+#0$/),
+          event: 'vote.snapshot',
+          payload: { version: 'v2', count: 2, total: 8 },
+        });
+        expect(b).toEqual(a);
+        snapshots.add(String(a.eventId));
+      }
+      expect(snapshots.size).toBe(2);
     } catch (error) {
       failure = error;
       throw error;

@@ -1,4 +1,4 @@
-import type { BufferedServerEvent } from './events.ts';
+import type { BufferedServerEvent, NoticeBatch } from './events.ts';
 import type { RequestIdentity } from './identity.ts';
 
 /** Everything an executor needs about a request; the ids it carries are assigned. */
@@ -71,6 +71,9 @@ export interface ExecutorHealth {
   readonly ready: boolean;
 }
 
+/** Return after routing or discarding, not when the client acknowledges. */
+export type NoticeReceiver = (batch: NoticeBatch) => void | Promise<void>;
+
 /**
  * The seam between the connection layer and whoever executes handlers. The
  * Connection process uses an IPC-backed executor. An in-process adapter binds
@@ -78,13 +81,15 @@ export interface ExecutorHealth {
  */
 export interface RequestExecutor {
   /**
+   * Install the receiver before permitting work. Aborting `stopping` closes
+   * autonomous ingress immediately; requests already queued may still drain.
    * Brings the executor to a state where `execute` can succeed: a remote
    * executor spawns and handshakes with its Server, an in-process one has
    * nothing to do. Required rather than optional so the compiler forces every
    * caller to start it; a forgotten start used to surface only as requests that
    * silently waited out their deadline.
    */
-  start(): Promise<void>;
+  start(receive: NoticeReceiver, stopping?: AbortSignal): Promise<void>;
   /**
    * MUST settle within the request deadline, never hang, and MUST NOT throw:
    * every failure is returned as `{ok: false, error}`. The connection layer

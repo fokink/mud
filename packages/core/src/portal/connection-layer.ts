@@ -29,7 +29,7 @@ import {
   onConnect as admitConnection,
   onDisconnect as disconnectConnection,
 } from './connection-admission.ts';
-import { deliverRequestEvents } from './connection-events.ts';
+import { deliverEventBatch, receiveNotice } from './connection-events.ts';
 import type { LayerHost } from './connection-host.ts';
 import {
   DEFAULT_STOP_TIMEOUT_MS,
@@ -82,8 +82,8 @@ export class ConnectionLayer implements TransportHandlers {
   private readonly router: SessionRouter;
   /** One host object; each module takes the narrow `Pick` it declares. */
   private readonly host: LayerHost;
-  /** False from the first instant of shutdown; no event is accepted after it. */
-  private eventsOpen = true;
+  /** Aborted at the first instant of shutdown, before draining requests. */
+  private readonly eventStop = new AbortController();
   private status: ConnectionLayerStatus = 'idle';
   private executorStart: Promise<void> | undefined;
   private transportStart: Promise<void> | undefined;
@@ -147,12 +147,12 @@ export class ConnectionLayer implements TransportHandlers {
       executor: this.executor,
       enqueue: (state, work, queued) => state.writer.submit(work, queued),
       deliverEvents: (requestId, events, logger) => {
-        deliverRequestEvents(host, requestId, events, logger);
+        deliverEventBatch(host, { requestId }, events, logger);
       },
       queueEvent: (state, write) => state.writer.enqueue(write),
       closeForBacklog: (state, overflow) =>
         closeForBacklog(host, state, overflow),
-      acceptingEvents: () => this.eventsOpen,
+      acceptingEvents: () => !this.eventStop.signal.aborted,
       sessionQueues: this.sessionQueues,
       sendTimeoutMs: this.sendTimeoutMs,
     };
@@ -164,7 +164,12 @@ export class ConnectionLayer implements TransportHandlers {
       throw new Error(`connection layer cannot start while ${this.status}`);
     }
     this.status = 'starting';
-    this.executorStart = Promise.resolve().then(() => this.executor.start());
+    this.executorStart = Promise.resolve().then(() =>
+      this.executor.start(
+        (batch) => receiveNotice(this.host, batch),
+        this.eventStop.signal,
+      ),
+    );
     // Readiness must precede listener startup.
     try {
       await this.executorStart;
@@ -178,6 +183,7 @@ export class ConnectionLayer implements TransportHandlers {
     } catch (error) {
       if (this.status === 'starting') {
         this.status = 'stopped';
+        this.eventStop.abort();
       }
       const executorBudgetMs = this.executorCloseBudgetMs();
       const closed = await settleWithin(this.closeExecutor(), executorBudgetMs);
@@ -297,7 +303,7 @@ export class ConnectionLayer implements TransportHandlers {
     this.status = 'stopping';
     // Events are additional, not owed: a request that succeeds from here on
     // drops its events with one line rather than racing the transport close.
-    this.eventsOpen = false;
+    this.eventStop.abort();
     // Queued frames cannot be written any more, and shutdown does not wait for
     // the unreliable event path to drain. A frame already handed to
     // the transport is left to its own send bound.

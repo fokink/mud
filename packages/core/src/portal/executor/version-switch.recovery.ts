@@ -59,7 +59,7 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
     }
     this.deps.slot.releaseSwitch(op);
     if (op.promoted) {
-      if (op.promotedLost) {
+      if (op.promotedLost || op.closeAborted) {
         // Promotion succeeded, but the process died before the switch could
         // report it. `onServerLost` already owns the recovery (crash path:
         // restart with the promoted spawn), so no rollback runs here — the

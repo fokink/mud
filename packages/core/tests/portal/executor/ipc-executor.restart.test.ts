@@ -205,7 +205,7 @@ describe('IpcExecutor restart', () => {
       crashOnActivate: true,
       restartBackoffMs: 200,
     });
-    void h.executor.start().catch(() => undefined);
+    void h.executor.start(h.receive).catch(() => undefined);
     await advanceTimersByTime(1);
     expect(h.servers).toHaveLength(2);
     await advanceTimersByTime(199);
@@ -315,7 +315,7 @@ describe('IpcExecutor restart', () => {
 
   test('fails start after startTimeoutMs when the server never becomes ready', async () => {
     const h = harness({ timeoutMs: 5000, startTimeoutMs: 50 });
-    const starting = rejectionOf(h.executor.start());
+    const starting = rejectionOf(h.executor.start(h.receive));
     await advanceTimersByTime(49);
     expect(h.executor.health().state).toBe('starting');
     await advanceTimersByTime(1);
@@ -344,7 +344,7 @@ describe('IpcExecutor restart', () => {
       startTimeoutMs: 50,
       restartBackoffMs: 5,
     });
-    const starting = rejectionOf(h.executor.start());
+    const starting = rejectionOf(h.executor.start(h.receive));
     await advanceTimersByTime(50);
     await starting;
     const spawnedAtReject = h.servers.length;
@@ -357,7 +357,7 @@ describe('IpcExecutor restart', () => {
 
   test('fails buffered requests when the start timeout fires', async () => {
     const h = harness({ timeoutMs: 5000, startTimeoutMs: 50 });
-    const startPromise = h.executor.start();
+    const startPromise = h.executor.start(h.receive);
     const outcomePromise = h.executor.execute(
       request({ requestId: 'queued', sessionId: 's-queued' }),
     );
@@ -390,7 +390,7 @@ describe('IpcExecutor restart', () => {
 
   test('execute fails immediately after a failed start instead of buffering', async () => {
     const h = harness({ timeoutMs: 5000, startTimeoutMs: 20 });
-    const starting = rejectionOf(h.executor.start());
+    const starting = rejectionOf(h.executor.start(h.receive));
     await advanceTimersByTime(20);
     await starting;
     const outcome = await h.executor.execute(

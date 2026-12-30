@@ -1,11 +1,13 @@
 import type { ResultMessage } from '../../ipc/protocol.ts';
 import type { SpawnedServer } from '../../ipc/spawn-port.ts';
 import type { Logger } from '../../logging/types.ts';
+import type { NoticeReceiver } from '../../shared/executor.ts';
 import { effectiveTimeoutMs } from '../../shared/timeout.ts';
 import { messageOf } from '../../shared/validation.ts';
 import { FRAMEWORK_SHUTDOWN, INTERNAL_ERROR } from '../../shared/wire-codes.ts';
 import type { DeliveryLedger } from './delivery-ledger.ts';
 import { onServerMessage } from './ipc-inbound.ts';
+import { NoticeIngress } from './notice-ingress.ts';
 import type { RestartPolicy } from './restart-policy.ts';
 import type { ServerHandlers } from './server-launcher.ts';
 import {
@@ -26,6 +28,7 @@ export interface ServerSupervisorOptions {
   readonly versionSwitch: VersionSwitch;
   readonly restart: RestartPolicy;
   readonly startTimeoutMs: number;
+  readonly maxPendingNotices?: number;
   readonly portalTimeoutMs: number;
   readonly spawn: () => SpawnedServer;
 }
@@ -41,6 +44,7 @@ export interface ServerSupervisorOptions {
  * imports `IpcExecutor`.
  */
 export class ServerSupervisor {
+  readonly notices: NoticeIngress;
   private spawn: () => SpawnedServer;
   readonly logger: Logger;
   readonly slot: ServerSlot<SwitchOperation>;
@@ -80,6 +84,13 @@ export class ServerSupervisor {
     this.portalTimeoutMs = options.portalTimeoutMs;
     // Until `ready` declares the backend ceiling, the Portal ceiling applies.
     this.ceilingMs = options.portalTimeoutMs;
+    this.notices = new NoticeIngress(
+      this.slot,
+      this.logger,
+      (server, reason) => this.onServerLost(server, null, null, reason),
+      (server) => this.onGranted(server),
+      options.maxPendingNotices,
+    );
   }
 
   get effectiveTimeoutMs(): number {
@@ -99,11 +110,9 @@ export class ServerSupervisor {
     );
   }
 
-  /** Spawns the Server, sends `hello` and resolves once the Server is `ready`. */
-  async start(): Promise<void> {
-    if (this.slot.status !== 'idle') {
-      throw new Error(`ipc executor cannot start while ${this.slot.status}`);
-    }
+  /** Spawns the Server after installing ingress and resolves on `granted`. */
+  async start(receive: NoticeReceiver): Promise<void> {
+    this.notices.open(receive);
     this.slot.beginStart();
     const ready = new Promise<void>((resolve, reject) => {
       this.startWaiter = { resolve, reject };
@@ -130,6 +139,15 @@ export class ServerSupervisor {
         ? this.startWaiter === undefined
         : this.slot.server !== generation || generation.ready)
     ) {
+      return;
+    }
+    if (generation?.handshakePhase === 'awaiting-grant' && this.handshakeDone) {
+      this.onServerLost(
+        generation,
+        null,
+        null,
+        'grant acknowledgement timed out',
+      );
       return;
     }
     this.clearStartTimer();
@@ -221,7 +239,8 @@ export class ServerSupervisor {
       );
       killQuietly(server, this.logger);
     }
-    if (this.slot.isTerminal) {
+    if (this.slot.isTerminal || !this.notices.opened) {
+      if (!this.slot.isTerminal) this.slot.markFailed();
       // No restart while shutting down; nothing can complete these.
       this.ledger.failAllPending(
         FRAMEWORK_SHUTDOWN,
@@ -457,18 +476,29 @@ export class ServerSupervisor {
     this.closeBlocked = true;
   }
 
-  adoptReady(server: ServerState, declaredMaxDurationMs: number): number {
+  private onGranted(server: ServerState): void {
+    const op = this.slot.switching;
+    if (op?.staged === server) {
+      op.granted.seen = true;
+      op.granted.resolve();
+      return;
+    }
     this.clearGenerationTimer(server);
     this.slot.markReady(server);
     // The crash streak ends only after a stable run, not at the handshake: a
     // Server that reaches `ready` and then dies on its first request would
     // otherwise reset the backoff and restart immediately, forever.
     this.restart.startStableClock();
-    this.adoptCeiling(declaredMaxDurationMs);
-    return this.ceilingMs;
+    this.adoptCeiling(server.declaredMaxDurationMs ?? this.portalTimeoutMs);
+    this.logger.info(
+      { pid: server.pid, effectiveTimeoutMs: this.ceilingMs },
+      'server ready',
+    );
+    this.resolveStart();
+    this.pump();
   }
 
-  resolveStart(): void {
+  private resolveStart(): void {
     this.handshakeDone = true;
     const waiter = this.startWaiter;
     this.startWaiter = undefined;

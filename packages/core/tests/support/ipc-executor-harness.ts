@@ -1,4 +1,5 @@
 import { parseJsonLine } from 'mud-framework-test-support';
+import type { NoticeBatch } from '../../src/shared/events.ts';
 
 import type { SpawnedServer } from '../../src/ipc/spawn-port.ts';
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
@@ -24,6 +25,8 @@ export interface HarnessOptions {
   exitOnShutdown?: boolean;
   startTimeoutMs?: number;
   maxPending?: number;
+  maxPendingNotices?: number;
+  confirmGrant?: boolean;
   closeChannelOnExit?: boolean;
   /** Answer `activate` with `ready` for the initial spawn. */
   readyOnActivate?: boolean;
@@ -37,6 +40,8 @@ export interface HarnessOptions {
 
 export interface Harness {
   executor: IpcExecutor;
+  notices: NoticeBatch[];
+  receive: (batch: NoticeBatch) => void;
   servers: FakeServerProcess[];
   logs: () => Record<string, unknown>[];
   /**
@@ -62,6 +67,7 @@ export function harness(options: Partial<HarnessOptions> = {}): Harness {
     overrides: Partial<FakeServerOptions> = {},
   ): SpawnedServer => {
     const server = new FakeServerProcess({
+      confirmGrant: options.confirmGrant,
       autoCloseOnShutdown: options.autoClose ?? true,
       exitOnShutdown: options.exitOnShutdown,
       autoPrepare: options.autoPrepare,
@@ -87,9 +93,15 @@ export function harness(options: Partial<HarnessOptions> = {}): Harness {
     stableResetMs: options.stableResetMs,
     startTimeoutMs: options.startTimeoutMs,
     maxPending: options.maxPending,
+    maxPendingNotices: options.maxPendingNotices,
     logger,
   });
+  const notices: NoticeBatch[] = [];
   return {
+    notices,
+    receive: (batch) => {
+      notices.push(batch);
+    },
     executor,
     servers,
     logs: () => lines.map((line) => parseJsonLine(line, 'log line')),
@@ -110,7 +122,7 @@ export async function started(
   h: Harness,
   caps?: number,
 ): Promise<FakeServerProcess> {
-  const startPromise = h.executor.start();
+  const startPromise = h.executor.start(h.receive);
   const server = serverAt(h, 0);
   server.send(readyMessage(caps));
   await startPromise;

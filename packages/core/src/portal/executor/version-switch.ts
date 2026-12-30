@@ -28,13 +28,12 @@ export class VersionSwitch extends VersionSwitchRecovery {
    * for it to exit, and only then send `activate` and wait for `ready`. A
    * prepared Server is not a writer, so it may exist beside the old one; an
    * activated one is, so `activate` must never be sent while the old process
-   * could still hold storage. Requests keep arriving during the switch and stay
-   * in the unacknowledged buffer — they are delivered to the new
-   * generation once it is ready, not failed.
+   * could still hold storage. After `ready`, promotion selects the new writer;
+   * only `granted` releases buffered requests.
    *
-   * Failure before the old process is retired leaves it serving and rejects the
-   * switch. Failure after that point has no live Server left, so it falls back
-   * to the crash-restart path with the previous spawn and rejects as well.
+   * Failure before retirement leaves the old process serving. After retirement
+   * we restart the previous version only until promotion: the new writer may
+   * already have started work even when its grant acknowledgement is lost.
    */
   switchTo(options: { spawn: () => SpawnedServer }): Promise<void> {
     const slot = this.deps.slot;
@@ -85,6 +84,7 @@ export class VersionSwitch extends VersionSwitchRecovery {
       stagedLost: undefined,
       prepared: newBarrier(),
       ready: newBarrier(),
+      granted: newBarrier(),
       failure: undefined,
     };
     slot.beginSwitch(op);

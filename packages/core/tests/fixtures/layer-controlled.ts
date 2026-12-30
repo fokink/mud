@@ -1,5 +1,9 @@
-import type { BufferedServerEvent } from '../../src/shared/events.ts';
 import type {
+  BufferedServerEvent,
+  NoticeBatch,
+} from '../../src/shared/events.ts';
+import type {
+  NoticeReceiver,
   ExecutorOutcome,
   ExecutorRequest,
   RequestExecutor,
@@ -9,6 +13,7 @@ import type {
 export interface ControlledExecutor {
   executor: RequestExecutor;
   /** Methods whose execution started, in order. */
+  notify(batch: NoticeBatch): void | Promise<void>;
   started: string[];
   /** Methods whose execution returned, in order. */
   finished: string[];
@@ -49,8 +54,13 @@ export function controlledExecutor(
   const requests: ExecutorRequest[] = [];
   const cancelled: string[] = [];
   const hang = Promise.withResolvers<void>();
+  let receiver: NoticeReceiver | undefined;
   let cancelGate: Promise<void> | undefined;
   return {
+    notify(batch) {
+      if (!receiver) throw new Error('not started');
+      return receiver(batch);
+    },
     started,
     finished,
     requests,
@@ -67,7 +77,10 @@ export function controlledExecutor(
       };
     },
     executor: {
-      start: () => Promise.resolve(),
+      start: (receive) => {
+        receiver = receive;
+        return Promise.resolve();
+      },
       execute: async (request) => {
         started.push(request.method);
         requests.push(request);

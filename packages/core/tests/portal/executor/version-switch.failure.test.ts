@@ -140,7 +140,7 @@ describe('switchTo failure details', () => {
       expect(messagesTo(replacement)).toEqual(['hello']);
       expect(replacement.killCount).toBeGreaterThanOrEqual(1);
       expect(replacement.handle.lastExit()).toBeUndefined();
-      expect(messagesTo(old)).toEqual(['hello', 'activate']);
+      expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
       expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
       const retry = await rejectionOf(
         h.executor.switchTo({ spawn: () => labelledServer(h, 'retry') }),
