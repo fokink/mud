@@ -68,7 +68,7 @@ test.each(['execute', 'write'] as const)(
         { id: 1 },
       ]);
     } finally {
-      await dispatcher.close();
+      await backend.close();
     }
   },
 );
@@ -102,6 +102,6 @@ test('transactions:none contract: read failures do not prevent a returning write
       { id: 4 },
     ]);
   } finally {
-    await dispatcher.close();
+    await backend.close();
   }
 });

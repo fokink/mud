@@ -277,7 +277,7 @@ class ServerProcess {
     trigger: StartupAbortTrigger,
     reason: string,
   ): void {
-    void startup.release(trigger, reason);
+    startup.release(trigger, reason);
     this.activation.resolve();
   }
 
@@ -439,6 +439,7 @@ class ServerProcess {
       // Only a start is taken over here; a running Server's activation stays
       // with its `ready` send (see `abort`).
       if ('startup' in target) {
+        this.enterShuttingDown();
         this.logger.info(
           { pid: process.pid },
           'shutdown requested during activation; stopping the start',
@@ -509,6 +510,10 @@ class ServerProcess {
 
   private enterShuttingDown(): void {
     this.phase = 'shutting-down';
+    const target = this.closeTarget;
+    if (target && 'runtime' in target) {
+      target.runtime.resources.markStopping();
+    }
   }
 
   /**

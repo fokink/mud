@@ -1,6 +1,6 @@
 import type { IpcMessage, ShutdownMessage } from '../ipc/protocol.ts';
 import type { Logger } from '../logging/types.ts';
-import { elapsedMs, settleWithin } from '../shared/timeout.ts';
+import { elapsedMs } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
 import type { RequestRunner } from './request-runner.ts';
 import type { Runtime, ServerStartup } from './server-startup.ts';
@@ -65,10 +65,11 @@ export class ServerShutdown {
     // Stop accepting before draining, so the drain below has a closed set of
     // requests and nothing new can enter the backend.
     const budgetMs = message.timeoutMs;
-    this.deps.logger.info(
-      { pendingRequests: runnerOf(target)?.running ?? 0, budgetMs },
-      'server shutting down',
-    );
+    const pending =
+      'runtime' in target
+        ? target.runtime.execution.pending
+        : { pendingRequests: 0, requestIds: [], pendingWork: 0, workIds: [] };
+    this.deps.logger.info({ ...pending, budgetMs }, 'server shutting down');
     void this.shutdown(target, budgetMs).catch((error: unknown) => {
       // Nothing below `shutdown` is expected to throw, the link close
       // included. An unexpected failure still closes the link, a no-op if the
@@ -101,99 +102,9 @@ export class ServerShutdown {
     this.deps.complete();
   }
 
-  /**
-   * Drains and closes the backend under one deadline: the caller declared a
-   * single budget for the whole close, so the second step spends what the first
-   * left rather than a second full one.
-   */
-  async drainAndClose(target: CloseTarget, limitMs: number): Promise<void> {
-    const startedAt = performance.now();
-    await runnerOf(target)?.drain(limitMs);
-    // The close is mandatory even when the wait is not. Its synchronous work
-    // also spends the shared budget, so measure what is left after starting it.
-    const closing =
-      'startup' in target
-        ? target.startup.close()
-        : target.runtime.executor.close();
-    const remainingMs = remainingBudgetMs(startedAt, limitMs);
-    const overrun = () =>
-      this.logOverrun(
-        target,
-        remainingMs,
-        closing,
-        (at) => remainingBudgetMs(startedAt, limitMs, at) === 0,
-      );
-    if (remainingMs === 0) {
-      // Even a zero-delay timer would give the close another event-loop turn.
-      void closing.catch(() => undefined);
-      overrun();
-      return;
-    }
-    const waitForClose = async (waitMs: number): Promise<void> => {
-      const outcome = await settleWithin(closing, waitMs);
-      const leftMs = remainingBudgetMs(startedAt, limitMs);
-      if (leftMs === 0) {
-        // A late close can beat a delayed timer, but not the original deadline.
-        overrun();
-      } else if (outcome.status === 'timeout') {
-        // Bun can truncate a fractional delay. Re-arm for the remainder without
-        // restarting the close or changing the budget reported on overrun.
-        await waitForClose(leftMs);
-      } else if (outcome.status === 'rejected') {
-        this.deps.logger.error(
-          {
-            code: 'STORAGE_CLOSE_FAILED',
-            reason: messageOf(outcome.error),
-          },
-          'storage backend could not be closed',
-        );
-      }
-    };
-    return waitForClose(remainingMs);
-  }
-
-  /**
-   * Names the call that had not returned when the budget ran out; either way
-   * storage may still be held. Each line carries only what applies to it: a
-   * start accepted no request, so only a running Server names pending ones.
-   */
-  private logOverrun(
-    target: CloseTarget,
-    limitMs: number,
-    closing: Promise<void>,
-    budgetExpiredAt: (at: number) => boolean,
-  ): void {
-    if ('runner' in target) {
-      this.deps.logger.error(
-        {
-          code: 'STORAGE_CLOSE_TIMEOUT',
-          timeoutMs: limitMs,
-          pendingRequests: target.runner.pending,
-          requestIds: target.runner.pendingRequestIds,
-        },
-        'storage backend close exceeded its budget; continuing',
-      );
-      return;
-    }
-    if (target.startup.wasCreatingBackendAtExpiry(budgetExpiredAt)) {
-      this.deps.logger.error(
-        { code: 'STORAGE_CREATE_TIMEOUT', timeoutMs: limitMs },
-        'storage backend still being created when the close budget ran out; continuing',
-      );
-      // The backend it returns is closed after this flow has ended, so the
-      // flow's own close codes no longer apply to that close.
-      void closing.catch((error: unknown) => {
-        this.deps.logger.error(
-          { code: 'STORAGE_LATE_CLOSE_FAILED', reason: messageOf(error) },
-          'storage backend created after the close budget could not be closed',
-        );
-      });
-      return;
-    }
-    this.deps.logger.error(
-      { code: 'STORAGE_CLOSE_TIMEOUT', timeoutMs: limitMs },
-      'storage backend close exceeded its budget; continuing',
-    );
+  drainAndClose(target: CloseTarget, limitMs: number): Promise<void> {
+    const owner = 'startup' in target ? target.startup : target.runtime;
+    return owner.resources.close(limitMs);
   }
 
   async abort(target: CloseTarget, reason: string): Promise<void> {
@@ -224,19 +135,6 @@ export class ServerShutdown {
     this.deps.closeChannel('aborting', 'abort');
     this.deps.rejectCompletion(reason);
   }
-}
-
-function remainingBudgetMs(
-  startedAt: number,
-  limitMs: number,
-  now = performance.now(),
-): number {
-  const deadlineAt = startedAt + limitMs;
-  // At the deadline, subtracting the origin can leave a positive residue.
-  // Conversely, rounding the deadline up must not inflate the duration.
-  if (now >= deadlineAt) return 0;
-  if (now === startedAt) return limitMs;
-  return Math.max(0, Math.min(deadlineAt - now, limitMs - (now - startedAt)));
 }
 
 export function runnerOf(target: CloseTarget): RequestRunner | undefined {

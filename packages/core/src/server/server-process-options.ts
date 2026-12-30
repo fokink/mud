@@ -4,9 +4,10 @@ import type { StorageBackend } from '../storage/types.ts';
 import type { DispatcherOptions } from './dispatcher.ts';
 import type { Extension, StartupContext } from './extension.ts';
 import type { ParentWatchOptions } from './server-liveness.ts';
+import type { WorkLimits } from './work.ts';
 
 /** The production contract for `runServerProcess`; exported from the package. */
-export interface ServerProcessOptions {
+export interface ServerProcessOptions extends WorkLimits {
   /** Builds the storage backend. Called once per process start. */
   createBackend: (
     context: StartupContext,
@@ -16,7 +17,7 @@ export interface ServerProcessOptions {
    * before its `register` runs.
    */
   extensions: readonly Extension[];
-  /** Framework-side request ceiling; effective = min(this, backend max). */
+  /** Ceiling for both sources; effective = min(this, backend max, source budget). */
   timeoutMs: number;
   /**
    * How many events one request may buffer. `ctx.emit` and

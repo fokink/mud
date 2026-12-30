@@ -5,34 +5,20 @@ import type {
 } from '../shared/events.ts';
 import type { SessionChange } from '../shared/executor.ts';
 import { elapsedMs } from '../shared/timeout.ts';
-import { assertPositiveSafeInteger } from '../shared/validation.ts';
+import { assertPositiveSafeInteger, isRecord } from '../shared/validation.ts';
 import type { ReadStatement, StorageTransaction } from '../storage/types.ts';
-
-/** Abnormal termination, separate from the storage handle's lifetime. */
-export interface Expiry {
-  expired: boolean;
-  readonly controller: AbortController;
-}
+import type { WorkEvent, WorkLimits } from './work.ts';
 
 export interface StorageScope {
   active: boolean;
+  readonly expired: () => boolean;
+  handler?: Promise<unknown>;
   /**
    * Set after a write fails on a backend that declares `transactions: 'none'`.
    * Such a backend cannot roll back, so later writes would land on top of a
    * half-applied request. Scoped per request, never shared.
    */
   writeFailed: boolean;
-}
-
-/** A pending request: cancellation ends its scope and rejects dispatch. */
-export interface InFlight {
-  readonly expiry: Expiry;
-  readonly storageScope: StorageScope;
-  /** Request-bound, so the cancellation line carries the same ids as the rest. */
-  readonly logger: Logger;
-  readonly startedAt: number;
-  /** Settles the dispatch race as failed. A second call is a no-op. */
-  readonly fail: (error: Error) => void;
 }
 
 /** At most one change per request; `recordSessionChange` enforces it. */
@@ -68,29 +54,74 @@ export function resolveMaxEventsPerRequest(value: unknown): number {
   return value;
 }
 
-/** Events recorded by one request, in emission order, under one shared cap. */
-export interface EventBuffer {
-  readonly events: BufferedServerEvent[];
-  /**
-   * Carried by the buffer rather than read from module state, so the cap is
-   * fixed at request creation and a change of configuration cannot alter a
-   * request already in flight.
-   */
-  readonly limit: number;
-}
+/** Counts a broadcast once for emissions, but every occurrence for fan-out. */
+export class EventBuffer {
+  readonly events: BufferedServerEvent[] = [];
+  private bytes = 2; // JSON array brackets
+  private targets = 0;
 
-/**
- * The bound error, worded once so every emit path fails with the same line.
- * The count is the number of buffered emissions, not targets: one broadcast
- * costs one entry however wide it is.
- */
-function limitError(limit: number): Error {
-  const noun = limit === 1 ? 'event' : 'events';
-  return new Error(`a request may emit at most ${limit} ${noun}`);
-}
+  constructor(
+    private readonly limit: number,
+    private readonly work?: { limits: Required<WorkLimits>; logger: Logger },
+  ) {}
 
-function atLimit(buffer: EventBuffer): boolean {
-  return buffer.events.length >= buffer.limit;
+  checkTargets(count: number): void {
+    if (
+      this.work &&
+      count > this.work.limits.maxEventTargetsPerWork - this.targets
+    ) {
+      this.overflow('maxEventTargetsPerWork');
+    }
+  }
+
+  append(scope: StorageScope, item: BufferedServerEvent): void {
+    if (!this.work) {
+      if (this.events.length >= this.limit) {
+        const noun = this.limit === 1 ? 'event' : 'events';
+        throw new Error(`a request may emit at most ${this.limit} ${noun}`);
+      }
+      this.events.push(item);
+      return;
+    }
+    // Snapshot at emission: a later mutation must not enlarge a charged batch.
+    // JSON serialization can itself run user code. Recheck the scope and all
+    // budgets afterwards, before changing any counters.
+    const encoded = JSON.stringify(item);
+    assertActive(scope);
+    if (this.events.length >= this.limit) this.overflow('maxEventsPerWork');
+    this.checkTargets(item.targets.length);
+    const bytes =
+      Buffer.byteLength(encoded) + (this.events.length === 0 ? 0 : 1);
+    if (bytes > this.work.limits.maxEventBytesPerWork - this.bytes) {
+      this.overflow('maxEventBytesPerWork');
+    }
+    const snapshot: unknown = JSON.parse(encoded);
+    if (!isRecord(snapshot)) throw new Error('invalid work event');
+    this.events.push({ ...item, payload: snapshot.payload });
+    this.bytes += bytes;
+    this.targets += item.targets.length;
+  }
+
+  sessionBatch(): readonly WorkEvent[] | undefined {
+    if (this.events.length === 0) return undefined;
+    if (
+      !this.events.every((item): item is WorkEvent =>
+        item.targets.every((target) => target.kind === 'session'),
+      )
+    ) {
+      throw new Error('internal work cannot target a connection');
+    }
+    return this.events;
+  }
+
+  private overflow(dimension: keyof WorkLimits): never {
+    const limit = this.work?.limits[dimension];
+    this.work?.logger.warn(
+      { code: 'WORK_EVENT_LIMIT', dimension, limit },
+      'work event refused',
+    );
+    throw new Error(`work event exceeds ${dimension}: ${limit}`);
+  }
 }
 
 export function recordEvent(
@@ -112,17 +143,13 @@ export function recordEvent(
   ) {
     throw new Error('emitToSession requires a non-empty session id');
   }
-  if (atLimit(buffer)) {
-    throw limitError(buffer.limit);
-  }
-  buffer.events.push({ targets: [target], event, payload });
+  buffer.append(scope, { targets: [target], event, payload });
 }
 
 /**
  * Records one broadcast addressed to every named Session. The
  * whole list is one entry in the success result — one Portal-side encode,
- * one shared `eventId` — so the cap counts emissions, not recipients; fanning
- * out is bounded by each receiving buffer's own bound instead. An
+ * one shared `eventId`. Work also counts targets against a separate cap. An
  * empty list records nothing: there is no address to buffer, and the caller
  * said so deliberately. Duplicate ids are kept as given and deliver twice,
  * matching repeated `emitToSession` calls with the same id.
@@ -144,11 +171,13 @@ export function recordMultiEvent(
     throw new Error('emitToSessions requires an array of session ids');
   }
   const ids: readonly string[] = sessionIds;
-  if (ids.length === 0) {
+  const count = ids.length;
+  if (count === 0) {
     return;
   }
+  buffer.checkTargets(count);
   const targets: ServerEventTarget[] = [];
-  for (let index = 0; index < ids.length; index += 1) {
+  for (let index = 0; index < count; index += 1) {
     const sessionId: unknown = Object.hasOwn(ids, index)
       ? ids[index]
       : undefined;
@@ -157,14 +186,12 @@ export function recordMultiEvent(
     }
     targets.push({ kind: 'session', sessionId });
   }
-  if (atLimit(buffer)) {
-    throw limitError(buffer.limit);
-  }
-  buffer.events.push({ targets, event, payload });
+  assertActive(scope);
+  buffer.append(scope, { targets, event, payload });
 }
 
 export const EXPIRED_MESSAGE =
-  'storage transaction expired: the request already reached a terminal state';
+  'storage transaction expired: the handler or execution has ended';
 
 export const WRITE_ABORTED_MESSAGE =
   'write rejected: an earlier write in this request failed and the backend declares transactions "none" (no rollback), so later writes in this request are aborted';
@@ -175,13 +202,17 @@ export const WRITE_ABORTED_MESSAGE =
  * on it. A cancel and a timeout are the same defect from the operator's side —
  * a write nobody is waiting for.
  */
-export function logLostCommit(logger: Logger, startedAt: number): void {
+export function logLostCommit(
+  logger: Logger,
+  startedAt: number,
+  source: 'request' | 'work',
+): void {
   logger.warn(
     {
       code: 'CANCEL_LOST_TO_COMMIT',
       durationMs: elapsedMs(startedAt),
     },
-    'transaction committed but the request ended as a timeout or cancel',
+    `transaction committed but the ${source} ended as a timeout or cancel`,
   );
 }
 
@@ -229,7 +260,13 @@ export function guard(
 }
 
 export function assertActive(scope: StorageScope): void {
-  if (!scope.active) {
+  // Earlier promise reactions run before our await continuation. They must not
+  // retain authority over a handler that has already resolved or rejected.
+  if (
+    !scope.active ||
+    (scope.handler && Bun.peek.status(scope.handler) !== 'pending') ||
+    scope.expired()
+  ) {
     throw new Error(EXPIRED_MESSAGE);
   }
 }

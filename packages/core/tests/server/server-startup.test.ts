@@ -5,6 +5,7 @@ import { rejectionOf } from 'mud-framework-test-support';
 import type { IpcChannel } from '../../src/ipc/channel.ts';
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import type { Extension } from '../../src/server/extension.ts';
+import { requestOutcome } from '../../src/server/request-runner.ts';
 import type { ServerProcessOptions } from '../../src/server/server-process.ts';
 import {
   type StartupDeps,
@@ -89,8 +90,11 @@ describe('ServerStartup', () => {
     expect(received(test1.messages)).toEqual([]);
     expect(result.runtime.capabilities).toEqual(backend.capabilities());
     expect(result.skippedExtensions).toBe(0);
+    expect(() =>
+      result.runtime.dispatcher.register('late', async () => null),
+    ).toThrow(/closed.*late/);
     // The extension registered against the returned dispatcher.
-    const outcome = await result.runtime.executor.execute({
+    const outcome = await requestOutcome(result.runtime.dispatcher, {
       attemptId: 1,
       requestId: 'req-1',
       connectionId: 'c1',
@@ -101,7 +105,7 @@ describe('ServerStartup', () => {
     });
     expect(outcome).toEqual({ ok: true, result: 'hi' });
 
-    await result.runtime.executor.close();
+    await result.runtime.resources.close(1000);
   });
 
   test('tags an Extension handler with the Extension name in context and logs', async () => {
@@ -122,7 +126,7 @@ describe('ServerStartup', () => {
     ]);
 
     const { runtime } = await new ServerStartup(test1.deps()).run();
-    const outcome = await runtime.executor.execute({
+    const outcome = await requestOutcome(runtime.dispatcher, {
       attemptId: 1,
       requestId: 'req-1',
       connectionId: 'c1',
@@ -144,7 +148,7 @@ describe('ServerStartup', () => {
       clientRequestId: 'client-1',
     });
 
-    await runtime.executor.close();
+    await runtime.resources.close(1000);
   });
 
   test('leaves inbound handlers unattached so messages stay buffered', async () => {
@@ -159,7 +163,7 @@ describe('ServerStartup', () => {
 
     expect(received(test1.messages)).toEqual([]);
 
-    await runtime.executor.close();
+    await runtime.resources.close(1000);
   });
 
   test('throws ServerStartupError, sends no ready and closes the backend when the self-check fails', async () => {
@@ -178,9 +182,8 @@ describe('ServerStartup', () => {
     }
     expect(error.reason).toContain('maxTransactionDurationMs');
     expect(received(test1.messages)).toEqual([]);
-    // The backend was created, so it must not stay open. `close` hands back
-    // the close the failure already began.
-    await startup.close();
+    // The owner closes under the same deadline as all other resources.
+    await startup.resources.close(1000);
     expect(() => backend.capabilities()).toThrow(/closed/);
     expect(
       test1.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
@@ -239,6 +242,39 @@ describe('ServerStartup', () => {
     },
   );
 
+  test.each([
+    'maxPendingWork',
+    'maxEventsPerWork',
+    'maxEventTargetsPerWork',
+    'maxEventBytesPerWork',
+  ] as const)('refuses invalid %s before backend creation', async (option) => {
+    const h = harness();
+    let created = 0;
+    for (const value of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.MAX_SAFE_INTEGER + 1,
+      null,
+      '1',
+    ]) {
+      const startup = new ServerStartup(
+        h.deps({
+          [option]: value,
+          createBackend: () => {
+            created += 1;
+            return new MemoryStorageBackend();
+          },
+        }),
+      );
+      const error = await rejectionOf(startup.run());
+      expect(error).toBeInstanceOf(ServerStartupError);
+      expect(error.message).toContain(option);
+    }
+    expect(created).toBe(0);
+  });
+
   test('creates the backend once when maxEventsPerRequest is valid', async () => {
     const test1 = harness();
     let created = 0;
@@ -254,6 +290,6 @@ describe('ServerStartup', () => {
     ).run();
 
     expect(created).toBe(1);
-    await runtime.executor.close();
+    await runtime.resources.close(1000);
   });
 });

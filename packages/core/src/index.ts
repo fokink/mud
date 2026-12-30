@@ -47,6 +47,12 @@ export type {
   StartupContext,
 } from './server/extension.ts';
 export type {
+  WorkContext,
+  WorkHandler,
+  WorkOptions,
+  WorkOutcome,
+} from './server/work.ts';
+export type {
   Transport,
   TransportCloseReason,
   TransportConnection,

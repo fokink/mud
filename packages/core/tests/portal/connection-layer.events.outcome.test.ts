@@ -468,7 +468,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
     expect(unhandled).toEqual([]);
   });
 
-  test('delivers the events of an in-process DispatcherExecutor request', async () => {
+  test('delivers the events of an in-process dispatch', async () => {
     const { transport, dispatcher, layer } = await harness({
       createRequestId: () => 'req-1',
     });

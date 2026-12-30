@@ -1,6 +1,5 @@
 import type { IpcMessage } from '../../src/ipc/protocol.ts';
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
-import { DispatcherExecutor } from '../../src/server/dispatcher-executor.ts';
 import { Dispatcher } from '../../src/server/dispatcher.ts';
 import type { Handler, HandlerOptions } from '../../src/server/dispatcher.ts';
 import { RequestRunner } from '../../src/server/request-runner.ts';
@@ -11,8 +10,7 @@ export interface RunnerHarness {
   readonly runner: RequestRunner;
   /** Lets a test tell whether a transaction committed before its cancel. */
   readonly backend: MemoryStorageBackend;
-  /** The executor the runner reports from, so a test can replace its outcome. */
-  readonly executor: DispatcherExecutor;
+  readonly dispatcher: Dispatcher;
   /** Messages the runner handed to `send`, in order. */
   readonly sent: IpcMessage[];
   /** Parsed log lines, in emission order; debug lines included. */
@@ -49,14 +47,9 @@ export function startRunner(
     },
   });
   const dispatcher = new Dispatcher({ backend, timeoutMs, logger });
-  const executor = new DispatcherExecutor({ dispatcher });
   const sent: IpcMessage[] = [];
   const runner = new RequestRunner({
-    runtime: {
-      dispatcher,
-      executor,
-      capabilities: backend.capabilities(),
-    },
+    dispatcher,
     logger,
     send: (message, what) => {
       sent.push(message);
@@ -67,7 +60,7 @@ export function startRunner(
   return {
     runner,
     backend,
-    executor,
+    dispatcher,
     sent,
     logs: () => lines.map(parseLine),
     register: (method, handler, handlerOptions) => {

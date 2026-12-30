@@ -554,10 +554,10 @@ describe('stop requests while the start is running', () => {
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
 
     // Still the shutdown's turn: a start released only later would accept
-    // this, and the handler would join a dispatcher that is being closed.
+    // this, allowing a handler to register while resources are being released.
     expect(() => {
       registerLate(registrar);
-    }).toThrow('dispatcher is closed');
+    }).toThrow(/closed.*stalled.*late/);
     await withDeadline(
       h.done,
       SETTLE_WITHIN_MS,
@@ -580,7 +580,7 @@ describe('stop requests while the start is running', () => {
 
     expect(() => {
       registerLate(registrar);
-    }).toThrow('dispatcher is closed');
+    }).toThrow(/closed.*stalled.*late/);
     const error = await withDeadline(
       rejectionOf(h.done),
       SETTLE_WITHIN_MS,
