@@ -18,3 +18,14 @@ core 只收纳多个真实消费方共用、且不引入游戏领域模型的机
 - 部署方负责[同步升级或回滚 IPC 对端](INTEGRATION.md#迁移执行器与-ipc-对端)；消费方判断[切换业务版本](PROTOCOL.md#版本切换)时的数据兼容性。
 
 装配约束见 [INTEGRATION](INTEGRATION.md)，协议见 [PROTOCOL](PROTOCOL.md)，产品承诺见 [INVARIANTS](INVARIANTS.md)。
+
+## 成员资格与路由观察
+
+步骤 4 的[类型中立验证](INTEGRATION.md#类型中立验证)未在 core 引入全量路由观察接口或在线名册。两种应用都能在 Server 事务内确定**哪些 Session 有资格收件**，无需枚举 Portal 上的连接：
+
+- [游戏切片](../examples/game-slice/src/world.ts)从 `players` 选出指定房间内除本人外、`session_id` 非空的玩家。[游戏扩展](../examples/game-slice/src/game.ts)对移动和物品事件逐个调用 `emitToSession`，对同房间发言用 `emitToSessions` 广播。
+- [无房间表决](../examples/vote/vote.ts)从 `vote_subscribers` 读取通过 `vote.join` 登记的 Session。`vote.total` 和 `vote.snapshot` 都用 `emitToSessions` 通知订阅者，不按位置筛选。
+
+**哪个连接持有 Session** 可能在排队期间因接管而改变。即使把路由复制到 Server，写出时仍须由 Portal 核对[当前路由](INTEGRATION.md#主动事件)。没有 holder 就[记录并丢弃](PROTOCOL.md#事件丢弃日志)，Portal 不写游戏数据库。
+
+突然断线后，房间在线标记和表决订阅都可能保留，不能据此断言玩家在线。需要及时判定离线或补发消息的应用须自行定义心跳、过期和补偿策略。
