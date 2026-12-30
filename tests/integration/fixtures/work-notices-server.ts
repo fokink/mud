@@ -1,36 +1,14 @@
 import { appendFileSync } from 'node:fs';
-import { read, runServerProcess } from 'mud-framework-core';
-import type { Extension, StorageBackend, WorkSource } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { runServerProcess } from 'mud-framework-core';
+import type { Extension, WorkSource } from 'mud-framework-core';
 import { silentLogger } from 'mud-framework-test-support';
-import { PostgresBackend } from '../../../packages/storage-postgres/src/index.ts';
+import { openWorkEntries, rows } from '../support/work-entries.ts';
 
 const backend = process.argv[2];
 const path = process.argv[3];
 if (!path || (backend !== 'SQLite' && backend !== 'PostgreSQL'))
   throw new Error('expected a test backend and trace file');
 const record = (what: string) => appendFileSync(path, `${what}\n`);
-const rows = read('SELECT id FROM work_entries ORDER BY id');
-
-async function open(): Promise<StorageBackend> {
-  record('opening');
-  const url = process.env.MUD_TEST_POSTGRES_URL?.trim();
-  if (backend === 'PostgreSQL' && !url)
-    throw new Error('test PostgreSQL URL missing');
-  const db =
-    backend === 'SQLite'
-      ? SqliteBackend.open()
-      : PostgresBackend.open({ url, max: 1 });
-  try {
-    await db.transaction((tx) =>
-      tx.execute('CREATE TEMP TABLE work_entries (id INTEGER PRIMARY KEY)'),
-    );
-    return db;
-  } catch (error) {
-    await db.close();
-    throw error;
-  }
-}
 
 async function trigger({ run, stopping }: WorkSource) {
   const failed = await run(async (ctx) => {
@@ -103,7 +81,10 @@ const writer: Extension = {
 };
 
 await runServerProcess({
-  createBackend: open,
+  createBackend() {
+    record('opening');
+    return openWorkEntries(backend);
+  },
   extensions: [writer],
   allowWork: (extension) => extension === writer,
   logger: silentLogger(),

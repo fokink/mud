@@ -2,11 +2,13 @@ import { join } from 'node:path';
 
 import {
   isProcessAlive,
-  isRecord,
   LineReader,
   parseJsonLine,
   withDeadline,
 } from 'mud-framework-test-support';
+
+import { waitForProcessExits } from './process-exit.ts';
+import { killPids } from './two-process-harness.ts';
 
 const PORTAL_ENTRY = join(
   import.meta.dir,
@@ -20,6 +22,9 @@ const PORTAL_ENTRY = join(
 const START_TIMEOUT_MS = 20_000;
 const STOP_TIMEOUT_MS = 20_000;
 const FORCE_EXIT_TIMEOUT_MS = 5000;
+// One lifetime covers startup, graceful stop, forced stop, Server exits and output.
+export const VOTE_PORTAL_BUDGET_MS =
+  START_TIMEOUT_MS + STOP_TIMEOUT_MS + 3 * FORCE_EXIT_TIMEOUT_MS;
 
 export interface VotePortal {
   readonly child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
@@ -79,6 +84,19 @@ export async function startVotePortal(
   let url: string | undefined;
   let controlUrl: string | undefined;
   let pump: Promise<void> | undefined;
+  const finish = async (): Promise<void> => {
+    killPids(serverPids.filter(isProcessAlive));
+    await waitForProcessExits(
+      serverPids,
+      FORCE_EXIT_TIMEOUT_MS,
+      'vote Server exit',
+    );
+    await withDeadline(
+      Promise.all([pump, stderr]),
+      FORCE_EXIT_TIMEOUT_MS,
+      'vote Portal output',
+    );
+  };
   const readyDeadline = Date.now() + START_TIMEOUT_MS;
   try {
     while (url === undefined || controlUrl === undefined) {
@@ -132,21 +150,7 @@ export async function startVotePortal(
             );
           }
         }
-        for (const pid of serverPids) {
-          if (isProcessAlive(pid)) {
-            try {
-              process.kill(pid, 'SIGKILL');
-            } catch (error) {
-              if (!isRecord(error) || error.code !== 'ESRCH') throw error;
-            }
-          }
-        }
-        await withDeadline(
-          pump ?? Promise.resolve(),
-          FORCE_EXIT_TIMEOUT_MS,
-          'vote Portal output',
-        );
-        await stderr;
+        await finish();
       })();
       return stopped;
     };
@@ -158,7 +162,7 @@ export async function startVotePortal(
       FORCE_EXIT_TIMEOUT_MS,
       'vote Portal cleanup',
     ).catch(() => undefined);
-    await stderr;
+    await finish();
     throw error;
   }
 }

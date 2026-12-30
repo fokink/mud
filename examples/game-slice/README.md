@@ -49,7 +49,7 @@ Handler 注册、返回值、参数限制、业务错误与事件 payload 见 [`
 
 ## 持久化与接管
 
-- 登出不清空位置或背包；旧连接的 logout 仅在数据库 holder 与其 Connection ID 匹配时清理在线标记，否则返回 `{loggedOut: false, superseded: true}`。
+- 登出不清空位置或背包。同名接管后，旧连接再发 `game.logout` 会因失去 Session 被拒绝（`AUTH_REQUIRED`）。已通过 Session 检查的登出只在数据库 holder 与请求的 Connection ID 匹配时清理在线标记，否则返回 `{loggedOut: false, superseded: true}`，保留新 holder 的标记。
 - 登录使用 upsert；移动以 `requestId` 写入 `applied_moves` 幂等账本；重复 take / drop 返回 `alreadyOwned` / `alreadyHere`，不重复转移物品。
 - `game.say` 使用 `emitToSessions`，移动与物品事件使用 `emitToSession`；移动重放按当前成员重发，目标或发射顺序变化时不能仅凭 `eventId` 消除重复，通用投递语义见 [主动事件](../../docs/INTEGRATION.md#主动事件)。
 - 突然断线不清理数据库在线标记，快照可包含已离线玩家；`applied_moves` 不清理，示例没有在线态超时与账本保留任务。
@@ -67,6 +67,8 @@ bun run examples/game-slice/hot-switch.ts
 演练自行创建 Portal、客户端与临时数据，执行 v1 → v2 → v1；断线、超时、命令最终失败、延迟超限、状态丢失或清理失败均判失败，事件缺口只报告。
 
 ## 验证
+
+[集成用例](../../tests/integration/game-slice.test.ts)覆盖房间事件与同名接管。与无房间表决同时运行的步骤见[类型中立验证](../../docs/INTEGRATION.md#类型中立验证)。
 
 ```sh
 bun test tests/integration/game-slice.test.ts

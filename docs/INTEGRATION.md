@@ -154,7 +154,23 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 - 自主通知通过 `receive(batch)` 交付。`NoticeBatch` 形如 `{workId, events: readonly WorkEvent[]}`，`workId` 为非空字符串，`events` 是已提交、未被抑制的非空批次。每个 [WorkEvent](PROTOCOL.md#自主运行许可与通知) 含 `event`、`payload` 和非空的 `targets`，只允许 `{kind: 'session', sessionId}` 目标。`NoticeReceiver` 返回 `void | Promise<void>`；在完成路由或丢弃后返回或结算，不等待网络回执。自定义执行器也须限制未处理批次数。
 - 两种来源共用编码、目标解析、写者和背压。投递是尽力而为：目标缺失、连接关闭、编码或写出失败时记录并丢弃，不重试、不改变提交或请求结果；重复目标及请求重放可产生重复事件。可靠消息、消费去重和补偿由应用实现。
 - 同一 Session 的 Session 目标事件串行写出，排队期间 takeover 至多改投一次；同一 Connection 的 Connection 目标事件保持发射序，不同目标路径之间无发射序保证。
-- 每连接单写者串行写出结果与事件，优先处理请求，每完成一次请求工作就给待写事件一次写出机会；结果可越过待写事件，不能抢占已开始写出的帧，abort 也不提前释放该帧的串行位。部分拒绝响应不经单写者，规则见下节。
+- 每连接单写者串行写出结果与事件，优先处理请求，每完成一次请求工作就给待写事件一次写出机会；结果可越过待写事件，不能抢占已开始写出的帧，abort 也不提前释放该帧的串行位。部分拒绝响应不经单写者，规则见[容量、健康与部署](#容量健康与部署)。
+
+### 类型中立验证
+
+[游戏切片](../examples/game-slice/README.md#运行)和[无房间表决](../examples/vote/README.md#运行与切换)可同时运行，不依赖彼此的世界、时间、身份或交互模型。两者都用 `mud-framework-core`、`mud-framework-connector-ws` 和 `mud-framework-storage-sqlite` 的公开入口装配，各有一对 Portal 和 Server 进程、真实 WebSocket 连接和独立的 SQLite 文件。
+
+在支持 `SIGUSR2` 的系统上，从仓库根运行 `bun test tests/integration/type-neutral.test.ts`。[这组集成用例](../tests/integration/type-neutral.test.ts)共四例，本地未配置 [PostgreSQL 测试库](CONTRIBUTING.md#postgresql-测试库)时跳过其中的 PostgreSQL 用例。
+
+**双示例并行。** 具名玩家移动到 `market`，同时匿名订阅者提交表决。两边互调对方的方法都得到 `UNKNOWN_METHOD`。两条连接都没有在途请求时，向表决 Server 发送 `SIGUSR2`，订阅者收到[只读 SQLite 快照](../examples/vote/README.md#自主快照) `vote.snapshot`。停止表决 Portal 后，玩家仍能在原连接上查看所在房间和背包。
+
+**独立测试夹具。** 其余三例使用[专用 Server](../tests/integration/fixtures/type-neutral-server.ts)向临时表写入数据，不改变表决示例的业务行为：
+
+- **提交后通知（SQLite、PostgreSQL 各一例）**：两条连接分别绑定 `target` 和 `other`。没有客户端请求时，`SIGUSR2` 触发写入，事务内用 `emitToSession` 只指定 `target`。Server 的记录显示提交先于 `notice`，没有 `request`、`result` 或尝试号。`target` 收到的 `signal` 事件 ID 为 `work:${workId}#0`。
+- **额度耗尽（同两例）**：将 `maxPendingNotices` 设为 1，在 IPC 通道上暂扣 Portal 发回的首个 `credit`。测试在 `target` 收到首帧后再次向 Server 发送 `SIGUSR2`。第二次写入成功提交，但 Server 因无额度整批丢弃通知，记录 [`EVENTS_DROPPED`](PROTOCOL.md#事件丢弃日志)（`reason: 'notice-no-credit'`）。放行 `credit` 后，`other` 能读到两行，第三次信号产生新通知，不补发第二批。额度不是客户端收件回执。
+- **背压（SQLite）**：将 Portal 的 `maxQueuedEventBytes` 设为 1。编码后的事件超出 Session 缓冲上限，只有 `target` 的 holder 因 `event-backlog` 断开（WebSocket 关闭码 `1013`）。Portal 记录 [`EVENT_BACKLOG_DISCONNECTED`](PROTOCOL.md#积压日志)，`other` 仍能读到已提交的行。
+
+两种应用都由 Server [选择收件 Session](RESPONSIBILITY.md#成员资格与路由观察)。步骤 4 沿用 [INV-024 至 INV-026](INVARIANTS.md#注册执行与资源) 的运行许可、分源交付、代际额度与停服规则，不新增 core 保证。查证：[房间事件与接管](../tests/integration/game-slice.test.ts)、[表决广播与快照](../tests/integration/no-room-vote.test.ts)、[许可时序与旧代工作排空](../tests/integration/work-notices.test.ts)。
 
 ## 容量、健康与部署
 

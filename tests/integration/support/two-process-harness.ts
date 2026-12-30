@@ -187,10 +187,10 @@ export function spawnInline(
   return spawnWithCommand([process.execPath, '-e', code, ...args], observation);
 }
 
-/* Hold a real handshake at a known barrier instead of sleeping in the child. */
+/* Hold a real handshake or notice credit instead of sleeping in the child. */
 export function holdHandshake(
   spawn: () => SpawnedServer,
-  phase: 'hello' | 'activate' | 'grant' = 'hello',
+  phase: 'hello' | 'activate' | 'grant' | 'credit' = 'hello',
 ): {
   spawn: () => SpawnedServer;
   release: Promise<() => void>;

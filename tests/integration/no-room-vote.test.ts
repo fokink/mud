@@ -2,43 +2,17 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   openClient,
-  parseFrame,
   tempDatabase,
   withDeadline,
 } from 'mud-framework-test-support';
 
 import { startVotePortal } from './support/no-room-vote.ts';
+import { frameReader } from './support/ws-frames.ts';
+import type { FrameReader } from './support/ws-frames.ts';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const EVENT_TIMEOUT_MS = 10_000;
 const SWITCH_TIMEOUT_MS = 20_000;
-
-interface FrameReader {
-  next(): Promise<Record<string, unknown>>;
-}
-
-function frameReader(socket: WebSocket): FrameReader {
-  const buffered: (string | Uint8Array)[] = [];
-  const waiters: ((frame: string | Uint8Array) => void)[] = [];
-  socket.addEventListener('message', (event: MessageEvent) => {
-    const data: unknown = event.data;
-    if (typeof data !== 'string' && !(data instanceof Uint8Array)) return;
-    const waiter = waiters.shift();
-    if (waiter === undefined) buffered.push(data);
-    else waiter(data);
-  });
-  return {
-    next: async () => {
-      const queued = buffered.shift();
-      if (queued !== undefined) return parseFrame(queued);
-      return parseFrame(
-        await new Promise<string | Uint8Array>((resolve) => {
-          waiters.push(resolve);
-        }),
-      );
-    },
-  };
-}
 
 async function nextWithin(
   reader: FrameReader,
