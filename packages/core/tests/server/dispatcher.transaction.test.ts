@@ -87,7 +87,9 @@ describe('Dispatcher.transaction', () => {
           (await rejectionOf(ctx.storage.execute('first write'))).message,
         ).toBe('disk full');
         const blocked = await rejectionOf(ctx.storage.execute('second write'));
-        expect(blocked.message).toMatch(/earlier write in this request failed/);
+        expect(blocked.message).toMatch(
+          /earlier write in this transaction failed/,
+        );
         expect(blocked.message).toMatch(/transactions "none"/);
         return 'recovered';
       },

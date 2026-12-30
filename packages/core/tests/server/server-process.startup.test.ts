@@ -65,10 +65,10 @@ describe('runServerProcess startup', () => {
     await tick();
 
     expect(readiesDuringRegister).toBe(0);
-    // `prepared` precedes the activation; `ready` is the last message.
-    expect(received(harness.messages).map((message) => message.type)).toEqual([
+    expect(messageTypes(harness.messages)).toEqual([
       'prepared',
       'ready',
+      'granted',
     ]);
     await harness.stop();
   });

@@ -36,11 +36,9 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
   }
 
   /**
-   * Ends a switch: abandons anything staged, settles the caller, then picks the
-   * recovery path. Failure before the old process stopped serving leaves it
-   * serving; failure after that (or after it was lost) has no live Server, so it
-   * restarts the previous version through the crash path. An abort from
-   * `close()` does neither: `doClose` owns the cleanup from there.
+   * Before promotion, keep the previous Server if it can serve or restart its
+   * version. After promotion, even a lost grant uses the new version's recovery
+   * path. An abort from `close()` leaves cleanup to `doClose` instead.
    */
   private finishSwitch(op: SwitchOperation): void {
     const staged = op.staged;
@@ -60,10 +58,8 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
     this.deps.slot.releaseSwitch(op);
     if (op.promoted) {
       if (op.promotedLost || op.closeAborted) {
-        // Promotion succeeded, but the process died before the switch could
-        // report it. `onServerLost` already owns the recovery (crash path:
-        // restart with the promoted spawn), so no rollback runs here — the
-        // switch only refuses to call this a success.
+        // After promotion the crash path owns recovery unless close took
+        // over. Neither case can roll back or report a successful switch.
         op.reject(
           this.switchFailure(
             op,

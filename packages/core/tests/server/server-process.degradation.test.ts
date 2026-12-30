@@ -88,9 +88,7 @@ describe('runServerProcess capability degradation warnings', () => {
       backend,
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
-    await tick();
-    // The handshake already ran; a second `hello` would only log an unexpected
-    // message warning.
+    await harness.ready;
     const atStartup = degradationWarnings(harness.logs()).length;
 
     for (let index = 0; index < 3; index += 1) {

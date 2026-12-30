@@ -9,9 +9,8 @@ import type { ExecutorHealth } from '../../shared/executor.ts';
  * mistaken for an orderly shutdown; the public `ExecutorHealth.state` snapshot
  * still maps both to `closed`.
  *
- * `switching` is not terminal: a replacement is being prepared or the previous
- * process is being retired. Requests keep arriving and stay buffered; only the
- * promotion to the new generation delivers them.
+ * `switching` is not terminal: requests stay buffered through promotion
+ * until the replacement confirms its grant or the old process resumes.
  */
 export type IpcHealthStatus =
   | 'idle'
@@ -49,8 +48,6 @@ export function ipcExecutorHealth(facts: IpcHealthFacts): ExecutorHealth {
         ready: false,
       };
     case 'switching':
-      // Requests are buffered until the replacement is promoted; nothing
-      // reaches a Server until then.
       return { state: 'recovering', ready: false };
     case 'ready':
       return facts.serverReady
@@ -63,9 +60,8 @@ export function ipcExecutorHealth(facts: IpcHealthFacts): ExecutorHealth {
       // restart loop, so no execution can follow and the state set has no
       // separate failure member.
       return { state: 'closed', ready: false };
+    default:
+      // Keep health() non-throwing for unexpected runtime values.
+      return { state: 'unknown', ready: false };
   }
-  // Unreachable by type: every IpcHealthStatus is classified above. Returned
-  // rather than thrown because RequestExecutor.health() must not throw
-  // (shared/executor.ts); a future status still fails lint before it lands here.
-  return { state: 'unknown', ready: false };
 }

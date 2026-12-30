@@ -381,8 +381,8 @@ describe('IpcExecutor close', () => {
   });
 
   test('kills a server that acknowledges closed but never exits', async () => {
-    // `closed` means "finished writing", not "the process is gone". close() must
-    // not return while the process may still hold the storage.
+    // `closed` only ends the bounded shutdown. The process may still hold
+    // storage, so close() must confirm its exit.
     const h = harness({ timeoutMs: 5000, exitOnShutdown: false });
     const startPromise = h.executor.start(h.receive);
     const server = serverAt(h, 0);

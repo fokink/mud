@@ -45,7 +45,7 @@ describe('runServerProcess extension capabilities', () => {
         banking((_ctx, payload) => Promise.resolve({ deposited: payload })),
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'deposit' }));
     await tick();
@@ -80,7 +80,7 @@ describe('runServerProcess extension capabilities', () => {
       backend,
       extensions: [banking()],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'deposit' }));
     await tick();
@@ -116,7 +116,7 @@ describe('runServerProcess extension capabilities', () => {
       backend,
       extensions: [banking(), { name: 'queries', register: echoRegistration }],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ payload: 'later' }));
     await tick();

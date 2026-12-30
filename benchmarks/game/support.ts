@@ -7,6 +7,7 @@ import {
   withDeadline,
 } from 'mud-framework-test-support';
 
+import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
 import { EXECUTOR_CLOSE_SLACK_MS } from '../../packages/core/src/portal/connection-layer-options.ts';
 import {
   closeBudget,
@@ -173,6 +174,7 @@ type PortalProcess = Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
 
 export interface PortalHandle {
   readonly url: string;
+  readonly controlUrl?: string;
   readonly pid: number;
   /** The newest Server pid from the Portal's log, while it is still alive. */
   liveServerPid(): number | undefined;
@@ -238,26 +240,39 @@ export async function startPortal(options: {
   const serverPids = new Set<number>();
   let newestServerPid: number | undefined;
   const listening = Promise.withResolvers<string>();
+  // Only wait for an address the benchmark explicitly requested. The two
+  // lines can arrive in separate reads, in particular on a busy host.
+  const mode = options.extraEnv?.GAME_SLICE_CONTROL;
+  const control =
+    mode === 'health' || mode === '1'
+      ? Promise.withResolvers<string>()
+      : undefined;
   const stdoutPump = pumpLines(child.stdout, (line) => {
     const pid = serverPidFromLine(line);
     if (pid !== undefined) {
       serverPids.add(pid);
       newestServerPid = pid;
     }
-    const url = /^portal: listening on (ws:\/\/\S+)$/.exec(line)?.[1];
-    if (url !== undefined) {
-      listening.resolve(url);
+    if (!line.startsWith('portal:')) return;
+    const address = parsePortalLine(line);
+    if (address?.kind === 'listening') {
+      listening.resolve(address.url);
+    } else if (address?.kind === 'control') {
+      control?.resolve(address.url);
     }
   }).catch((error: unknown) => {
-    listening.reject(error instanceof Error ? error : new Error(String(error)));
+    const cause = error instanceof Error ? error : new Error(String(error));
+    listening.reject(cause);
+    control?.reject(cause);
   });
 
   let url: string;
+  let controlUrl: string | undefined;
   try {
-    url = await withDeadline(
-      listening.promise,
+    [url, controlUrl] = await withDeadline(
+      Promise.all([listening.promise, control?.promise]),
       options.readyTimeoutMs,
-      'portal listening line',
+      control ? 'portal listening and control lines' : 'portal listening line',
     );
   } catch (error) {
     await abortPortalStart(child, serverPids);
@@ -273,6 +288,7 @@ export async function startPortal(options: {
 
   return {
     url,
+    controlUrl,
     pid: child.pid,
     liveServerPid,
     stop: createPortalStop(child, serverPids, stdoutPump),

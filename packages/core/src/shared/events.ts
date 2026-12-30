@@ -16,7 +16,7 @@ export type ServerEventTarget =
 export interface BufferedServerEvent {
   /**
    * Every address this one emission goes to, in the order the caller named
-   * them. A broadcast is one entry in the success result's events; all its
+   * them. A broadcast is one entry in a result or notice batch; all its
    * targets share one `eventId`, so duplicate ids deliver twice — exactly
    * like repeating the single-target call.
    */

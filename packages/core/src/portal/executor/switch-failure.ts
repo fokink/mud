@@ -2,7 +2,7 @@
  * The stage a failed switch stopped in. These are the switch's own phase
  * boundaries, not a second vocabulary: `preparing` is before the previous
  * process is touched, `retiring` is while it is drained and awaited, and
- * `activating` runs from `activate` through promotion.
+ * `activating` includes promotion, grant confirmation and the first flush.
  */
 export type SwitchFailureStage = 'preparing' | 'retiring' | 'activating';
 
@@ -23,9 +23,8 @@ export interface SwitchFailureDetails {
   readonly promoted: boolean;
   /**
    * `close()` interrupted the switch, so it owns the cleanup. Neither
-   * `previousServing` nor `rolledBack` describes what happens next: the old
-   * Server is still the current one, but the executor is shutting down and a
-   * retry will be refused.
+   * `previousServing` nor `rolledBack` describes what happens next: even if
+   * the replacement was already promoted, the executor will refuse a retry.
    */
   readonly closeAborted: boolean;
   /**

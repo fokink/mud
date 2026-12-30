@@ -1,13 +1,9 @@
 export type {
-  ActivateMessage,
   CancelMessage,
-  ClosedMessage,
   CreditMessage,
   GrantMessage,
-  GrantedMessage,
   RevokeMessage,
   NoticeMessage,
-  HelloMessage,
   IpcMessage,
   IpcParseResult,
   PreparedMessage,

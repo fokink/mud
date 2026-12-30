@@ -76,8 +76,8 @@ export interface SwitchDeps {
   readonly startTimeoutMs: number;
   readonly shutdownTimeoutMs: number;
   /**
-   * A successful switch changes what a crash restarts; a rollback never calls
-   * this.
+   * Promotion changes what a crash restarts even if the subsequent grant
+   * fails. A rollback never calls this.
    */
   adoptSpawn(spawn: () => SpawnedServer): void;
   /** Installs the owner's message and loss handlers on a freshly built process. */

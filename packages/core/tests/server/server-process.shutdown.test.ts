@@ -21,11 +21,13 @@ import { flushMicrotasks, flushUntil } from '../support/ipc-messages.ts';
 import {
   activate,
   activationHarness,
+  grant,
   hello,
   types,
 } from '../support/server-process.activation.ts';
 import {
   echoRegistration,
+  isGranted,
   numberField,
   publicMethod,
   received,
@@ -57,7 +59,7 @@ describe('runServerProcess shutdown', () => {
         }
       },
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage());
     harness.portal.send({ type: 'shutdown', timeoutMs: 2000 });
@@ -68,10 +70,11 @@ describe('runServerProcess shutdown', () => {
 
     // The accepted request still reports before `closed`, the late one is
     // refused with a stable code, and the backend is closed before the
-    // announcement. `prepared` is the two-phase handshake.
+    // announcement.
     expect(events).toEqual([
       'message.prepared',
       'message.ready',
+      'message.granted',
       'message.result',
       'message.result',
       'backend.close',
@@ -119,13 +122,14 @@ describe('runServerProcess shutdown', () => {
     hello(h);
     activate(h);
     await tick();
+    grant(h);
 
     h.portal.send(requestMessage());
     h.portal.send({ type: 'shutdown', timeoutMs: 2000 });
     h.portal.send({ type: 'shutdown', timeoutMs: 2000 });
     await h.done;
 
-    expect(types(h)).toEqual(['prepared', 'ready']);
+    expect(types(h)).toEqual(['prepared', 'ready', 'granted']);
     const logs = h.logs();
     expect(logs.filter((line) => line.code === 'IPC_SEND_FAILED')).toEqual([
       expect.objectContaining({
@@ -151,7 +155,7 @@ describe('runServerProcess shutdown', () => {
     const harness = startServer({
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send({ type: 'shutdown', timeoutMs: 2000 });
     harness.portal.send(requestMessage({ requestId: 'req-a', attemptId: 41 }));
@@ -185,7 +189,7 @@ describe('runServerProcess shutdown', () => {
         }),
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow' }));
     await tick();
@@ -231,7 +235,7 @@ describe('runServerProcess shutdown', () => {
         }
       },
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow' }));
     await tick();
@@ -247,6 +251,7 @@ describe('runServerProcess shutdown', () => {
     expect(events).toEqual([
       'message.prepared',
       'message.ready',
+      'message.granted',
       'message.result',
       'message.closed',
     ]);
@@ -264,7 +269,7 @@ describe('runServerProcess shutdown deadlines', () => {
     const { harness, release, isStorageClosed } = startStuckServer({
       timeoutMs: 10,
     });
-    await flushUntil(() => received(harness.messages).at(-1)?.type === 'ready');
+    await flushUntil(() => isGranted(received(harness.messages).at(-1)));
 
     harness.portal.send(requestMessage({ method: 'stuck' }));
     await flushMicrotasks();
@@ -327,7 +332,7 @@ describe('runServerProcess shutdown deadlines', () => {
       // cannot settle by the dispatcher's timeout and runs out the budget.
       timeoutMs: 5000,
     });
-    await flushUntil(() => received(harness.messages).at(-1)?.type === 'ready');
+    await flushUntil(() => isGranted(received(harness.messages).at(-1)));
 
     harness.portal.send(requestMessage({ method: 'stuck' }));
     await flushMicrotasks();
@@ -374,7 +379,7 @@ async function runningServer(onClose?: () => void) {
     abortTimeoutMs: 20,
     extensions: [publicMethod('echo', () => request.promise)],
   });
-  await flushUntil(() => received(h.messages).at(-1)?.type === 'ready');
+  await flushUntil(() => isGranted(received(h.messages).at(-1)));
   h.portal.send(requestMessage());
   await flushMicrotasks();
   return { ...h, request, closing, closes: () => closes };
@@ -412,7 +417,7 @@ describe('runServerProcess storage close deadline', () => {
         expect(await done).toMatchObject({
           message: expect.stringContaining('portal gone'),
         });
-        expect(received(h.messages).at(-1)?.type).toBe('ready');
+        expect(received(h.messages).at(-1)?.type).toBe('granted');
       } else {
         expect(received(h.messages).at(-1)?.type).toBe('closed');
         await done;

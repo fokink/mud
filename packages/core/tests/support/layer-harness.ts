@@ -47,7 +47,7 @@ export function layerLogs(options: { logger?: Logger; level?: LogLevel } = {}) {
   return { logger, logs: () => lines.map(parseFrame) };
 }
 
-export interface Harness {
+interface Harness {
   transport: FakeTransport;
   backend: MemoryStorageBackend;
   dispatcher: Dispatcher;

@@ -8,6 +8,7 @@ import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import {
   activate,
   activationHarness,
+  grant,
   hello,
 } from '../support/server-process.activation.ts';
 import {
@@ -41,6 +42,7 @@ describe('runServerProcess inbound registration', () => {
     hello(h);
     activate(h);
     await tick();
+    grant(h);
 
     try {
       const firstMessage = messageHandlers[0];
@@ -90,11 +92,13 @@ describe('runServerProcess inbound registration', () => {
     hello(h);
     activate(h);
     await tick();
+    grant(h);
 
     try {
       expect(received(h.messages).map((message) => message.type)).toEqual([
         'prepared',
         'ready',
+        'granted',
       ]);
       expect(messageRegistrations).toBe(1);
       expect(closeRegistrations).toBe(1);

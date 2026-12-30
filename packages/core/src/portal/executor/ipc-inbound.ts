@@ -11,7 +11,7 @@ import type { SwitchOperation } from './version-switch.ts';
  * implements them directly: each member is a real operation or live state, not
  * a getter over another object.
  */
-export interface ServerMessageContext {
+interface ServerMessageContext {
   readonly logger: Logger;
   /** Sole owner of `status`, `server` and the in-flight switch. */
   readonly slot: ServerSlot<SwitchOperation>;
@@ -31,7 +31,7 @@ export interface ServerMessageContext {
 
 /**
  * The Server→Portal half of the split: one raw message parsed, then dispatched
- * to the handshake, result or shutdown branch it belongs to.
+ * to the handshake, result, notice or shutdown branch it belongs to.
  *
  * Pure dispatch: which process a message belongs to arrives as `server`, and
  * every consequence (activation, readiness, settlement, loss) is a context
@@ -124,7 +124,7 @@ function onClosed(
   context.logger.warn(
     { pid: server.pid, reason },
     context.slot.switching?.staged === server
-      ? 'replacement server closed before activation'
+      ? 'replacement server closed during switch'
       : 'server closed without being asked',
   );
   context.onServerLost(server, null, null, `unexpected closed: ${reason}`);
@@ -219,9 +219,10 @@ function onReady(
   if (server.handshakePhase !== 'awaiting-ready') {
     context.logger.debug(
       { pid },
-      server.ready
-        ? 'duplicate ready ignored'
-        : 'ready before activation; ignored',
+      server.handshakePhase === 'awaiting-prepared' ||
+        server.handshakePhase === 'prepared'
+        ? 'ready before activation; ignored'
+        : 'duplicate ready ignored',
     );
     return;
   }

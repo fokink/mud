@@ -45,7 +45,7 @@ export function readyExecutor(
   };
 }
 
-export interface ScriptedExecutor {
+interface ScriptedExecutor {
   executor: RequestExecutor;
   order: string[];
   closeCalls: () => number;
@@ -74,7 +74,7 @@ export function scriptedExecutor(order: string[]): ScriptedExecutor {
   };
 }
 
-export interface ScriptedTransport {
+interface ScriptedTransport {
   transport: Transport;
   stopCalls: () => number;
   failStop: (error: Error) => void;

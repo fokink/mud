@@ -35,7 +35,7 @@
 - **INV-013、018、022、023、025**：为让内部工作在提交后通知玩家而不冒用请求身份，[执行器启动](../packages/core/src/shared/executor.ts)须安装独立接收入口。两种来源复用[连接层投递](../packages/core/src/portal/connection-events.ts)与背压；[整批丢弃](PROTOCOL.md#事件丢弃日志)按请求或工作分别关联。见 [uses one encoding / a slow holder](../packages/core/tests/portal/connection-layer.notices.test.ts)。
 - **INV-021、026**：为避免未处理批次在 IPC 堆积或跨代占用额度，[Server 发送](../packages/core/src/server/work-permit.ts)和[Portal 接收](../packages/core/src/portal/executor/notice-ingress.ts)按世代设限。热切换保留旧代排空窗口，[停服](../packages/core/src/portal/connection-layer.ts)则在请求排空前关闭两类事件入口，避免待写事件再次积压。见 [shutdown stops admission](../packages/core/tests/server/server-process.notices.test.ts) 和 [stop re-entered / Portal stop revokes](../packages/core/tests/portal/connection-layer.notices.test.ts)。
 
-本次[迁移](INTEGRATION.md#迁移执行器与-ipc-对端)保留请求的尝试、时限、绑定与写出顺序、客户端帧形状和错误码、原有日志字段及存储能力。决策理由见 [ADR-0011](adr/0011-work-execution-and-notices.md)。
+[执行器与 IPC 对端的迁移](INTEGRATION.md#迁移执行器与-ipc-对端)保留请求的尝试、时限、绑定与写出顺序、[客户端帧形状](PROTOCOL.md#客户端线格式)和错误码、原有日志字段及存储能力。两个示例和独立夹具的查证入口见[类型中立验证](INTEGRATION.md#类型中立验证)。
 
 ## 查证入口
 

@@ -3,7 +3,6 @@ import { describe, expect, test, vi } from 'bun:test';
 import {
   withDeadline,
   advanceTimersByTime,
-  isRecord,
   rejectionOf,
   throwingLogger,
   tick,
@@ -19,8 +18,10 @@ import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { flushMicrotasks, flushUntil } from '../support/ipc-messages.ts';
 import { runServerProcessWithTestOptions } from '../support/run-server-process.ts';
 import {
+  answerHandshake,
   echoRegistration,
   fieldsOf,
+  isGranted,
   parseLine,
   received,
   requestMessage,
@@ -53,9 +54,7 @@ describe('createProcessChannel singleton', () => {
 function serverWithRefusingClose(readParentPid?: () => number) {
   const [portal, serverChannel] = createInMemoryChannelPair();
   portal.onMessage((raw) => {
-    if (isRecord(raw) && raw.type === 'prepared') {
-      portal.send({ type: 'activate' });
-    }
+    answerHandshake(portal, raw);
   });
   const lines: string[] = [];
   let closes = 0;
@@ -107,7 +106,7 @@ describe('runServerProcess lifecycle', () => {
     const harness = startServer({
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
-    await tick();
+    await harness.ready;
 
     sendRaw(harness.portal, { type: 'nonsense' });
     sendRaw(harness.portal, { type: 'request' });
@@ -154,7 +153,7 @@ describe('runServerProcess lifecycle', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'denied' }));
     harness.portal.send(
@@ -184,9 +183,7 @@ describe('runServerProcess lifecycle', () => {
         timeoutMs: 60_000,
         abortTimeoutMs: 20,
       });
-      await flushUntil(
-        () => received(harness.messages).at(-1)?.type === 'ready',
-      );
+      await flushUntil(() => isGranted(received(harness.messages).at(-1)));
 
       harness.portal.send(requestMessage({ method: 'stuck' }));
       await flushMicrotasks();
@@ -291,9 +288,7 @@ describe('runServerProcess lifecycle', () => {
         parentCheckIntervalMs: 10,
         readParentPid: () => parentPid,
       });
-      await flushUntil(
-        () => received(harness.messages).at(-1)?.type === 'ready',
-      );
+      await flushUntil(() => isGranted(received(harness.messages).at(-1)));
       parentPid = 2000;
       const failure = rejectionOf(harness.done);
       vi.advanceTimersByTime(10);

@@ -239,7 +239,7 @@ describe('ConnectionLayer lifecycle', () => {
     expect(stops).toBe(1);
   });
 
-  test('stop closes the transport and the dispatcher', async () => {
+  test('stop closes the transport and stops local request admission', async () => {
     const { transport, dispatcher, layer } = await harness();
     dispatcher.register('echo', async (_ctx, payload) => payload, {
       access: 'public',

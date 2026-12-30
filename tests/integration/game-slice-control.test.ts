@@ -67,7 +67,7 @@ async function waitForExit(
 
 async function startPortal(
   dataDirectory: string,
-  control: boolean,
+  control: boolean | 'health',
   options: { command?: string[]; readyTimeoutMs?: number } = {},
 ): Promise<PortalRun> {
   const pids: number[] = [];
@@ -163,7 +163,8 @@ async function startPortal(
         ...process.env,
         PORTAL_PORT: '0',
         GAME_SLICE_DATA_DIR: dataDirectory,
-        GAME_SLICE_CONTROL: control ? '1' : '',
+        GAME_SLICE_CONTROL:
+          control === 'health' ? 'health' : control ? '1' : '',
       },
     });
     void child.exited.then(() => {
@@ -418,6 +419,49 @@ describe('game-slice control endpoint', () => {
     },
     realProcessTestTimeout({
       waitsMs: [READY_TIMEOUT_MS],
+      cleanupMs: STOP_BUDGET_MS,
+    }),
+  );
+
+  test.each([true, 'health'] as const)(
+    'reports the event backlog over loopback GET only (control=%p)',
+    async (control) => {
+      const db = tempDatabase({ prefix: 'health-control-' });
+      const portal = await startPortal(db.directory, control);
+      try {
+        const url = portal.controlUrl;
+        if (!url) throw new Error('missing control URL');
+        expect(url).toStartWith('http://127.0.0.1:');
+        expect(url).toEndWith(control === 'health' ? '/health' : '/switch');
+        const health = new URL('/health', url);
+        const signal = AbortSignal.timeout(CONTROL_TIMEOUT_MS);
+        const response = await fetch(health, { signal });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          eventBacklog: {
+            connections: 0,
+            frames: 0,
+            bytes: 0,
+            backlogDisconnects: 0,
+          },
+        });
+        const denied = await post(health.href, '{}', signal);
+        expect(denied.status).toBe(405);
+        expect(denied.headers.get('allow')).toBe('GET');
+        if (control === 'health') {
+          const attempt = await post(
+            new URL('/switch', url).href,
+            '{"version":"v2"}',
+            signal,
+          );
+          expect(attempt.status).toBe(404);
+        }
+      } finally {
+        await portal.stop(undefined, () => db.remove());
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [READY_TIMEOUT_MS, CONTROL_TIMEOUT_MS],
       cleanupMs: STOP_BUDGET_MS,
     }),
   );

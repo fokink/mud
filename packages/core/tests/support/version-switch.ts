@@ -56,7 +56,6 @@ export function labelledServer(
     exitOnShutdown?: boolean;
     killExits?: boolean;
     pid?: number;
-    crashOnActivate?: boolean;
     stderrTail?: readonly string[];
   } = {},
 ): SpawnedServer {
@@ -72,7 +71,6 @@ export function labelledServer(
     ...(overrides.killExits === undefined
       ? {}
       : { killExits: overrides.killExits }),
-    crashOnActivate: overrides.crashOnActivate,
     stderrTail: overrides.stderrTail,
     timeline: h.timeline,
   });

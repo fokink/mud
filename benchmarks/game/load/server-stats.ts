@@ -29,11 +29,6 @@ export interface ServerIpcStats {
   readonly inboundBytes: number;
 }
 
-export interface ServerHandlerStats {
-  readonly completed: number;
-  readonly failed: number;
-}
-
 export interface ServerStatsJson {
   readonly version: 1;
   readonly pid: number;
@@ -70,8 +65,8 @@ function frameBytes(value: unknown): number {
 }
 
 /**
- * Counts outbound frames (results, events, barriers) and inbound frames
- * (requests, cancels, handshake) with their JSON wire size. `send` is counted
+ * Counts IPC frames in both directions and estimates bytes via JSON. Request
+ * events travel in results; autonomous batches travel in notices. Count `send`
  * only after it succeeds, so a closed channel does not inflate the traffic.
  */
 export function createCountingChannel(

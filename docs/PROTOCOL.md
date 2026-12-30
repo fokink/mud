@@ -21,13 +21,15 @@
 
 见 [onMessage](../packages/core/src/portal/connection-request.ts)、[refuseAfterShutdown / refuseQueue](../packages/core/src/portal/connection-admission.ts)、[rejectEnvelope](../packages/core/src/portal/connection-reply.ts)；用例 [refuses an undecodable frame](../packages/core/tests/portal/connection-layer.shutdown.test.ts)、[malformed frames consume / bounds shutdown refusals](../packages/core/tests/portal/connection-layer.queue.test.ts)。
 
-自主通知沿用现有事件帧，不增加客户端帧类型或字段。事件不带请求的 `id`。[deliverEventBatch](../packages/core/src/portal/connection-events.ts) 按批次内从 0 开始的发射序分配 `eventId`：请求事件仍为 `${requestId}:${index}`，自主通知为 `work:${workId}#${index}`。一次广播的目标共享该 ID，重复目标可收到多份。它不含尝试号，不保证全局唯一或可靠送达。见 [encodes one shared frame / duplicate targets](../packages/core/tests/portal/connection-layer.events.broadcast.test.ts) 和 [uses one encoding](../packages/core/tests/portal/connection-layer.notices.test.ts)。
+只要客户端语义无需改变，IPC 升级就不改变客户端线格式。自主通知沿用事件帧，不增加帧类型或字段。事件不带请求的 `id`。[deliverEventBatch](../packages/core/src/portal/connection-events.ts) 按批次内从 0 开始的发射序分配 `eventId`：请求事件仍为 `${requestId}:${index}`，自主通知为 `work:${workId}#${index}`。一次广播的目标共享该 ID，重复目标可收到多份。它不含尝试号，不保证全局唯一或可靠送达。见 [encodes one shared frame / duplicate targets](../packages/core/tests/portal/connection-layer.events.broadcast.test.ts) 和 [uses one encoding](../packages/core/tests/portal/connection-layer.notices.test.ts)。
 
 客户端忽略未知帧类型，不因事件帧断开连接。合法事件帧中的未知事件名由应用处理。帧分流见 [parseFrame](../examples/game-slice/src/client-lib.ts) 和 [unknown frames do not settle calls](../examples/game-slice/tests/client-lib.test.ts)。
 
 ## 进程间握手顺序
 
-Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，不套用客户端 JSON。每条消息都有 `type`；[KNOWN_TYPES](../packages/core/src/ipc/protocol-messages.ts) 列出下表所有类型。[parseIpcMessage](../packages/core/src/ipc/protocol-parse.ts) 拒绝未知类型和当前分支中不合法的必填或可选字段，只提取当前分支的字段；解析通过不代表阶段正确。见 [accepts every message / keeps extra fields / never throws](../packages/core/tests/ipc/protocol.validation.test.ts)。
+Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，不套用客户端 JSON。握手不协商协议版本，`ready` 和 `granted` 都不证明混版可用。协议变更时按[发布与退回](INTEGRATION.md#发布与退回)处理。
+
+每条消息都有 `type`；[KNOWN_TYPES](../packages/core/src/ipc/protocol-messages.ts) 列出下表所有类型。[parseIpcMessage](../packages/core/src/ipc/protocol-parse.ts) 拒绝未知类型和当前分支中不合法的必填或可选字段，只提取当前分支的字段；解析通过不代表阶段正确。见 [accepts every message / keeps extra fields / never throws](../packages/core/tests/ipc/protocol.validation.test.ts)。
 
 | `type`     | 发起方 | 其余字段与条件                                                                                                              |
 | ---------- | ------ | --------------------------------------------------------------------------------------------------------------------------- |
@@ -64,8 +66,6 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 
 缺号、显式 `undefined` 或非法值均在解析时拒收，记录 warn `ipc message rejected`。Server 记录 `code: INVALID_IPC_MESSAGE` 和 `reason`，不执行、不取消、不回包；Portal 记录 `pid` 和 `reason`，不结算、不变更 Session、不发布事件，原 deadline 继续生效。解析拒绝不计作迟到结果或 `EVENTS_DROPPED`。
 
-握手不协商协议版本，`ready` 不证明混版可用。Portal、Server 与自定义对端的发送、校验、匹配和回显须[同步迁移](INTEGRATION.md#迁移执行器与-ipc-对端)。
-
 **准入与结算的查证顺序**：
 
 1. [readPositiveId](../packages/core/src/ipc/protocol-parse.ts) 与[类型负例](../packages/core/tests/ipc/protocol.typecheck.ts)：[require a positive safe integer](../packages/core/tests/ipc/protocol.validation.test.ts) 覆盖缺号、非法值和边界。双端拒收见 [missing only its attemptId](../packages/core/tests/server/server-process.requests.test.ts)、[rejects untagged cancels](../packages/core/tests/server/server-process.cancel.test.ts)、[an untagged success](../packages/core/tests/portal/executor/ipc-executor.events.test.ts)。
@@ -93,7 +93,7 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 
 **许可。** `grant`、`granted`、`revoke`、`credit` 的 `generation` 都是正安全整数。Portal 对每个实际通道至多发一次 `grant`，给出本代 `credits`（[配置](INTEGRATION.md#server-内部工作)）。[WorkPermit](../packages/core/src/server/work-permit.ts) 将世代绑定到该通道，调用获准扩展的 `startWork` 安装触发源，再回显 `granted`。重复授权不能续期或扩大额度。`revoke` 只停收内部工作，`shutdown` 同时停收请求和内部工作。两者都先使留存的工作入口失效，再通知触发源停止；已准入工作继续排空。
 
-**失败。** `grant` 发送抛错（即使已同步收到确认）、触发源安装失败或 `granted` 发送失败，都按该代失效处理，不降级为仅服务请求。`grant`、`credit`、`revoke` 发送失败或许可确认超时，原通道仍可能可用，Server 也可能已启动工作源。Portal 尽力断开原通道，触发 Server 停收排空；断链和 kill 均不解除退出屏障。停服时不重启。见 [a failed grant / credit / revoke](../packages/core/tests/server/server-process.notices.test.ts)。没有收到确认也不能无限等待：
+**失败。** `grant` 发送抛错（即使已同步收到确认）、触发源安装失败或 `granted` 发送失败，都按该代失效处理，不降级为仅服务请求。`grant`、`credit`、`revoke` 发送失败或许可确认超时，原通道仍可能可用，Server 也可能已启动工作源。Portal 尽力断开原通道，必要时终止进程；不能假定 Server 已完成排空，断链和 kill 均不解除退出屏障。停服时不重启。见 [a failed grant acknowledgement](../packages/core/tests/server/server-process.notices.test.ts) 和 [a grant send throwing / returning a credit / a failed revoke](../packages/core/tests/portal/executor/ipc-executor.notices.test.ts)。没有收到确认也不能无限等待：
 
 - 初启在总期限内重试；到期则 `start` 拒绝，未确认请求以 `INTERNAL_ERROR` 失败。
 - 自动恢复时，若已发 `grant` 但等不到确认，握手超时只淘汰这一代；确认退出后按退避重启。若在 `ready` 前就耗尽该代握手时限，执行器进入失败状态，见 [a recovery generation stuck before ready](../packages/core/tests/portal/executor/ipc-executor.restart.test.ts)。

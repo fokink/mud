@@ -424,6 +424,7 @@ describe('LOAD_SERVER_STATS', () => {
       senderSessions: ['player:load-0-0', 'player:load-0-1'],
     });
 
+    expect(env.GAME_SLICE_CONTROL).toBe('health');
     expect(env.GAME_SLICE_SERVER_ENTRY?.endsWith('/bench-server.ts')).toBe(
       true,
     );
@@ -435,6 +436,7 @@ describe('LOAD_SERVER_STATS', () => {
     const env = loadPortalExtraEnv({ serverStats: false });
 
     expect(env).toEqual({
+      GAME_SLICE_CONTROL: 'health',
       GAME_SLICE_SERVER_ENTRY: '',
       BENCH_SERVER_STATS: '',
       BENCH_SENDER_SESSIONS: '',

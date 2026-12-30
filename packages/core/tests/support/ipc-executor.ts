@@ -1,6 +1,6 @@
 export type { FakeServerOptions } from '../fixtures/fake-server-process.ts';
 export { FakeServerProcess } from '../fixtures/fake-server-process.ts';
-export type { Harness, HarnessOptions } from './ipc-executor-harness.ts';
+export type { Harness } from './ipc-executor-harness.ts';
 export { harness, serverAt, started } from './ipc-executor-harness.ts';
 export {
   expectHandshake,

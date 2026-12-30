@@ -1,9 +1,17 @@
+import type { EventBacklogSnapshot } from 'mud-framework-core';
+
 import {
   integerText,
   millisecondsText,
   throughputText,
   write,
 } from '../support.ts';
+import {
+  BACKLOG_INTERVAL_MS,
+  BACKLOG_PROBE_TIMEOUT_MS,
+  BACKLOG_RELEASE_TIMEOUT_MS,
+} from './backlog.ts';
+import type { BacklogReport } from './backlog.ts';
 import type { PidTraceReport, ResourceReport } from './resources.ts';
 import type { ServerStatsRead } from './server-stats.ts';
 import type { MainConfig } from './support.ts';
@@ -352,6 +360,33 @@ export function printEventWindows(
       `    ${String(window.index).padStart(6)}  ${String(window.fromMs).padEnd(15)} ${String(window.untilMs).padEnd(15)} ${`${offsetFrom.toFixed(1)}-${offsetUntil.toFixed(1)}`.padEnd(15)} ${integerText(summary.count).padStart(9)}  ${windowLatencyText(summary)}`,
     );
   }
+}
+
+function backlogText(snapshot: EventBacklogSnapshot | undefined): string {
+  if (snapshot === undefined) return 'unavailable';
+  return `connections=${snapshot.connections} frames=${snapshot.frames} bytes=${snapshot.bytes}; cumulative backlogDisconnects=${snapshot.backlogDisconnects}`;
+}
+
+export function printBacklog(
+  report: BacklogReport | undefined,
+  emit: (line: string) => void = write,
+): void {
+  if (report === undefined) {
+    emit(
+      'portal event backlog: skipped (LOAD_URL provides no control endpoint)',
+    );
+    return;
+  }
+  const { release } = report;
+  emit(
+    `portal event backlog (interval=${BACKLOG_INTERVAL_MS}ms probe-timeout=${BACKLOG_PROBE_TIMEOUT_MS}ms release-timeout=${BACKLOG_RELEASE_TIMEOUT_MS}ms):`,
+  );
+  emit(
+    `  measurement: samples=${report.samples} failures=${report.failures}; sampled peaks: ${backlogText(report.peak)}`,
+  );
+  emit(
+    `  after generators: samples=${release.samples} failures=${release.failures} status=${release.status} elapsedMs=${release.elapsedMs.toFixed(1)}; last: ${backlogText(release.last)}`,
+  );
 }
 
 function bytesText(bytes: number): string {

@@ -63,7 +63,7 @@ describe('ServerProcess logger safety', () => {
       extensions: [{ name: 'echo', register: echoRegistration }],
       logger: throwingLogger(),
     });
-    await tick();
+    await harness.ready;
 
     expect(
       received(harness.messages).filter((message) => message.type === 'ready'),

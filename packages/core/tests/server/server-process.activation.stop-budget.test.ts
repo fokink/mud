@@ -89,15 +89,9 @@ function registerLate(registrar: ExtensionRegistrar): void {
 }
 
 /**
- * Stops the start one microtask after the skipped-extension warning, which
- * `run()` writes after its final `released` check, in the synchronous segment
- * that returns. The two "as the start returns" tests catch a stop that leaves
- * `release` to its close flow only while that holds: `startAndServe` then
- * checks `released` in the microtask right after the stop, and the close flow
- * calls `release` one `await` later, in `drainAndClose`. One more `await`
- * between the warning and that check lets the close flow release first, and
- * both tests pass without the same-turn release. The "in its own turn" tests
- * do not depend on this timing.
+ * The skipped-extension warning is in the last synchronous part of `run()`.
+ * Stopping in the next microtask lands after execution is attached to the
+ * resources but before `startAndServe` can install the runner or send `ready`.
  */
 function stopAsTheStartReturns(stop: (portal: IpcChannel) => void) {
   return activationHarness({

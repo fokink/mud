@@ -12,7 +12,12 @@ import type { StorageBackend } from '../../src/storage/types.ts';
 import { createInMemoryChannelPair } from '../fixtures/in-memory-channel.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { runServerProcessWithTestOptions } from './run-server-process.ts';
-import { parseLine, received } from './server-process.ts';
+import {
+  isGranted,
+  parseLine,
+  received,
+  TEST_GRANT,
+} from './server-process.ts';
 
 export interface ActivationHarnessOptions extends Pick<
   ServerProcessOptions,
@@ -105,6 +110,17 @@ export function hello(h: ReturnType<typeof activationHarness>): void {
 
 export function activate(h: ReturnType<typeof activationHarness>): void {
   h.portal.send({ type: 'activate' });
+}
+
+/** A manually activated in-memory Server must confirm permission before delivery. */
+export function grant(h: ReturnType<typeof activationHarness>): void {
+  if (received(h.messages).at(-1)?.type !== 'ready') {
+    throw new Error('Cannot grant before local readiness');
+  }
+  h.portal.send(TEST_GRANT);
+  if (!isGranted(received(h.messages).at(-1))) {
+    throw new Error('Server did not acknowledge the grant');
+  }
 }
 
 export function types(h: ReturnType<typeof activationHarness>): string[] {
