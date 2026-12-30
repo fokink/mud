@@ -42,7 +42,11 @@ describe('IpcExecutor handshake', () => {
     expect(
       h.logs().filter((line) => line.msg === 'duplicate ready ignored'),
     ).toHaveLength(1);
-    server.send({ type: 'granted', generation: 1 });
+    const grant = messagesOf(server).find(
+      (message) => message.type === 'grant',
+    );
+    if (grant === undefined) throw new Error('expected a grant');
+    server.send({ type: 'granted', generation: grant.generation });
     await startPromise;
     await flushMicrotasks();
     expect(requestIds(server)).toEqual(['req-1']);

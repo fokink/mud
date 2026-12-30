@@ -8,6 +8,7 @@ import { shouldRemoveDataDir } from '../cleanup.ts';
 import type { PortalStopSummary } from '../cleanup.ts';
 import { integerText, write, writeError } from '../support.ts';
 import type { PortalHandle } from '../support.ts';
+import { healthProbe, startBacklogSampling } from './backlog.ts';
 import {
   collectResults,
   planGenerators,
@@ -24,6 +25,7 @@ import {
   aggregateResults,
   buildSummary,
   printAggregate,
+  printBacklog,
   printPerGenerator,
   printResources,
   printServerStats,
@@ -33,6 +35,7 @@ import { readServerStatsFile } from './server-stats.ts';
 import type { ServerStatsRead } from './server-stats.ts';
 import {
   effectiveThinkMs,
+  measurementWindow,
   mixText,
   readMainConfig,
   serverStatsLabel,
@@ -50,7 +53,7 @@ import type { MainConfig } from './support.ts';
  *
  * This file only wires the phases together and prints the run header/summary;
  * process and generator lifecycle live in `orchestrator.ts`, aggregation and
- * formatting in `report.ts`, sampling in `resources.ts`.
+ * formatting in `report.ts`, sampling in `resources.ts` and `backlog.ts`.
  */
 
 interface Directories {
@@ -150,6 +153,7 @@ async function main(): Promise<void> {
   let portal: PortalHandle | undefined;
   let dirs: Directories | undefined;
   let sampler: ResourceSampler | undefined;
+  let finishBacklog: ReturnType<typeof startBacklogSampling> | undefined;
   let serverStatsFile: string | undefined;
   let serverStats: ServerStatsRead | undefined;
   const generators: GeneratorHandle[] = [];
@@ -206,7 +210,14 @@ async function main(): Promise<void> {
     write(
       `setup: all generators ready after ${((Date.now() - setupStartedMs) / 1000).toFixed(2)} s; releasing measurement barrier`,
     );
-    await sendGo(generators);
+    const startMs = await sendGo(generators);
+    if (portal?.controlUrl !== undefined) {
+      const { warmupSec, durationSec } = config.shared;
+      finishBacklog = startBacklogSampling(
+        measurementWindow(startMs, warmupSec, durationSec),
+        healthProbe(portal.controlUrl),
+      );
+    }
 
     const results = await collectResults(generators, config.shared);
     printPerGenerator(results);
@@ -214,10 +225,10 @@ async function main(): Promise<void> {
     printAggregate(aggregate, config);
     summary = buildSummary(aggregate, config);
   } finally {
-    // Stop sampling before teardown: the report is about the measured run, not
-    // the exit path.
+    // Keep release polling out of the existing resource measurement.
     const resources = sampler?.stop();
     await stopGenerators(generators);
+    const backlog = await finishBacklog?.();
     const portalStop = await stopPortal(
       portal,
       config.shared.externalUrl !== undefined,
@@ -229,6 +240,9 @@ async function main(): Promise<void> {
     }
     if (dirs !== undefined) {
       cleanupDirectories(dirs, portalStop, config.keep);
+    }
+    if (backlog !== undefined || config.shared.externalUrl !== undefined) {
+      printBacklog(backlog);
     }
     if (resources !== undefined) {
       printResources(resources);

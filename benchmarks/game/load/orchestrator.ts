@@ -68,17 +68,13 @@ export type LoadPortalOptions =
 export function loadPortalExtraEnv(
   options: LoadPortalOptions,
 ): Readonly<Record<string, string>> {
-  if (!options.serverStats) {
-    return {
-      GAME_SLICE_SERVER_ENTRY: '',
-      BENCH_SERVER_STATS: '',
-      BENCH_SENDER_SESSIONS: '',
-    };
-  }
   return {
-    GAME_SLICE_SERVER_ENTRY: BENCH_SERVER_ENTRY,
-    BENCH_SERVER_STATS: options.serverStatsFile,
-    BENCH_SENDER_SESSIONS: options.senderSessions.join(','),
+    GAME_SLICE_CONTROL: 'health',
+    GAME_SLICE_SERVER_ENTRY: options.serverStats ? BENCH_SERVER_ENTRY : '',
+    BENCH_SERVER_STATS: options.serverStats ? options.serverStatsFile : '',
+    BENCH_SENDER_SESSIONS: options.serverStats
+      ? options.senderSessions.join(',')
+      : '',
   };
 }
 

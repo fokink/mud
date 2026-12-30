@@ -66,7 +66,9 @@
 - say 的序号仅在成功后推进，失败重试复用序号；按 sender / 房间 epoch 统计缺口与重复，另计接收者换房、过期 epoch。事件延迟由同机 `Date.now()` 对齐，分辨率为毫秒。
 - 延迟直方图分位数取桶上界，min / max 单独精确记录；60 s 以上的溢出桶没有上界，落在其中的分位数只标下界（`>60000.0`）；无样本时不记零延迟，延迟显示 `no samples`，room.say 窗口表的空窗显示 `n/a`；ops/s 的分母为各生成器测量窗口的并集；`deliveries/say` 以成功 say 为分母，超时但已提交时可能大于 1。
 - `room.say` 另按发送时间分入测量起点对齐的 5 分钟窗口，使用半开测量区间；JSON 仅保存有样本窗口，报告补齐中间空窗。
-- Linux 下采样 Portal / Server 的 RSS 与 fd；可用 `LOAD_RESOURCE_JSONL` 输出采样，文件在运行开始时截断，进程退出或读取失败时指标可缺失。
+- 自建 Portal 无论是否启用 `LOAD_SERVER_STATS`，都通过只读回环端点[采样](game/load/backlog.ts) `health().eventBacklog`。`measurement` 只覆盖 go 屏障对齐的测量窗口；每 100 ms 尝试一次，前一次未结束则跳过该轮，单次最多 500 ms。`samples` / `failures` 分别是有效样本和失败次数，无有效样本显示 `unavailable`。`sampled peaks` 分列非空连接队列数 `connections`、事件帧数 `frames` 与编码字节数 `bytes` 的观测最大值，后两项含 Session 队列和在写帧。快照可能漏掉两次采样之间的峰值，观测为零不代表从未积压。
+- `after generators` 在生成器退出、Portal 停止前重新轮询，最长 2 s。`status=zero` 表示同一快照中上述三项均归零，`timeout` 表示有样本但未观察到归零，`unavailable` 表示全程无有效样本。`elapsedMs` 仅计这段轮询，不含生成器停止发送后等待事件到达和登出的时间；`last` 为最后一次有效余量。两段都另列最后一次采样时 Portal 启动以来因事件积压断开的累计连接数 `backlogDisconnects`，它不参与归零判断。
+- Linux 下采样 Portal / Server 的 RSS 与 fd，包含 Portal 回环监听和采样连接的开销。可用 `LOAD_RESOURCE_JSONL` 输出资源采样，文件在运行开始时截断，进程退出或读取失败时指标可缺失。
 - 默认启用[计数 Server](game/load/server-stats.ts)。IPC 统计包含握手和许可等控制消息，字节数按 JSON 序列化估算，不是 Bun IPC 实际传输量。sender 请求耗时只统计成功请求，失败另计次数。统计范围含 setup、login、logout；性能比较须使用相同 `LOAD_SERVER_STATS` 配置，崩溃或重启时统计可能缺失或只含最后一个 Server。
 
 | 配置组            | 环境变量                                                                                                                   |
@@ -78,7 +80,7 @@
 
 完整配置见 [`game/load/support.ts`](game/load/support.ts)。单发送者扇出使用 `LOAD_SENDERS=1` 并让 listener 与 sender 同房；生成器也可能先饱和，可调整 `LOAD_GENERATORS`。
 
-`LOAD_URL` 复用外部 Portal 时不启动或清理其进程，不提供 PID 采样或精确 IPC / Handler 统计；并发运行不得共用数据库。负载超时、队列满与事件缺口只报告，装配、连接或清理失败才非零退出。
+`LOAD_URL` 复用外部 Portal 时不启动或清理其进程，不提供 PID 采样或精确 IPC / Handler 统计；WebSocket 地址不包含控制端点，积压观测显示 `skipped`。并发运行不得共用数据库。负载超时、队列满、事件缺口和积压采样失败只报告，装配、连接或清理失败才非零退出。
 
 存储比较时将 `LOAD_DATA_DIR` 指向目标文件系统，不能把临时目录结果直接当作真实磁盘表现：
 

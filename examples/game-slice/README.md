@@ -21,16 +21,19 @@ GAME_SLICE_URL=ws://127.0.0.1:9090/ bun run examples/game-slice/src/demo.ts
 
 演示每次以带随机后缀的新玩家（`alice-<后缀>`、`bob-<后缀>`）登录，从 `square` 出发，因此可在同一数据上重复运行。前提是 `market` 地面上有 `bread`：[演示](src/demo.ts)拾取后会放回，中途失败时也会尝试放回。若 `bread` 被其他玩家持有，或演示在拾取与放回之间被强制终止或断线，按下文重置数据。
 
-| 配置                      | 用途                                                              |
-| ------------------------- | ----------------------------------------------------------------- |
-| `PORTAL_PORT`             | WebSocket 端口，默认 8080，0 为随机端口；监听地址打印到 stdout    |
-| `GAME_SLICE_URL`          | 客户端 / demo 的完整连接地址，优先于端口配置                      |
-| `PLAYER_NAME` / `--name`  | 客户端玩家名                                                      |
-| `GAME_SLICE_DATA_DIR`     | 数据目录，默认 `examples/game-slice/data`，数据库为 `game.sqlite` |
-| `GAME_SLICE_SERVER_ENTRY` | 初始与替换 Server 共用的入口文件                                  |
-| `GAME_SLICE_CONTROL=1`    | 启用回环地址、随机端口的切换控制端点，默认关闭                    |
+| 配置                        | 用途                                                              |
+| --------------------------- | ----------------------------------------------------------------- |
+| `PORTAL_PORT`               | WebSocket 端口，默认 8080，0 为随机端口；监听地址打印到 stdout    |
+| `GAME_SLICE_URL`            | 客户端 / demo 的完整连接地址，优先于端口配置                      |
+| `PLAYER_NAME` / `--name`    | 客户端玩家名                                                      |
+| `GAME_SLICE_DATA_DIR`       | 数据目录，默认 `examples/game-slice/data`，数据库为 `game.sqlite` |
+| `GAME_SLICE_SERVER_ENTRY`   | 初始与替换 Server 共用的入口文件                                  |
+| `GAME_SLICE_CONTROL=health` | 仅启用回环地址、随机端口的只读健康查询，默认关闭                  |
+| `GAME_SLICE_CONTROL=1`      | 在同一控制端口启用健康查询与版本切换                              |
 
 Portal 只监听 `127.0.0.1`；`Ctrl+C` 或 `SIGTERM` 停止 Portal。Server 自动创建数据目录、表与缺失种子，不覆盖已有行；重置数据前停止 Portal，再删除数据目录。
+
+设置 `GAME_SLICE_CONTROL=health` 时，Portal 打印 `http://127.0.0.1:<port>/health`。`GET /health` 返回 `{eventBacklog: {connections, frames, bytes, backlogDisconnects}}`，仅包含[连接层事件积压快照](../../docs/INTEGRATION.md#健康快照与部署)，不触发业务请求或版本切换。此模式下 `/switch` 返回 404。
 
 ## 客户端命令
 
@@ -58,7 +61,7 @@ Handler 注册、返回值、参数限制、业务错误与事件 payload 见 [`
 
 这里演练的是[业务版本切换](../../docs/INTEGRATION.md#业务版本切换)。Portal 和 IPC 协议不变；两个 Server 版本共用 schema 与种子。Server 从 argv 读取 `v1` 或 `v2`，缺省 `v1`。`v2` 的 `room.say` 文本带 `[v2] ` 前缀。
 
-启用控制端点后，Portal 打印 `http://127.0.0.1:<port>/switch`；`POST /switch` 接受 `{"version":"v1"}` 或 `{"version":"v2"}`，并发切换返回 409，成功返回 `{ok: true, durationMs, fromPid?, toPid?}`，失败返回 500 与 `error`。
+设置 `GAME_SLICE_CONTROL=1` 时，Portal 打印 `http://127.0.0.1:<port>/switch`，同端口仍支持 `GET /health`。`POST /switch` 接受 `{"version":"v1"}` 或 `{"version":"v2"}`，并发切换返回 409，成功返回 `{ok: true, durationMs, fromPid?, toPid?}`，失败返回 500 与 `error`。
 
 ```sh
 bun run examples/game-slice/hot-switch.ts

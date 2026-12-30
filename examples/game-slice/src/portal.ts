@@ -17,16 +17,17 @@ import { serverPidOf } from './portal-log.ts';
  * the Server, which owns all storage writes. `PORTAL_PORT=0` asks the OS for a
  * port; the actual address is printed so tests and the demo can parse it.
  *
- * With `GAME_SLICE_CONTROL=1`, a second loopback-only HTTP listener exposes
- * `POST /switch` for the hot-switch drill. It is off by default so a Portal
- * reused by another run cannot be switched by any local process; it is not
- * part of the framework and cannot reach beyond 127.0.0.1. The control port is
- * OS-assigned so parallel runs cannot collide.
+ * The optional loopback-only control listener exposes `GET /health`. Only
+ * `GAME_SLICE_CONTROL=1` also enables `POST /switch`: the load benchmark can
+ * observe the Portal without giving local processes permission to switch it.
+ * The control port is OS-assigned so parallel runs cannot collide.
  */
 const DEFAULT_PORTAL_PORT = 8080;
 /** The Server a fresh Portal starts; a switch replaces it. */
 const INITIAL_VERSION: GameVersion = 'v1';
-const CONTROL_ENABLED = process.env.GAME_SLICE_CONTROL === '1';
+const SWITCH_ENABLED = process.env.GAME_SLICE_CONTROL === '1';
+const CONTROL_ENABLED =
+  SWITCH_ENABLED || process.env.GAME_SLICE_CONTROL === 'health';
 const SHUTDOWN_SIGNALS = ['SIGINT', 'SIGTERM'] as const;
 const SERVER_ENTRY_OVERRIDE = process.env.GAME_SLICE_SERVER_ENTRY?.trim();
 const SERVER_ENTRY =
@@ -149,7 +150,16 @@ async function main(): Promise<void> {
         port: 0,
         async fetch(request) {
           const path = new URL(request.url).pathname;
-          if (path !== '/switch') {
+          if (path === '/health') {
+            if (request.method !== 'GET') {
+              return new Response('method not allowed', {
+                status: 405,
+                headers: { allow: 'GET' },
+              });
+            }
+            return json(200, { eventBacklog: layer.health().eventBacklog });
+          }
+          if (!SWITCH_ENABLED || path !== '/switch') {
             return json(404, { ok: false, error: 'not found' });
           }
           if (request.method !== 'POST') {
@@ -262,7 +272,8 @@ async function main(): Promise<void> {
     }
     write(`portal: listening on ws://127.0.0.1:${boundPort}/`);
     if (control !== undefined && typeof control.port === 'number') {
-      write(`portal: control on http://127.0.0.1:${control.port}/switch`);
+      const path = SWITCH_ENABLED ? '/switch' : '/health';
+      write(`portal: control on http://127.0.0.1:${control.port}${path}`);
     }
   } catch (error) {
     if (control !== undefined) {
