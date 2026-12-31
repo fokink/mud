@@ -181,9 +181,20 @@ type CheckProgress = {
   elapsedMs: number;
 };
 
+type ProgressSink = (progress: CheckProgress) => void;
+
+const progressClock = {
+  now: () => performance.now(),
+  schedule(report: () => void, delayMs: number) {
+    const timer = setTimeout(report, delayMs);
+    return () => clearTimeout(timer);
+  },
+};
+
 async function checkPackage(
   root: string,
-  onProgress?: (progress: CheckProgress) => void,
+  onProgress?: ProgressSink,
+  clock = progressClock,
 ): Promise<void> {
   const manifest: Record<string, unknown> = await Bun.file(
     join(root, 'package.json'),
@@ -240,15 +251,18 @@ async function checkPackage(
   let currentFile = files.values().next().value ?? 'package.json';
   let stage: CheckStage = 'creation';
   let completed = 0;
-  const startedAt = performance.now();
-  const progressTimer = onProgress
-    ? setTimeout(() => {
+  const startedAt = clock.now();
+  let reported = false;
+  const cancelProgress = onProgress
+    ? clock.schedule(() => {
+        if (reported) return;
+        reported = true;
         onProgress({
           file: currentFile,
           stage,
           completed,
           total: files.size,
-          elapsedMs: Math.round(performance.now() - startedAt),
+          elapsedMs: Math.round(clock.now() - startedAt),
         });
       }, 4500)
     : undefined;
@@ -284,13 +298,15 @@ async function checkPackage(
     }
     stage = 'close';
   } finally {
-    if (progressTimer !== undefined) clearTimeout(progressTimer);
+    cancelProgress?.();
   }
 }
 
 async function checkFixture(
   files: Record<string, string>,
   fields: Record<string, unknown> = {},
+  onProgress?: ProgressSink,
+  clock = progressClock,
 ) {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'core-boundary-')));
   const root = join(temp, 'core');
@@ -309,7 +325,7 @@ async function checkFixture(
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), text);
     }
-    await checkPackage(root);
+    await checkPackage(root, onProgress, clock);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -325,6 +341,46 @@ describe('core package boundary (INV-015, INV-016)', () => {
       );
     });
   }, 15_000);
+
+  test('reports the current scan once at 4500ms even if the timer fires again', async () => {
+    const reports: CheckProgress[] = [];
+    let now = 100;
+    await checkFixture({}, {}, (progress) => reports.push(progress), {
+      now: () => now,
+      schedule(report, delayMs) {
+        expect(delayMs).toBe(4500);
+        now += delayMs;
+        report();
+        now += delayMs;
+        report();
+        return () => {};
+      },
+    });
+    expect(reports).toEqual([
+      {
+        file: 'src/index.ts',
+        stage: 'creation',
+        completed: 0,
+        total: 1,
+        elapsedMs: 4500,
+      },
+    ]);
+  });
+
+  test('clears the pending timer without reporting when the scan finishes early', async () => {
+    const reports: CheckProgress[] = [];
+    let cleared = false;
+    await checkFixture({}, {}, (progress) => reports.push(progress), {
+      now: () => 0,
+      schedule() {
+        return () => {
+          cleared = true;
+        };
+      },
+    });
+    expect(cleared).toBe(true);
+    expect(reports).toEqual([]);
+  });
 
   test('rejects a backend re-export behind a local barrel', async () => {
     const error = await rejectionOf(
