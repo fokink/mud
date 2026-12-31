@@ -137,7 +137,11 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 
 ## 错误码语义
 
-失败响应的 `error.code` 取框架码或显式 `BusinessError` 的非空业务码，`message` 不是稳定契约。驱动、运行时异常上偶然的 `code` 和空业务码均映射为 `INTERNAL_ERROR`。框架码按 [WIRE_CODES / describeFailure](../packages/core/src/shared/wire-codes.ts) 的显式集合判定，不看前缀。`failureLogLevel` 对业务码、`AUTH_REQUIRED`、`FORBIDDEN` 取 warn，对其余框架失败取 error；具体拒绝或写出点可另记诊断。见 [matches the wire code snapshot / passes a non-empty BusinessError / degrades an ordinary Error](../packages/core/tests/shared/wire-codes.test.ts)。
+失败响应的 `error.code` 取框架码或显式 `BusinessError` 的非空业务码，`message` 不是稳定契约。驱动、运行时异常上偶然的 `code` 和空业务码均映射为 `INTERNAL_ERROR`。
+
+[WIRE_CODES](../packages/core/src/shared/wire-codes.ts) 列出的**精确值**由框架保留，不保留整个 `FRAMEWORK_` 前缀。扩展不得用 `BusinessError` 复用保留码，也不得自行抛出 `ServerBusyError` 等框架异常来表示业务失败。`describeFailure` 仍透传非空业务码，不校验冲突；若扩展违反约定，接收方仅凭错误码无法区分业务异常和框架拒绝。
+
+`failureLogLevel` 对业务码、`AUTH_REQUIRED`、`FORBIDDEN` 取 warn，对其余框架失败取 error；具体拒绝或写出点可另记诊断。见 [matches the wire code snapshot / passes a non-empty BusinessError / degrades an ordinary Error](../packages/core/tests/shared/wire-codes.test.ts)。
 
 | 码                           | 含义                                     | 对应路径与用例                                                                                                                                                                                     |
 | ---------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -154,7 +158,7 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 | `AUTH_REQUIRED`              | Handler 要求 Session，入口未携带         | [Dispatcher.dispatch](../packages/core/src/server/dispatcher.ts) · [a default handler requires a session](../packages/core/tests/server/dispatcher.access.test.ts)                                 |
 | `FORBIDDEN`                  | `authorize` 返回 `false`                 | [decideAccess](../packages/core/src/server/dispatcher.ts) · [a false decision refuses](../packages/core/tests/server/dispatcher.authorize.test.ts)                                                 |
 
-`FRAMEWORK_SERVER_BUSY` 表示这次投递未获 Server 准入，不证明此前的投递没有提交。它是普通失败 `result`，回显 `requestId`、`attemptId` 和可选的 `requestSessionId`，不带绑定变更或事件。Portal 按[通道、尝试与时限](#请求尝试凭据)匹配后结算失败，不因繁忙重试或淘汰该代。见 [accepts a server capacity refusal](../packages/core/tests/ipc/protocol.result.test.ts)。
+Server 准入检查返回的 `FRAMEWORK_SERVER_BUSY` 表示这次投递未获准入，不证明此前的投递没有提交。它是普通失败 `result`，回显 `requestId`、`attemptId` 和可选的 `requestSessionId`，不带绑定变更或事件。Portal 按[通道、尝试与时限](#请求尝试凭据)匹配后结算失败，不因繁忙重试或淘汰该代。见 [accepts a server capacity refusal](../packages/core/tests/ipc/protocol.result.test.ts)。
 
 Server 只对获准请求按 method、入口 Session、`authorize` 的顺序检查，然后才申请事务。授权抛错（包括 `BusinessError`）或返回非布尔值映射为 `INTERNAL_ERROR`；超时或取消已胜出时不采纳迟到决定。见 [a truthy non-boolean / a policy throwing / an accepted cancel wins](../packages/core/tests/server/dispatcher.authorize.test.ts)。
 

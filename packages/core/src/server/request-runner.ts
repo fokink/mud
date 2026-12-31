@@ -124,20 +124,18 @@ export class RequestRunner {
     } else {
       attempts.set(message.attemptId, entry);
     }
-    void this.executeRequest(entry, admission)
-      .catch((error: unknown) => {
-        // `executeRequest` is written not to throw; this keeps one unexpected
-        // throw from becoming an unhandled rejection in the IPC callback.
-        this.deps.logger.error(
-          {
-            ...this.requestFields(message),
-            code: INTERNAL_ERROR,
-            reason: messageOf(error),
-          },
-          'request execution failed unexpectedly',
-        );
-      })
-      .finally(() => admission.release());
+    void this.executeRequest(entry, admission).catch((error: unknown) => {
+      // `executeRequest` is written not to throw; this keeps one unexpected
+      // throw from becoming an unhandled rejection in the IPC callback.
+      this.deps.logger.error(
+        {
+          ...this.requestFields(message),
+          code: INTERNAL_ERROR,
+          reason: messageOf(error),
+        },
+        'request execution failed unexpectedly',
+      );
+    });
   }
 
   /** Cancels an in-flight request; no-op for unknown or finished ids. */
@@ -242,63 +240,73 @@ export class RequestRunner {
     entry: PendingRequest,
     admission: Admission,
   ): Promise<void> {
-    const { message } = entry;
-    let startedAt: number;
-    let outcome: ExecutorOutcome;
     try {
-      // One microtask of grace: a cancel queued in the same batch as its
-      // request (in-memory delivery, or the channel's buffered flush at
-      // registration) lands here and saves the handler from running at all.
-      // Over real IPC each message is its own event-loop turn, so a cancel
-      // usually arrives after `started` — that window is the only cancel that
-      // can actually stop work (JS cannot preempt a running handler),
-      // and widening it would delay every request on the hot path.
-      await Promise.resolve();
-      const beforeStart = entry.cancelledCode;
-      if (beforeStart !== undefined) {
-        this.deps.logger.info(
-          {
-            ...this.requestFields(message),
-            code: beforeStart,
-            reason: 'cancelled before the handler started',
-          },
-          'cancelled request skipped',
+      const { message } = entry;
+      let startedAt: number;
+      let outcome: ExecutorOutcome;
+      try {
+        // One microtask of grace: a cancel queued in the same batch as its
+        // request (in-memory delivery, or the channel's buffered flush at
+        // registration) lands here and saves the handler from running at all.
+        // Over real IPC each message is its own event-loop turn, so a cancel
+        // usually arrives after `started` — that window is the only cancel that
+        // can actually stop work (JS cannot preempt a running handler),
+        // and widening it would delay every request on the hot path.
+        await Promise.resolve();
+        const beforeStart = entry.cancelledCode;
+        if (beforeStart !== undefined) {
+          this.deps.logger.info(
+            {
+              ...this.requestFields(message),
+              code: beforeStart,
+              reason: 'cancelled before the handler started',
+            },
+            'cancelled request skipped',
+          );
+          return;
+        }
+        entry.started = true;
+        startedAt = performance.now();
+        outcome = await requestOutcome(
+          this.deps.dispatcher,
+          message,
+          admission,
         );
-        return;
+        if (entry.cancelledCode !== undefined) {
+          // An accepted cancel is the only terminal state this request may have,
+          // whatever the outcome says. Portal settled the id when it sent the
+          // cancel, so a result now would be a late answer nobody can match, and
+          // its events would announce a request Portal reported as cancelled. A
+          // COMMIT that already started may still have committed (the dispatcher
+          // logs it as `CANCEL_LOST_TO_COMMIT`), so suppressing the outcome is not
+          // proof that nothing was written.
+          this.deps.logger.warn(
+            {
+              ...this.requestFields(message),
+              code: entry.cancelledCode,
+              durationMs: elapsedMs(startedAt),
+              reason: 'result suppressed after cancel',
+            },
+            'cancelled request finished; result not sent',
+          );
+          return;
+        }
+      } finally {
+        // Result delivery can synchronously admit another request with this id.
+        this.retire(entry);
       }
-      entry.started = true;
-      startedAt = performance.now();
-      outcome = await requestOutcome(this.deps.dispatcher, message, admission);
-      if (entry.cancelledCode !== undefined) {
-        // An accepted cancel is the only terminal state this request may have,
-        // whatever the outcome says. Portal settled the id when it sent the
-        // cancel, so a result now would be a late answer nobody can match, and
-        // its events would announce a request Portal reported as cancelled. A
-        // COMMIT that already started may still have committed (the dispatcher
-        // logs it as `CANCEL_LOST_TO_COMMIT`), so suppressing the outcome is not
-        // proof that nothing was written.
-        this.deps.logger.warn(
-          {
-            ...this.requestFields(message),
-            code: entry.cancelledCode,
-            durationMs: elapsedMs(startedAt),
-            reason: 'result suppressed after cancel',
-          },
-          'cancelled request finished; result not sent',
-        );
-        return;
-      }
+      report(
+        this.deps,
+        message,
+        this.requestFields(message),
+        outcome,
+        elapsedMs(startedAt),
+      );
     } finally {
-      this.retire(entry);
+      // Hold through synchronous send re-entry, but not until a later promise
+      // reaction: the caller awaiting the result can resume before then.
+      admission.release();
     }
-    // Result delivery can synchronously admit another request with this id.
-    report(
-      this.deps,
-      message,
-      this.requestFields(message),
-      outcome,
-      elapsedMs(startedAt),
-    );
   }
 }
 

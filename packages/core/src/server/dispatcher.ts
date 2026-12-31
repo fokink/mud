@@ -169,9 +169,10 @@ export class Dispatcher {
     assertClientRequestId(meta.clientRequestId);
     const entry = admission ?? this.admitRequest(name, meta);
     if ('code' in entry) throw new ServerBusyError(entry.message);
-    const requestId = entry.id;
-    const key = dispatchKey(requestId, meta.attemptId);
+    let key: string | undefined;
     try {
+      const requestId = entry.id;
+      key = dispatchKey(requestId, meta.attemptId);
       const registered = this.handlers.get(name);
       const identity = {
         requestId,
@@ -259,7 +260,9 @@ export class Dispatcher {
       return outcome;
     } finally {
       // A new local attempt may already have reused this key.
-      if (this.inFlight.get(key) === entry) this.inFlight.delete(key);
+      if (key !== undefined && this.inFlight.get(key) === entry) {
+        this.inFlight.delete(key);
+      }
       if (admission === undefined) entry.release();
     }
   }

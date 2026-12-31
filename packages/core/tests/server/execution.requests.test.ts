@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   advanceTimersByTime,
+  rejectionOf,
   withFakeTimers,
 } from 'mud-framework-test-support';
 
@@ -46,6 +47,27 @@ describe('Server request admission', () => {
     expect((await Promise.all(batch)).every((outcome) => outcome.ok)).toBe(
       true,
     );
+  });
+
+  test('direct dispatch releases its slot when the attemptId getter throws', async () => {
+    const { dispatcher } = quietDispatcher({
+      backend: new CountingBackend(),
+      timeoutMs: 1000,
+      maxPendingRequests: 1,
+    });
+    dispatcher.register('echo', async () => 'ok', { access: 'public' });
+    const failure = new Error('attempt unavailable');
+    const error = await rejectionOf(
+      dispatcher.dispatch('echo', null, {
+        get attemptId(): number {
+          throw failure;
+        },
+      }),
+    );
+    expect(error).toBe(failure);
+    expect(await dispatcher.dispatch('echo', null, { attemptId: 1 })).toEqual({
+      result: 'ok',
+    });
   });
 
   test('a driver rejection does not release a still-running callback', async () => {

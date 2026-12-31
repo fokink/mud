@@ -27,6 +27,47 @@ if ((process.env.CI === 'true' || process.env.CI === '1') && !url) {
   throw new Error('MUD_TEST_POSTGRES_URL is required in CI');
 }
 
+test('SQLite releases the only Server slot before the next serial await resumes', async () => {
+  const h = activationHarness({
+    maxPendingRequests: 1,
+    createBackend: async () => SqliteBackend.open(),
+    extensions: [
+      {
+        name: 'reader',
+        register(registrar) {
+          registrar.register('echo', async (_ctx, payload) => payload);
+        },
+      },
+    ],
+  });
+  const executor = new IpcExecutor({
+    spawn: () => linkedServer(h.portal),
+    logger: silentLogger(),
+    maxPending: 1,
+    timeoutMs: 1000,
+  });
+  try {
+    await executor.start(() => {});
+    const ids = ['first', 'second', 'third', 'fourth'];
+    const outcomes = [];
+    for (const requestId of ids) {
+      outcomes.push(
+        await executor.execute({
+          requestId,
+          connectionId: 'c',
+          sessionId: 's',
+          method: 'echo',
+          payload: requestId,
+        }),
+      );
+    }
+    expect(outcomes).toEqual(ids.map((result) => ({ ok: true, result })));
+  } finally {
+    await executor.close();
+    await h.done;
+  }
+});
+
 // The same connection sees the temporary table during setup, the transaction
 // under test and the final read. Neither database needs persistent test schema.
 for (const database of ['SQLite', 'PostgreSQL'] as const) {
