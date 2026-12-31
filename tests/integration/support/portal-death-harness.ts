@@ -11,8 +11,8 @@ import {
   parseJsonLine,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
-import type { TempDatabase } from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
+import type { TempDatabase } from '@fokink/mud-test-support';
 
 import { waitForProcessExits } from './process-exit.ts';
 

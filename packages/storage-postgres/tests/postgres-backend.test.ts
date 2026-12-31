@@ -11,7 +11,7 @@ import {
   rejectionOf,
   storageBackendContract,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { PostgresBackend } from '../src/index.ts';
 import type {

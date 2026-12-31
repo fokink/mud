@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import { sleep, withDeadline } from '@fokink/mud-test-support';
 
 import {
   GameClient,

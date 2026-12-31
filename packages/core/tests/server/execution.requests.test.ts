@@ -4,7 +4,7 @@ import {
   advanceTimersByTime,
   rejectionOf,
   withFakeTimers,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { requestOutcome } from '../../src/server/request-runner.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';

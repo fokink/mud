@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Buffer } from 'node:buffer';
 
-import { withDeadline, parseFrame } from 'mud-framework-test-support';
+import { withDeadline, parseFrame } from '@fokink/mud-test-support';
 
 import { deliverServerEvent } from '../../src/portal/connection-events.ts';
 import { BACKLOG_CLOSED_REASON } from '../../src/portal/connection-state.ts';

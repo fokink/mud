@@ -3,7 +3,7 @@ import net from 'node:net';
 
 import { createJsonLogger } from '@fokink/mud-core';
 import type { TransportConnection, TransportHandlers } from '@fokink/mud-core';
-import { parseJsonLine } from 'mud-framework-test-support';
+import { parseJsonLine } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../../src/ws-transport.ts';
 import type { WsTransportOptions } from '../../src/ws-transport.ts';

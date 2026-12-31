@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { isProcessAlive, withDeadline } from 'mud-framework-test-support';
+import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
 
 import { GameClient } from '../../examples/game-slice/src/client-lib.ts';
 import type { GameEvent } from '../../examples/game-slice/src/client-lib.ts';

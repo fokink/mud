@@ -1,4 +1,4 @@
-import { parseJsonLine } from 'mud-framework-test-support';
+import { parseJsonLine } from '@fokink/mud-test-support';
 import type { NoticeBatch } from '../../src/shared/events.ts';
 
 import type { SpawnedServer } from '../../src/ipc/spawn-port.ts';

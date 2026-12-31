@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 
-import { rejectionOf } from 'mud-framework-test-support';
+import { rejectionOf } from '@fokink/mud-test-support';
 
 import { ServerChannelClosedError } from '../../src/server/server-process.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';

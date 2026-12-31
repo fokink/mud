@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { withFakeTimers } from 'mud-framework-test-support';
+import { withFakeTimers } from '@fokink/mud-test-support';
 
 import { harness, lastFrame } from '../support/connection-layer.ts';
 import { registerSessionBinding } from '../support/dispatcher.ts';

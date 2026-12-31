@@ -16,6 +16,7 @@ semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]
 plan=$(mktemp)
 trap 'rm -f "$plan"' EXIT
 
+# Keep an explicit public allowlist: @fokink/mud-test-support shares the prefix but is private.
 resolve_package() {
   case "$1" in
     core|mud-core|@fokink/mud-core)

@@ -5,7 +5,7 @@ import {
   parseFrame,
   rejectionOf,
   silentLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';

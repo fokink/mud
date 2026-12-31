@@ -1,4 +1,4 @@
-import { parseFrame } from 'mud-framework-test-support';
+import { parseFrame } from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import type { Logger, LogLevel } from '../../src/logging/types.ts';

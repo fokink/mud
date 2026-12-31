@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { rejectionOf } from 'mud-framework-test-support';
+import { rejectionOf } from '@fokink/mud-test-support';
 
 import type { ExtensionRegistrar } from '../../src/index.ts';
 import { callbackCompletion } from '../support/dispatcher.ts';

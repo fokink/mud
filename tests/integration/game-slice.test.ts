@@ -7,7 +7,7 @@ import {
   tick,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import {
   CLOSE_WAIT_MS,

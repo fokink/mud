@@ -111,7 +111,7 @@
                 "message": "生产代码不得依赖 tests/ 下的用例、助手或夹具"
               },
               {
-                "regex": "^(bun:test|mud-framework-test-support)(/|$)|(^|/)test-support(/|$)",
+                "regex": "^(bun:test|@fokink/mud-test-support)(/|$)|(^|/)test-support(/|$)",
                 "message": "生产代码不得依赖 bun:test 或共享测试包"
               }
             ]

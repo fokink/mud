@@ -2,7 +2,7 @@ import { expect, spyOn, test } from 'bun:test';
 
 import { read } from '@fokink/mud-core';
 import type { ExecutorOutcome, WorkOutcome } from '@fokink/mud-core';
-import { recordingLogger } from 'mud-framework-test-support';
+import { recordingLogger } from '@fokink/mud-test-support';
 
 import { openVoteBackend } from '../../examples/vote/backend.ts';
 import { VOTE_WORK_LIMITS, voteExtension } from '../../examples/vote/vote.ts';

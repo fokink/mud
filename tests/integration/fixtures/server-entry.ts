@@ -1,6 +1,6 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 
-import { silentLogger } from 'mud-framework-test-support';
+import { silentLogger } from '@fokink/mud-test-support';
 
 import { runServerProcess } from '../../../packages/core/src/index.ts';
 import type {

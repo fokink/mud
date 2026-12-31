@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { nextTurn } from 'mud-framework-test-support';
+import { nextTurn } from '@fokink/mud-test-support';
 
 import { heldHandler } from '../support/dispatcher.ts';
 import { startRunner } from '../support/request-runner.ts';

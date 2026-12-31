@@ -1,6 +1,6 @@
 import { expect, vi } from 'bun:test';
 
-import { nextTurn, rejectionOf } from 'mud-framework-test-support';
+import { nextTurn, rejectionOf } from '@fokink/mud-test-support';
 
 import type { Portal } from './two-process-harness.ts';
 

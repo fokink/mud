@@ -5,7 +5,7 @@ import {
   rejectionOf,
   silentLogger,
   withFakeTimers,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { Dispatcher } from '../../src/server/dispatcher.ts';
 import type { DispatchResult } from '../../src/server/dispatcher.ts';

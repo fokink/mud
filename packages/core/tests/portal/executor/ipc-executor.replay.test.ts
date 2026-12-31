@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 
-import { advanceTimersByTime } from 'mud-framework-test-support';
+import { advanceTimersByTime } from '@fokink/mud-test-support';
 
 import {
   expectHandshake,

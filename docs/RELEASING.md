@@ -1,6 +1,6 @@
 # 发布到 npm
 
-四个公开包**独立维护版本**。一次发版可以只更新其中一个包。发布顺序为 `@fokink/mud-core`、`@fokink/mud-connector-ws`、`@fokink/mud-storage-sqlite`、`@fokink/mud-storage-postgres`，保证先发 core 再发依赖方。仓库根包和 `mud-framework-test-support` 保持私有。
+四个公开包**独立维护版本**。一次发版可以只更新其中一个包。发布顺序为 `@fokink/mud-core`、`@fokink/mud-connector-ws`、`@fokink/mud-storage-sqlite`、`@fokink/mud-storage-postgres`，保证先发 core 再发依赖方。仓库根包和 `@fokink/mud-test-support` 均为私有包（`private: true`），不发布到 npm。
 
 发布物是 TypeScript 源码，不构建，只支持 Bun 消费。Node.js 和 npm 只用于发布。`npm publish` 不会改写 `workspace:^`，而 `bun publish` 不支持 npm 的 OIDC 认证。因此 CI 先用 `bun pm pack` 将工作区依赖改写为 semver 范围，再用 `npm publish` 上传生成的 tarball。
 

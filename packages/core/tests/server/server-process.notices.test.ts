@@ -1,9 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import {
-  nextTurn,
-  rejectionOf,
-  silentLogger,
-} from 'mud-framework-test-support';
+import { nextTurn, rejectionOf, silentLogger } from '@fokink/mud-test-support';
 import { IpcExecutor } from '../../src/index.ts';
 import type { Extension, WorkSource } from '../../src/index.ts';
 import {

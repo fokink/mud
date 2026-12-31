@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn, rejectionOf } from 'mud-framework-test-support';
+import { nextTurn, rejectionOf } from '@fokink/mud-test-support';
 
 import type { DispatchResult } from '../../src/server/dispatcher.ts';
 import {

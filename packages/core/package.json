@@ -20,7 +20,7 @@
     "access": "public"
   },
   "devDependencies": {
-    "mud-framework-test-support": "workspace:*"
+    "@fokink/mud-test-support": "workspace:*"
   },
   "engines": {
     "bun": ">=1.4.5"

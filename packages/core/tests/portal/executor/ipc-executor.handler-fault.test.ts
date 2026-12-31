@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 
-import { parseJsonLine, advanceTimersByTime } from 'mud-framework-test-support';
+import { parseJsonLine, advanceTimersByTime } from '@fokink/mud-test-support';
 
 import { IpcChannelClosedError } from '../../../src/ipc/channel.ts';
 import { parseIpcMessage } from '../../../src/ipc/protocol.ts';

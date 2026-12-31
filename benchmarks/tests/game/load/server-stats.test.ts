@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { describe, expect, test } from 'bun:test';
-import { silentLogger } from 'mud-framework-test-support';
+import { silentLogger } from '@fokink/mud-test-support';
 
 import { createInMemoryChannelPair } from '../../../../packages/core/tests/fixtures/in-memory-channel.ts';
 import {

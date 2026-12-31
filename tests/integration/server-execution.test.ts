@@ -12,7 +12,7 @@ import {
   parseJsonLine,
   rejectionOf,
   silentLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { requestOutcome } from '../../packages/core/src/server/request-runner.ts';
 import { ServerStartup } from '../../packages/core/src/server/server-startup.ts';

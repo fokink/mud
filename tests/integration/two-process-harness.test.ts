@@ -10,7 +10,7 @@ import {
   rejectionOf,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import {
   call,

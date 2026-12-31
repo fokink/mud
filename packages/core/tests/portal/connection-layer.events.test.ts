@@ -6,7 +6,7 @@ import {
   advanceTimersByTime,
   parseFrame,
   withFakeTimers,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { EVENT_SEND_SLACK_MS } from '../../src/portal/connection-layer-options.ts';

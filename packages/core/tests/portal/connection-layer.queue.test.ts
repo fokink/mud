@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { isRecord, nextTurn, parseFrame } from 'mud-framework-test-support';
+import { isRecord, nextTurn, parseFrame } from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { MAX_REFUSALS_IN_FLIGHT } from '../../src/portal/connection-admission.ts';

@@ -6,7 +6,7 @@ import {
   runServerProcess,
 } from '@fokink/mud-core';
 import type { Extension, StorageBackend } from '@fokink/mud-core';
-import { parseJsonLine } from 'mud-framework-test-support';
+import { parseJsonLine } from '@fokink/mud-test-support';
 
 import { openWorkEntries, rows } from '../support/work-entries.ts';
 

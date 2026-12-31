@@ -23,7 +23,7 @@
     "@fokink/mud-core": "workspace:^"
   },
   "devDependencies": {
-    "mud-framework-test-support": "workspace:*"
+    "@fokink/mud-test-support": "workspace:*"
   },
   "engines": {
     "bun": ">=1.4.5"

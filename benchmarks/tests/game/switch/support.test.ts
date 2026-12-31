@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test, vi } from 'bun:test';
 
-import { rejectionOf, withDeadline } from 'mud-framework-test-support';
+import { rejectionOf, withDeadline } from '@fokink/mud-test-support';
 
 import {
   closeBudget,

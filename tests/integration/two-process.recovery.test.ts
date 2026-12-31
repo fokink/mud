@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'bun:test';
 
-import { openClient, tempDatabase } from 'mud-framework-test-support';
+import { openClient, tempDatabase } from '@fokink/mud-test-support';
 
 import { read } from '../../packages/core/src/index.ts';
 import { SqliteBackend } from '../../packages/storage-sqlite/src/index.ts';

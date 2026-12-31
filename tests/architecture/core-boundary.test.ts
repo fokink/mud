@@ -8,7 +8,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { rejectionOf } from 'mud-framework-test-support';
+import { rejectionOf } from '@fokink/mud-test-support';
 import * as ts from 'typescript/ast';
 import { API } from 'typescript/async';
 
@@ -24,7 +24,7 @@ function checkDependencies(manifest: Record<string, unknown>): void {
     for (const [name, version] of Object.entries(value)) {
       if (
         field !== 'devDependencies' ||
-        name !== 'mud-framework-test-support' ||
+        name !== '@fokink/mud-test-support' ||
         version !== 'workspace:*'
       ) {
         throw new Error(`package.json: unexpected ${field}.${name}`);
@@ -54,7 +54,7 @@ const testGlobals = new Set([
 ]);
 const testImports = new Set([
   'bun:test',
-  'mud-framework-test-support',
+  '@fokink/mud-test-support',
   'node:fs',
   'node:path',
 ]);
@@ -349,6 +349,7 @@ describe('core package boundary (INV-015, INV-016)', () => {
 
   test.each([
     ["import '@fokink/mud-connector-ws';", '@fokink/mud-connector-ws'],
+    ["import '@fokink/mud-test-support';", '@fokink/mud-test-support'],
     ["import type { Driver } from 'pg';", 'pg'],
     ["export * from 'node:sqlite';", 'node:sqlite'],
     ["import { createServer } from 'node:net';", 'node:net'],
@@ -405,7 +406,7 @@ describe('core package boundary (INV-015, INV-016)', () => {
       'tests/example.test.ts': `import 'bun:test';
         import '../src/index.ts';
         import './fixtures/fake.ts';`,
-      'tests/fixtures/fake.ts': `import 'mud-framework-test-support';
+      'tests/fixtures/fake.ts': `import '@fokink/mud-test-support';
         export const fake = { async start() {}, async stop() {} };`,
     });
   });
@@ -414,7 +415,7 @@ describe('core package boundary (INV-015, INV-016)', () => {
     ['dependencies', { '@fokink/mud-connector-ws': 'workspace:*' }],
     ['optionalDependencies', { '@fokink/mud-storage-sqlite': 'workspace:*' }],
     ['peerDependencies', { pg: '*' }],
-    ['devDependencies', { 'mud-framework-test-support': 'npm:ws' }],
+    ['devDependencies', { '@fokink/mud-test-support': 'npm:ws' }],
     ['bundledDependencies', ['@fokink/mud-storage-postgres']],
   ] as const)('rejects adapters declared in %s', async (field, value) => {
     const error = await rejectionOf(checkFixture({}, { [field]: value }));

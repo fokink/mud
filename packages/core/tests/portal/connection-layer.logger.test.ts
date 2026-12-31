@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { parseFrame, throwingLogger } from 'mud-framework-test-support';
+import { parseFrame, throwingLogger } from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import { FakeTransport } from '../fixtures/fake-transport.ts';

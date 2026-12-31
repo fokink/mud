@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { recordingLogger, rejectionOf, tick } from 'mud-framework-test-support';
+import { recordingLogger, rejectionOf, tick } from '@fokink/mud-test-support';
 
 import { ServerChannelClosedError } from '../../src/server/server-process.ts';
 import { ServerStartupError } from '../../src/server/server-startup.ts';

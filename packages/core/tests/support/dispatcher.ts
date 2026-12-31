@@ -1,4 +1,4 @@
-import { deferred, parseJsonLine, sleep } from 'mud-framework-test-support';
+import { deferred, parseJsonLine, sleep } from '@fokink/mud-test-support';
 
 export { deferred };
 

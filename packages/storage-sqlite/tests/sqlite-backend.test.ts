@@ -5,7 +5,7 @@ import {
   parseJsonLine,
   rejectionOf,
   throwingLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { SqliteBackend } from '../src/sqlite-backend.ts';
 import type { SqliteBackendOptions } from '../src/sqlite-backend.ts';

@@ -5,7 +5,7 @@ import {
   LineReader,
   sleep,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
 import { EXECUTOR_CLOSE_SLACK_MS } from '../../packages/core/src/portal/connection-layer-options.ts';

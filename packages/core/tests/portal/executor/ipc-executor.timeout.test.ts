@@ -8,7 +8,7 @@ import {
   test,
 } from 'bun:test';
 
-import { parseFrame } from 'mud-framework-test-support';
+import { parseFrame } from '@fokink/mud-test-support';
 
 import type { IpcMessage } from '../../../src/ipc/protocol.ts';
 import { createJsonLogger } from '../../../src/logging/json-logger.ts';

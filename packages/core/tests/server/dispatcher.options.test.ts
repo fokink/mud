@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { rejectionOf } from 'mud-framework-test-support';
+import { rejectionOf } from '@fokink/mud-test-support';
 
 import { Dispatcher } from '../../src/server/dispatcher.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';

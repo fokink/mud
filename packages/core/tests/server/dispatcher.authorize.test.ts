@@ -1,6 +1,6 @@
 import { describe, expect, vi, spyOn, test } from 'bun:test';
 
-import { nextTurn, rejectionOf } from 'mud-framework-test-support';
+import { nextTurn, rejectionOf } from '@fokink/mud-test-support';
 
 import type { AccessContext } from '../../src/server/dispatcher.ts';
 import { requestOutcome } from '../../src/server/request-runner.ts';

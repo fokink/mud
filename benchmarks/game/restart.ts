@@ -1,4 +1,4 @@
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import { sleep, withDeadline } from '@fokink/mud-test-support';
 
 import { messageOf } from '../../packages/core/src/shared/validation.ts';
 import { integerText, millisecondsText } from './support.ts';

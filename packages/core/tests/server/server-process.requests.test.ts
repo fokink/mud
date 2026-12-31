@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, vi, test } from 'bun:test';
 
-import { isRecord, nextTurn } from 'mud-framework-test-support';
+import { isRecord, nextTurn } from '@fokink/mud-test-support';
 
 import { BusinessError } from '../../src/shared/wire-codes.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';

@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn, parseFrame, silentLogger } from 'mud-framework-test-support';
+import { nextTurn, parseFrame, silentLogger } from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import type { ExecutorOutcome } from '../../src/shared/executor.ts';

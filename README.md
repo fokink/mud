@@ -11,6 +11,8 @@
 - [@fokink/mud-storage-sqlite](packages/storage-sqlite/README.md)：SQLite 单连接存储。
 - [@fokink/mud-storage-postgres](packages/storage-postgres/README.md)：PostgreSQL 连接池存储。
 
+`@fokink/mud-test-support` 仅供仓库内的测试和基准使用，不发布到 npm。
+
 ## 快速开始
 
 按[开发环境](docs/CONTRIBUTING.md#开发环境)准备 Bun，在仓库根目录运行：

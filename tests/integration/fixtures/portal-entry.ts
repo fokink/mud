@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 
-import { isRecord } from 'mud-framework-test-support';
+import { isRecord } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../../../packages/connector-ws/src/index.ts';
 import {

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 
-import { withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import { realProcessTestTimeout } from '../../../../tests/integration/support/two-process-harness.ts';
 

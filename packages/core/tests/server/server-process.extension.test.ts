@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { tick } from 'mud-framework-test-support';
+import { tick } from '@fokink/mud-test-support';
 
 import type { Handler } from '../../src/server/dispatcher.ts';
 import type { Extension } from '../../src/server/extension.ts';

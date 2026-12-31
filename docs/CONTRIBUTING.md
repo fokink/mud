@@ -19,9 +19,9 @@
 
 ### 测试目录
 
-- `packages/<包>/src/` 只放包实现。测试可以引用实现，生产代码不得反向依赖测试目录、`bun:test` 或 `mud-framework-test-support`。
+- `packages/<包>/src/` 只放包实现。测试可以引用实现，生产代码不得反向依赖测试目录、`bun:test` 或 `@fokink/mud-test-support`。
 - 包内用例放在同级 `tests/`，按 `src/` 的模块层级组织。`*.test.ts` 由 Bun 运行；`*.typecheck.ts` 只由类型检查验证。示例在各自的 `tests/` 下放用例，基准用例放在 `benchmarks/tests/`。
-- `tests/support/` 放当前套件复用的辅助函数和装配逻辑；`tests/fixtures/` 放测试替身、数据和子进程入口。需要显式启动的夹具不要命名为 `*.test.ts`，避免 Bun 自动执行。跨包通用助手放在 [test-support](../packages/test-support/src/index.ts)。
+- `tests/support/` 放当前套件复用的辅助函数和装配逻辑；`tests/fixtures/` 放测试替身、数据和子进程入口。需要显式启动的夹具不要命名为 `*.test.ts`，避免 Bun 自动执行。跨包通用助手放在 [@fokink/mud-test-support](../packages/test-support/src/index.ts)，只以 `workspace:*` 声明在 `devDependencies` 中。
 - 仓库级架构检查放在 [tests/architecture](../tests/architecture/)，跨包行为放在 [tests/integration](../tests/integration/)。框架核心测试不依赖真实数据库或网络；涉及真实实现的测试放在后端包、传输包或仓库级集成测试中。
 
 开发时可按需运行 `bun run test:unit` 或 `bun run test:integration`。单独验证一个包可运行 `bun test ./packages/storage-sqlite/tests`（以 SQLite 为例）。集成测试中的[无房间表决](../examples/vote/README.md)和[自主通知](INTEGRATION.md#类型中立验证)用例需要支持 `SIGUSR2` 的系统。

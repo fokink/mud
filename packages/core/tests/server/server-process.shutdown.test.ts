@@ -12,7 +12,7 @@ import {
   advanceTimersByTime,
   rejectionOf,
   tick,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { parseIpcMessage } from '../../src/ipc/protocol.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';

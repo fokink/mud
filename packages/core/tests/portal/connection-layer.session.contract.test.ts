@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { parseFrame, silentLogger } from 'mud-framework-test-support';
+import { parseFrame, silentLogger } from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import type { SessionRouter } from '../../src/portal/session-router.ts';

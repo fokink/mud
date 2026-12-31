@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'bun:test';
 
-import { rejectionOf, throwingLogger } from 'mud-framework-test-support';
+import { rejectionOf, throwingLogger } from '@fokink/mud-test-support';
 
 import { Dispatcher } from '../../src/server/dispatcher.ts';
 import {

@@ -10,7 +10,7 @@ import {
   rejectionOf,
   tick as settle,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { SEND_BACKLOG_CLOSE_CODE } from '../src/close-codes.ts';
 import { WsTransport } from '../src/ws-transport.ts';

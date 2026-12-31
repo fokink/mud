@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 
-import { isRecord } from 'mud-framework-test-support';
+import { isRecord } from '@fokink/mud-test-support';
 
 import type { Codec, Envelope, ServerFrame } from '../../src/shared/codec.ts';
 import type { RequestExecutor } from '../../src/shared/executor.ts';
