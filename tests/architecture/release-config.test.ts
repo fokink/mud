@@ -1,14 +1,15 @@
 import { expect, test } from 'bun:test';
 import {
-  chmodSync,
-  existsSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const root = join(import.meta.dir, '../..');
 const minimumBun = '1.4.5';
@@ -39,8 +40,9 @@ type BumpMapping = {
 };
 type ScriptRun = {
   exitCode: number | null;
+  stdout: string;
   stderr: string;
-  bunInvoked: boolean;
+  bunCalls: string;
 };
 
 const canonicalNames = publicPackages.map(({ name }) => name);
@@ -80,83 +82,66 @@ async function readManifest(
 
 function parseShellCase(
   source: string,
-  variable: string,
-  requireNameAssignment = true,
+  variable: '"$package_name"' | '"$1"',
 ): BumpMapping[] {
-  const caseMatches = [
-    ...source.matchAll(
-      new RegExp(`^[ \\t]*case[ \\t]+([^ \\t]+)[ \\t]+in[ \\t]*$`, 'gm'),
-    ),
-  ];
-  if (caseMatches.length !== 1) {
-    throw new Error(`expected one ${variable} case, got ${caseMatches.length}`);
-  }
-  if (caseMatches[0][1] !== variable) {
-    throw new Error(`unsupported case variable ${caseMatches[0][1]}`);
-  }
-  const start = caseMatches[0].index + caseMatches[0][0].length;
-  const end = source.indexOf('esac', start);
-  if (end === -1 || /\besac\b/g.test(source.slice(end + 4))) {
-    throw new Error('malformed shell case terminator');
-  }
-  const body = source.slice(start, end);
-  const parts = body.split(';;');
-  if (parts.length < 2 || parts.at(-1)?.trim() !== '') {
-    throw new Error('unterminated shell case branch');
-  }
-  const mappings: BumpMapping[] = [];
-  let defaultBranches = 0;
-  for (const part of parts.slice(0, -1)) {
-    const arm = /^[ \t\r\n]*([^)\r\n]+?)\)[ \t]*(?:\r?\n)?([\s\S]*)$/.exec(
-      part,
+  const block =
+    /^[ \t]*case[ \t]+(\S+)[ \t]+in[ \t]*\r?\n([\s\S]*?)^[ \t]*esac[ \t]*$/m.exec(
+      source,
     );
-    if (!arm) throw new Error('unparsed shell case branch');
-    const labels = arm[1].split('|').map((label) => label.trim());
-    if (labels.length === 1 && labels[0] === '*') {
-      defaultBranches++;
-      continue;
-    }
-    if (labels.some((label) => label === '*' || label.includes('$'))) {
-      throw new Error('unsupported non-literal shell case label');
-    }
-    const directoryMatches = [
-      ...arm[2].matchAll(/(?:^|[;\n])[ \t]*package_dir=([A-Za-z0-9_-]+)/g),
-    ];
-    const nameMatches = [
-      ...arm[2].matchAll(/(?:^|[;\n])[ \t]*package_name=(@[A-Za-z0-9_./-]+)/g),
-    ];
-    if (
-      directoryMatches.length !== 1 ||
-      (requireNameAssignment && nameMatches.length !== 1) ||
-      (!requireNameAssignment && labels.length !== 1)
-    ) {
-      throw new Error(
-        'each non-default branch must assign one package mapping',
-      );
-    }
-    mappings.push({
-      labels,
-      directory: directoryMatches[0][1],
-      name: requireNameAssignment ? nameMatches[0][1] : labels[0],
-    });
+  if (
+    block?.[1] !== variable ||
+    source.match(/\bcase\b/g)?.length !== 1 ||
+    source.match(/\besac\b/g)?.length !== 1
+  ) {
+    throw new Error(`expected exactly one complete case for ${variable}`);
   }
-  if (defaultBranches !== 1)
-    throw new Error('expected one default shell branch');
+
+  // Consume one whole arm at a time, including its terminator. Never skip
+  // unknown commands, directory suffixes or Bash fall-through operators.
+  const isBump = variable === '"$1"';
+  const branch = isBump
+    ? /^([\w@/| -]+)\)\s*package_dir=([\w-]+)[ \t]*(?:;|\r?\n)\s*package_name=(@[\w/-]+)\s*;;(?!&)/
+    : /^(@[\w/-]+)\)\s*package_dir=([\w-]+)\s*;;(?!&)/;
+  let remaining = block[2].trim();
+  const mappings: BumpMapping[] = [];
+  while (!remaining.startsWith('*)')) {
+    const arm = branch.exec(remaining);
+    if (!arm)
+      throw new Error(
+        `invalid ${variable} branch: ${remaining.split('\n')[0]}`,
+      );
+    mappings.push({
+      labels: arm[1].split('|').map((label) => label.trim()),
+      directory: arm[2],
+      name: arm[3] ?? arm[1],
+    });
+    remaining = remaining.slice(arm[0].length).trimStart();
+  }
+  const fallback =
+    /^\*\)\s*echo[ \t]+"[^"\r\n]+"[ \t]+>&2[ \t]*\r?\n\s*exit[ \t]+([12])\s*;;$/.exec(
+      remaining,
+    );
+  if (fallback?.[1] !== (isBump ? '2' : '1')) {
+    throw new Error('expected a final rejecting default branch');
+  }
   return mappings;
 }
 
 function validateWorkflow(source: string): void {
-  const steps = ['Verify release tag and commit', 'Publish package to npm'];
-  for (const stepName of steps) {
-    const marker = `- name: ${stepName}`;
-    const start = source.indexOf(marker);
-    if (start === -1) throw new Error(`missing workflow step ${stepName}`);
-    const nextStep = source.indexOf('\n      - name:', start + marker.length);
-    const step = source.slice(
-      start,
-      nextStep === -1 ? source.length : nextStep,
-    );
-    const mappings = parseShellCase(step, '"$package_name"', false);
+  const workflow = asRecord(Bun.YAML.parse(source), 'workflow');
+  const jobs = asRecord(workflow.jobs, 'jobs');
+  const publish = asRecord(jobs.publish, 'publish');
+  if (!Array.isArray(publish.steps)) throw new Error('missing publish steps');
+  const steps = publish.steps.map((step) => asRecord(step, 'publish step'));
+  for (const stepName of [
+    'Verify release tag and commit',
+    'Publish package to npm',
+  ]) {
+    const matches = steps.filter((step) => step.name === stepName);
+    if (matches.length !== 1 || typeof matches[0].run !== 'string') {
+      throw new Error(`expected one workflow script for ${stepName}`);
+    }
+    const mappings = parseShellCase(matches[0].run, '"$package_name"');
     const actual = mappings.map(({ name, directory }) => ({ name, directory }));
     if (JSON.stringify(actual) !== JSON.stringify(canonicalMappings)) {
       throw new Error(`workflow mapping mismatch in ${stepName}`);
@@ -211,6 +196,8 @@ function parseDirectoryList(list: string): string[] {
   return list.match(/[A-Za-z0-9][A-Za-z0-9_-]*/g) ?? [];
 }
 
+const tagOrderSentence = /多包发版时只为实际更新的包打\s+tag[^。]*。/g;
+
 function validateReleasing(source: string): void {
   const opening = /发布顺序为\s+(.+?)，/.exec(source);
   if (!opening) throw new Error('missing documented package order');
@@ -246,9 +233,7 @@ function validateReleasing(source: string): void {
   }
 
   const release = extractSection(source, '## 每次发版', '## 发布验证');
-  const tagSentences = [
-    ...release.matchAll(/多包发版时只为实际更新的包打 tag[^。]*。/g),
-  ];
+  const tagSentences = [...release.matchAll(tagOrderSentence)];
   if (tagSentences.length !== 1) {
     throw new Error(
       `expected one tag order sentence, got ${tagSentences.length}`,
@@ -283,52 +268,68 @@ function validateMinimumBun(sourceByLabel: Record<string, string>): void {
   }
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
+const privateBump = ['@fokink/mud-test-support', 'patch'];
 
-function runBumpInIsolation(script: string, breakMktemp = false): ScriptRun {
-  const temp = mkdtempSync(join(tmpdir(), 'release-config-bump-'));
-  const scripts = join(temp, 'scripts');
-  const packages = join(temp, 'packages', 'test-support');
-  const bin = join(temp, 'bin');
-  const marker = join(temp, 'bun-invoked');
-  mkdirSync(scripts, { recursive: true });
-  mkdirSync(packages, { recursive: true });
-  mkdirSync(bin, { recursive: true });
-  writeFileSync(join(scripts, 'bump-version.sh'), script, { mode: 0o755 });
-  writeFileSync(
-    join(packages, 'package.json'),
-    '{"name":"@fokink/mud-test-support","version":"0.1.0"}\n',
+function runBumpInIsolation(
+  script: string,
+  args: string[],
+  breakMktemp = false,
+): ScriptRun {
+  // PATH cannot escape a colon. Use a single absolute component and never
+  // fall through to a real bun, even if the stub is missing or not executable.
+  const base = resolve(tmpdir());
+  const temp = mkdtempSync(
+    join(base.includes(':') ? '/tmp' : base, 'release-config-bump-'),
   );
-  const bunStub = join(bin, 'bun');
-  writeFileSync(
-    bunStub,
-    `#!/bin/sh\nprintf 'invoked\\n' > ${shellQuote(marker)}\nexit 99\n`,
-    { mode: 0o755 },
-  );
-  if (breakMktemp) {
-    writeFileSync(join(bin, 'mktemp'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  }
-  chmodSync(join(scripts, 'bump-version.sh'), 0o755);
-  const path = `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`;
   try {
+    const bin = join(temp, 'bin');
+    mkdirSync(bin);
+    for (const tool of [
+      'sh',
+      'dirname',
+      'mktemp',
+      'grep',
+      'jq',
+      'mv',
+      'awk',
+      'rm',
+    ]) {
+      if (tool === 'mktemp' && breakMktemp) {
+        writeFileSync(join(bin, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+        continue;
+      }
+      const path = Bun.which(tool);
+      if (!path) throw new Error(`bump-version requires ${tool}`);
+      symlinkSync(path, join(bin, tool));
+    }
+    const calls = join(temp, 'bun-calls');
+    writeFileSync(calls, '');
+    writeFileSync(
+      join(bin, 'bun'),
+      '#!/bin/sh\nprintf "%s\\n" "$*" >> "$BUN_CALLS"\n',
+      { mode: 0o755 },
+    );
+    mkdirSync(join(temp, 'scripts'));
+    const entry = join(temp, 'scripts', 'bump-version.sh');
+    writeFileSync(entry, script);
+    for (const directory of [...canonicalDirectories, 'test-support']) {
+      const packageDir = join('packages', directory);
+      mkdirSync(join(temp, packageDir), { recursive: true });
+      const manifest = join(packageDir, 'package.json');
+      copyFileSync(join(root, manifest), join(temp, manifest));
+    }
     const result = Bun.spawnSync({
-      cmd: [
-        'sh',
-        join(scripts, 'bump-version.sh'),
-        '@fokink/mud-test-support',
-        'patch',
-      ],
+      cmd: [join(bin, 'sh'), entry, ...args],
       cwd: temp,
-      env: { PATH: path, TMPDIR: temp },
+      env: { PATH: bin, TMPDIR: temp, BUN_CALLS: calls },
       stdout: 'pipe',
       stderr: 'pipe',
     });
     return {
       exitCode: result.exitCode,
-      stderr: result.stderr ? new TextDecoder().decode(result.stderr) : '',
-      bunInvoked: existsSync(marker),
+      stdout: result.stdout.toString(),
+      stderr: result.stderr.toString(),
+      bunCalls: readFileSync(calls, 'utf8'),
     };
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -336,9 +337,9 @@ function runBumpInIsolation(script: string, breakMktemp = false): ScriptRun {
 }
 
 function assertPrivateRejection(run: ScriptRun): void {
+  expect(run.bunCalls).toBe('');
   expect(run.exitCode).toBe(2);
   expect(run.stderr).toContain('Unknown or non-public package');
-  expect(run.bunInvoked).toBe(false);
 }
 
 test('keeps the workflow package whitelist and mappings canonical', async () => {
@@ -355,6 +356,25 @@ test('rejects workflow mutations that lose, mismatch, or hide a branch', async (
   const withoutSecondCase =
     workflow.slice(0, caseStart) + workflow.slice(caseEnd);
   expect(() => validateWorkflow(withoutSecondCase)).toThrow();
+  const duplicateCase =
+    workflow.slice(0, caseEnd) + '\n          ' + workflow.slice(caseStart);
+  expect(() => validateWorkflow(duplicateCase)).toThrow(
+    'exactly one complete case',
+  );
+
+  for (const replacement of [
+    'package_dir=storage-postgres.old ;;',
+    'package_dir=storage-postgres; echo unexpected ;;',
+    'package_dir=storage-postgres ;&\n            @fokink/mud-test-support) package_dir="test-support" ;;',
+    'package_dir=storage-postgres ;;&',
+  ]) {
+    const changed = workflow
+      .slice(secondStart)
+      .replace(/package_dir=storage-postgres\s*;;/, replacement);
+    expect(() =>
+      validateWorkflow(workflow.slice(0, secondStart) + changed),
+    ).toThrow('invalid "$package_name" branch');
+  }
 
   const mismatched = workflow.replace(
     '@fokink/mud-storage-postgres) package_dir=storage-postgres',
@@ -378,6 +398,36 @@ test('rejects workflow mutations that lose, mismatch, or hide a branch', async (
 test('keeps bump-version labels, mappings, and output order canonical', async () => {
   const script = await readText('scripts/bump-version.sh');
   validateBumpVersion(script);
+});
+
+test('suggests exactly one tag and push per package in dependency order for reversed input', async () => {
+  const script = await readText('scripts/bump-version.sh');
+  const targets = publicPackages.map(({ name }, index) => ({
+    name,
+    version: `1.0.${index}`,
+  }));
+  const requested = targets.toReversed();
+  const args = requested.flatMap(({ name, version }) => [name, version]);
+  const run = runBumpInIsolation(script, args);
+  expect(run.exitCode, run.stderr).toBe(0);
+  expect(run.bunCalls).toBe('install\n');
+
+  // The commit lists the requested changes; only the git commands are sorted.
+  const commit = requested
+    .map(({ name, version }) => `${name}@${version}`)
+    .join(', ');
+  const commands = targets.flatMap(({ name, version }) => [
+    `git tag ${name}@${version}`,
+    `git push origin ${name}@${version}`,
+  ]);
+  const suggestions = run.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => /^(?:git\b|Suggested commit:)/.test(line));
+  expect(suggestions).toEqual([
+    `Suggested commit: chore(release): ${commit}`,
+    ...commands,
+  ]);
 });
 
 test('rejects bump-version mapping and alias mutations', async () => {
@@ -412,11 +462,12 @@ test('rejects documented order mutations without pre-filtering unknown items', a
   const withoutBootstrapLoop = releasing.replace(loop?.[0] ?? '', '');
   expect(() => validateReleasing(withoutBootstrapLoop)).toThrow();
 
-  const withPrivateTag = releasing.replace(
-    '多包发版时只为实际更新的包打 tag，并按 `core`、`connector-ws`、`storage-sqlite`、`storage-postgres`',
-    '多包发版时只为实际更新的包打 tag，并按 `core`、`connector-ws`、`storage-sqlite`、`mud-test-support`、`storage-postgres`',
+  const withPrivateTag = releasing.replaceAll(tagOrderSentence, (sentence) =>
+    sentence.replace('`core`', '`core`、`mud-test-support`'),
   );
-  expect(() => validateReleasing(withPrivateTag)).toThrow();
+  expect(() => validateReleasing(withPrivateTag)).toThrow(
+    'tag dependency order mismatch',
+  );
 });
 
 test('keeps package metadata and documentation on the same minimum Bun version', async () => {
@@ -439,24 +490,34 @@ test('keeps package metadata and documentation on the same minimum Bun version',
 
 test('rejects prerelease and conflicting Bun minimum mutations', async () => {
   const releasing = await readText('docs/RELEASING.md');
-  const prerelease = releasing.replace('Bun >= 1.4.5', 'Bun >= 1.4.5-beta.1');
+  const minimum = /\bBun\s*>=\s*\d+\.\d+\.\d+/i;
+  const prerelease = releasing.replace(minimum, '$&-beta.1');
   expect(() => validateMinimumBun({ releasing: prerelease })).toThrow();
 
   const conflicting = releasing.replace(
-    'Bun >= 1.4.5',
-    'Bun >= 1.4.5\n另一个入口仅支持 Bun >= 1.4.6',
+    minimum,
+    '$&\n另一个入口仅支持 Bun >= 1.4.6',
   );
   expect(() => validateMinimumBun({ releasing: conflicting })).toThrow();
 });
 
 test('rejects private packages in an isolated bump-version run', async () => {
   const script = await readText('scripts/bump-version.sh');
-  assertPrivateRejection(runBumpInIsolation(script));
+  assertPrivateRejection(runBumpInIsolation(script, privateBump));
+});
+
+test('rejects bun invocation even with the expected private-package diagnostic', async () => {
+  const script = await readText('scripts/bump-version.sh');
+  const run = runBumpInIsolation(`bun install\n${script}`, privateBump);
+  expect(run.exitCode).toBe(2);
+  expect(run.stderr).toContain('Unknown or non-public package');
+  expect(run.bunCalls).toBe('install\n');
+  expect(() => assertPrivateRejection(run)).toThrow();
 });
 
 test('does not treat environment failures as private-package rejection', async () => {
   const script = await readText('scripts/bump-version.sh');
-  const brokenEnvironment = runBumpInIsolation(script, true);
+  const brokenEnvironment = runBumpInIsolation(script, privateBump, true);
   expect(() => assertPrivateRejection(brokenEnvironment)).toThrow();
   expect(brokenEnvironment.exitCode).not.toBe(2);
 });
