@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test, vi } from 'bun:test';
 import {
   mkdirSync,
   mkdtempSync,
@@ -8,7 +8,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { rejectionOf } from '@fokink/mud-test-support';
+import { rejectionOf, withFakeTimers } from '@fokink/mud-test-support';
 import * as ts from 'typescript/ast';
 import { API } from 'typescript/async';
 
@@ -181,9 +181,20 @@ type CheckProgress = {
   elapsedMs: number;
 };
 
+type ProgressSink = (progress: CheckProgress) => void;
+
+const progressClock = {
+  now: () => performance.now(),
+  schedule(report: () => void, delayMs: number) {
+    const timer = setTimeout(report, delayMs);
+    return () => clearTimeout(timer);
+  },
+};
+
 async function checkPackage(
   root: string,
-  onProgress?: (progress: CheckProgress) => void,
+  onProgress?: ProgressSink,
+  clock = progressClock,
 ): Promise<void> {
   const manifest: Record<string, unknown> = await Bun.file(
     join(root, 'package.json'),
@@ -240,15 +251,18 @@ async function checkPackage(
   let currentFile = files.values().next().value ?? 'package.json';
   let stage: CheckStage = 'creation';
   let completed = 0;
-  const startedAt = performance.now();
-  const progressTimer = onProgress
-    ? setTimeout(() => {
+  const startedAt = clock.now();
+  let reported = false;
+  const cancelProgress = onProgress
+    ? clock.schedule(() => {
+        if (reported) return;
+        reported = true;
         onProgress({
           file: currentFile,
           stage,
           completed,
           total: files.size,
-          elapsedMs: Math.round(performance.now() - startedAt),
+          elapsedMs: Math.round(clock.now() - startedAt),
         });
       }, 4500)
     : undefined;
@@ -284,13 +298,15 @@ async function checkPackage(
     }
     stage = 'close';
   } finally {
-    if (progressTimer !== undefined) clearTimeout(progressTimer);
+    cancelProgress?.();
   }
 }
 
 async function checkFixture(
   files: Record<string, string>,
   fields: Record<string, unknown> = {},
+  onProgress?: ProgressSink,
+  clock = progressClock,
 ) {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'core-boundary-')));
   const root = join(temp, 'core');
@@ -309,7 +325,7 @@ async function checkFixture(
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), text);
     }
-    await checkPackage(root);
+    await checkPackage(root, onProgress, clock);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -325,6 +341,85 @@ describe('core package boundary (INV-015, INV-016)', () => {
       );
     });
   }, 15_000);
+
+  test('reports the current scan once at 4500ms even if the timer fires again', async () => {
+    await withFakeTimers(async () => {
+      const reports: CheckProgress[] = [];
+      // Start off zero to distinguish elapsed time from the clock reading.
+      vi.advanceTimersByTime(100);
+      await checkFixture({}, {}, (progress) => reports.push(progress), {
+        ...progressClock,
+        schedule(report, delayMs) {
+          const cancel = progressClock.schedule(report, delayMs);
+          vi.advanceTimersByTime(4499);
+          expect(reports).toEqual([]);
+          vi.advanceTimersByTime(1);
+          expect(reports).toHaveLength(1);
+          vi.advanceTimersByTime(4500);
+          report();
+          return cancel;
+        },
+      });
+      expect(reports).toEqual([
+        {
+          file: 'src/index.ts',
+          stage: 'creation',
+          completed: 0,
+          total: 1,
+          elapsedMs: 4500,
+        },
+      ]);
+    });
+  });
+
+  test('reports the completed scan while the TypeScript API is closing', async () => {
+    await withFakeTimers(async () => {
+      const reports: CheckProgress[] = [];
+      using closing = spyOn(API.prototype, 'close').mockImplementation(
+        function (this: API) {
+          closing.mockRestore();
+          vi.advanceTimersByTime(4500);
+          return this.close();
+        },
+      );
+      await checkFixture({}, {}, (progress) => reports.push(progress));
+      expect(reports).toEqual([
+        {
+          file: 'src/index.ts',
+          stage: 'close',
+          completed: 1,
+          total: 1,
+          elapsedMs: 4500,
+        },
+      ]);
+    });
+  });
+
+  test.each(['success', 'failure'])(
+    'clears the pending progress timer on early %s',
+    async (outcome) => {
+      await withFakeTimers(async () => {
+        using arm = spyOn(globalThis, 'setTimeout');
+        using clear = spyOn(globalThis, 'clearTimeout');
+        const reports: CheckProgress[] = [];
+        const report: ProgressSink = (progress) => reports.push(progress);
+        if (outcome === 'success') {
+          await checkFixture({}, {}, report);
+        } else {
+          const error = await rejectionOf(
+            checkFixture({ 'src/index.ts': "import 'pg';" }, {}, report),
+          );
+          expect(error.message).toBe('src/index.ts -> pg');
+        }
+        vi.advanceTimersByTime(4500);
+        expect(reports).toEqual([]);
+        const index = arm.mock.calls.findIndex(([, ms]) => ms === 4500);
+        expect(index).not.toBe(-1);
+        const timer = arm.mock.results[index].value;
+        expect(clear.mock.calls.filter(([id]) => id === timer)).toHaveLength(1);
+      });
+    },
+  );
 
   test('rejects a backend re-export behind a local barrel', async () => {
     const error = await rejectionOf(
