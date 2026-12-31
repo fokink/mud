@@ -98,10 +98,14 @@ export class ServerStartup {
     } catch (error) {
       throw this.failure(error);
     }
+    if (this.released) throw releasedError();
     let backend: StorageBackend;
     try {
+      // Read once before open checks the signal: the getter can stop startup,
+      // and a throw must claim the failure before a same-turn disconnect.
+      const createBackend = options.createBackend;
       backend = await this.resources.open(
-        (context) => options.createBackend(context),
+        (context) => Reflect.apply(createBackend, options, [context]),
         this.stop.signal,
       );
     } catch (error) {
@@ -242,6 +246,10 @@ async function registerExtensions(
     const unmet = unmetRequirements(capabilities, extension.requires ?? {});
     if (unmet.length === 0) {
       const owner = extension.name;
+      // Capture the method before checking for a stop. Reflect.apply restores
+      // the receiver without bind inspecting the hook's name or length.
+      const register = Reflect.get(extension, 'register');
+      if (released.aborted) break;
       const hook = resources.hook(owner, released);
       const registrar: ExtensionRegistrar = {
         register: (method, handler, options) => {
@@ -251,7 +259,10 @@ async function registerExtensions(
         },
       };
       try {
-        const step = extension.register(registrar, hook.context);
+        const step = Reflect.apply(register, extension, [
+          registrar,
+          hook.context,
+        ]);
         // Synchronous registration must lose its authority before even a
         // queued microtask can run. For async hooks revoke at settlement.
         if (step !== undefined) {

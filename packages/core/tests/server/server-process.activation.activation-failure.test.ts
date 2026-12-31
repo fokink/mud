@@ -248,6 +248,68 @@ describe('runServerProcess two-phase activation', () => {
     expect(types(h)).toEqual([]);
   });
 
+  test.each([
+    ['buffered', 'failure log'],
+    ['buffered', 'delivery'],
+    ['live', 'failure log'],
+    ['live', 'delivery'],
+  ] as const)(
+    'keeps the prepared send failure on %s hello when Portal closes during %s',
+    async (helloMode, closeDuring) => {
+      const link = refusingClose();
+      const h = activationHarness({
+        buffered: helloMode === 'buffered' ? [{ type: 'hello' }] : [],
+        wrapChannel: (channel) => ({
+          ...link.wrap(channel),
+          send(message) {
+            if (message.type !== 'prepared') return channel.send(message);
+            if (closeDuring === 'delivery') channel.send(message);
+            throw new Error('wire refused prepared');
+          },
+        }),
+        respond(message, portal) {
+          if (message.type === 'prepared') portal.close('portal gone');
+        },
+        onLog(line, portal) {
+          if (
+            closeDuring === 'failure log' &&
+            line.code === 'SERVER_STARTUP_FAILED'
+          ) {
+            portal.close('portal gone');
+          }
+        },
+      });
+      if (helloMode === 'live') hello(h);
+
+      const error = await startupFailure(h.done);
+      expect(error.reason).toBe(
+        'prepared could not be sent: wire refused prepared',
+      );
+      expect(h.logs().filter((line) => line.level === 'error')).toMatchObject([
+        { code: 'SERVER_STARTUP_FAILED', reason: error.reason },
+      ]);
+      expect(types(h)).toEqual(closeDuring === 'delivery' ? ['prepared'] : []);
+      expect(h.created()).toBe(0);
+      expect(link.calls()).toBe(0);
+    },
+  );
+
+  test('reports the close if prepared delivery succeeds after Portal closes', async () => {
+    const h = activationHarness({
+      respond(message, portal) {
+        if (message.type === 'prepared') portal.close('portal gone');
+      },
+    });
+    hello(h);
+
+    expect(await rejectionOf(h.done)).toBeInstanceOf(ServerChannelClosedError);
+    expect(h.logs().filter((line) => line.level === 'error')).toMatchObject([
+      { code: 'IPC_CHANNEL_CLOSED', reason: 'portal gone' },
+    ]);
+    expect(types(h)).toEqual(['prepared']);
+    expect(h.created()).toBe(0);
+  });
+
   test('closes storage and fails when the link dies while the start is running', async () => {
     const gate = Promise.withResolvers<void>();
     const backend = new MemoryStorageBackend();
