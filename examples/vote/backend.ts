@@ -1,9 +1,9 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-import { read } from 'mud-framework-core';
-import type { StorageBackend, StorageTransaction } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { read } from '@fokink/mud-core';
+import type { StorageBackend, StorageTransaction } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 /** The tables are deliberately the whole state of this example. */
 export async function openVoteBackend(

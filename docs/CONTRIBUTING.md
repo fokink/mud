@@ -37,3 +37,5 @@
 提交和 PR 标题采用 Conventional Commits 格式 `<type>(<scope>): <中文主题>`，`scope` 可省略。允许的类型和长度见[标题检查脚本](../scripts/check-title.sh)。破坏公共 API、线格式、接口签名或能力字段兼容性的变更，在类型或作用域后加 `!`，不得混入 `docs` 提交。
 
 按 [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md) 说明改动目的与结果、实际验证和未跑项、回退方式与影响范围。如有对应 issue，可用 `Closes #123` 或 `Refs #123` 关联。CI 未通过不合并。
+
+四个公开包独立维护版本。首次配置发布权限、按批次发版及验证结果，见[发布到 npm](RELEASING.md)。

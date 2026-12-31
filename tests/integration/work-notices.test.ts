@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { WsTransport } from 'mud-framework-connector-ws';
+import { WsTransport } from '@fokink/mud-connector-ws';
 import {
   ConnectionLayer,
   createJsonLogger,
   IpcExecutor,
   JsonCodec,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 import {
   openClient,
   parseFrame,

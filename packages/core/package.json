@@ -1,15 +1,28 @@
 {
-  "name": "mud-framework-core",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@fokink/mud-core",
+  "version": "0.1.0",
   "description": "Core of the MUD framework: storage and transport contracts, dispatcher, codec and connection layer",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fokink/mud.git",
+    "directory": "packages/core"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "devDependencies": {
     "mud-framework-test-support": "workspace:*"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
   }
 }

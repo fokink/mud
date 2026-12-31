@@ -1,4 +1,4 @@
-import type { TransportCloseReason } from 'mud-framework-core';
+import type { TransportCloseReason } from '@fokink/mud-core';
 
 /**
  * WebSocket codes selected by this transport for framework-requested closes.

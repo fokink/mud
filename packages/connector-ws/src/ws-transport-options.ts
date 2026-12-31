@@ -1,4 +1,4 @@
-import type { Logger } from 'mud-framework-core';
+import type { Logger } from '@fokink/mud-core';
 
 import { assertPositiveInteger } from './send-queue.ts';
 

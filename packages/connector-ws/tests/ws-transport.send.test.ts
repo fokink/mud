@@ -3,7 +3,7 @@ import { describe, expect, test, vi } from 'bun:test';
 import type {
   TransportCloseReason,
   TransportConnection,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 import {
   nextTurn,
   openClient,

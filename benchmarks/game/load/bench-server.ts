@@ -2,7 +2,7 @@ import {
   createJsonLogger,
   createProcessChannel,
   runServerProcess,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 import { openGameBackend } from '../../../examples/game-slice/src/backend.ts';
 import { gameExtension } from '../../../examples/game-slice/src/game.ts';

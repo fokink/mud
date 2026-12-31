@@ -1,6 +1,6 @@
 import { SQLiteError } from 'bun:sqlite';
 
-import type { StorageBackend } from 'mud-framework-core';
+import type { StorageBackend } from '@fokink/mud-core';
 import {
   storageBackendContract,
   tempDatabase,

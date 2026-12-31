@@ -1,12 +1,12 @@
 import { describe, expect, test, vi } from 'bun:test';
 
-import { createJsonLogger, IpcExecutor, read } from 'mud-framework-core';
+import { createJsonLogger, IpcExecutor, read } from '@fokink/mud-core';
 import type {
   RequestContext,
   StorageBackend,
   WorkContext,
-} from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+} from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 import {
   nextTurn,
   parseJsonLine,

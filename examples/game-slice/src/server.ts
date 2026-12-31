@@ -1,4 +1,4 @@
-import { runServerProcess } from 'mud-framework-core';
+import { runServerProcess } from '@fokink/mud-core';
 
 import { openGameBackend } from './backend.ts';
 import { gameExtension } from './game.ts';

@@ -4,9 +4,9 @@ import {
   parseIpcMessage,
   runServerProcess,
   spawnBunServer,
-} from 'mud-framework-core';
-import type { Extension } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+} from '@fokink/mud-core';
+import type { Extension } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 import { environmentLine } from './environment.ts';
 import {

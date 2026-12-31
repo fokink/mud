@@ -1,7 +1,7 @@
 import { writeSync } from 'node:fs';
 
-import { createJsonLogger, safeLogger } from 'mud-framework-core';
-import type { LogFields, Logger } from 'mud-framework-core';
+import { createJsonLogger, safeLogger } from '@fokink/mud-core';
+import type { LogFields, Logger } from '@fokink/mud-core';
 
 import { environmentLine } from './environment.ts';
 

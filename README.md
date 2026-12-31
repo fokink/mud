@@ -2,6 +2,15 @@
 
 基于 Bun + TypeScript 的通用 MUD 游戏框架。
 
+## 在项目中使用
+
+各包直接提供 TypeScript 源码，运行需要 Bun >= 1.4.5，不支持 Node.js。安装命令与最小用法见各包的 README：
+
+- [@fokink/mud-core](packages/core/README.md)：连接层、请求调度、编解码器与传输、存储接口。
+- [@fokink/mud-connector-ws](packages/connector-ws/README.md)：WebSocket 传输。
+- [@fokink/mud-storage-sqlite](packages/storage-sqlite/README.md)：SQLite 单连接存储。
+- [@fokink/mud-storage-postgres](packages/storage-postgres/README.md)：PostgreSQL 连接池存储。
+
 ## 快速开始
 
 按[开发环境](docs/CONTRIBUTING.md#开发环境)准备 Bun，在仓库根目录运行：

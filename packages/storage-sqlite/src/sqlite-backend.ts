@@ -1,13 +1,13 @@
 import { Database } from 'bun:sqlite';
 import type { SQLQueryBindings, Statement } from 'bun:sqlite';
 
-import { safeLogger } from 'mud-framework-core';
+import { safeLogger } from '@fokink/mud-core';
 import type {
   Logger,
   StorageBackend,
   StorageCapabilities,
   StorageTransaction,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 export interface SqliteBackendOptions {
   /** Path to the database file; `':memory:'` (the default) stays in process. */

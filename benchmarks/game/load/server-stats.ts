@@ -6,7 +6,7 @@ import type {
   LogFields,
   Logger,
   LogLevel,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 import {
   isRecord,

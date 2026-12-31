@@ -5,10 +5,10 @@
     "": {
       "name": "mud-framework",
       "devDependencies": {
+        "@fokink/mud-connector-ws": "workspace:*",
+        "@fokink/mud-core": "workspace:*",
+        "@fokink/mud-storage-sqlite": "workspace:*",
         "@types/bun": "1.4.5",
-        "mud-framework-connector-ws": "workspace:*",
-        "mud-framework-core": "workspace:*",
-        "mud-framework-storage-sqlite": "workspace:*",
         "mud-framework-test-support": "workspace:*",
         "oxfmt": "0.84.0",
         "oxlint": "1.99.0",
@@ -17,37 +17,37 @@
       },
     },
     "packages/connector-ws": {
-      "name": "mud-framework-connector-ws",
-      "version": "0.0.0",
+      "name": "@fokink/mud-connector-ws",
+      "version": "0.1.0",
       "dependencies": {
-        "mud-framework-core": "workspace:*",
+        "@fokink/mud-core": "workspace:^",
       },
       "devDependencies": {
         "mud-framework-test-support": "workspace:*",
       },
     },
     "packages/core": {
-      "name": "mud-framework-core",
-      "version": "0.0.0",
+      "name": "@fokink/mud-core",
+      "version": "0.1.0",
       "devDependencies": {
         "mud-framework-test-support": "workspace:*",
       },
     },
     "packages/storage-postgres": {
-      "name": "mud-framework-storage-postgres",
-      "version": "0.0.0",
+      "name": "@fokink/mud-storage-postgres",
+      "version": "0.1.0",
       "dependencies": {
-        "mud-framework-core": "workspace:*",
+        "@fokink/mud-core": "workspace:^",
       },
       "devDependencies": {
         "mud-framework-test-support": "workspace:*",
       },
     },
     "packages/storage-sqlite": {
-      "name": "mud-framework-storage-sqlite",
-      "version": "0.0.0",
+      "name": "@fokink/mud-storage-sqlite",
+      "version": "0.1.0",
       "dependencies": {
-        "mud-framework-core": "workspace:*",
+        "@fokink/mud-core": "workspace:^",
       },
       "devDependencies": {
         "mud-framework-test-support": "workspace:*",
@@ -59,6 +59,14 @@
     },
   },
   "packages": {
+    "@fokink/mud-connector-ws": ["@fokink/mud-connector-ws@workspace:packages/connector-ws"],
+
+    "@fokink/mud-core": ["@fokink/mud-core@workspace:packages/core"],
+
+    "@fokink/mud-storage-postgres": ["@fokink/mud-storage-postgres@workspace:packages/storage-postgres"],
+
+    "@fokink/mud-storage-sqlite": ["@fokink/mud-storage-sqlite@workspace:packages/storage-sqlite"],
+
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.84.0", "", { "os": "android", "cpu": "arm" }, "sha512-K/pL2n2yRznFsEQ0eJ8esoJZ4bmH9HMOvR5ReLRg2kOGmXal3Al3X2QlZKnUyQ0XFoI8wTqen9zLD7JOZe/NKA=="],
 
     "@oxfmt/binding-android-arm64": ["@oxfmt/binding-android-arm64@0.84.0", "", { "os": "android", "cpu": "arm64" }, "sha512-eF046IAZA5fBPuOdN5rn7ytI5SBLENEI2GsQ0VNoFlc9mYKzgasVlGtKoLtG9jVM/K/dQaTt72kjysW3sab1NA=="],
@@ -194,14 +202,6 @@
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.1.2", "", { "os": "win32", "cpu": "x64" }, "sha512-SNVdGaIOq1Ju3DwgbFp6ZgO3mLjR2Glav8VZkTVcfl3yrVVnU5XXKHLHzSNuuQzh/eB72A/+ekqeJ3vr8ofvgQ=="],
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
-
-    "mud-framework-connector-ws": ["mud-framework-connector-ws@workspace:packages/connector-ws"],
-
-    "mud-framework-core": ["mud-framework-core@workspace:packages/core"],
-
-    "mud-framework-storage-postgres": ["mud-framework-storage-postgres@workspace:packages/storage-postgres"],
-
-    "mud-framework-storage-sqlite": ["mud-framework-storage-sqlite@workspace:packages/storage-sqlite"],
 
     "mud-framework-test-support": ["mud-framework-test-support@workspace:packages/test-support"],
 

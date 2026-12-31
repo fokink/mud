@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 
-import { read as readStatement } from 'mud-framework-core';
+import { read as readStatement } from '@fokink/mud-core';
 import type {
   ReadStatement,
   StorageBackend,
   StorageCapabilities,
   StorageTransaction,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 import { withDeadline } from './assertions.ts';
 import { deferred, tick } from './timing.ts';

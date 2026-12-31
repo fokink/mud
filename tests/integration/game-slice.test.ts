@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 import {
   isRecord,
   tick,

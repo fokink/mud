@@ -481,7 +481,7 @@ describe('game-slice control endpoint', () => {
           process.execPath,
           '-e',
           `
-            import { IpcExecutor } from 'mud-framework-core';
+            import { IpcExecutor } from '@fokink/mud-core';
             const switchTo = IpcExecutor.prototype.switchTo;
             IpcExecutor.prototype.switchTo = function () {
               return switchTo.call(this, {

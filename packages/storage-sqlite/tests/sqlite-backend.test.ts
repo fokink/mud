@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { createJsonLogger, read } from 'mud-framework-core';
+import { createJsonLogger, read } from '@fokink/mud-core';
 import {
   parseJsonLine,
   rejectionOf,

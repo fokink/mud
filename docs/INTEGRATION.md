@@ -70,7 +70,7 @@
 - Extension 的 `requires` 通过 [unmetRequirements](../packages/core/src/storage/requirements.ts) 比较四项最低能力：`none < limited < full`、`single < pooled`，布尔项仅要求为 `true` 时才检查。不满足则跳过注册；若还声明了 `required: true`，整个 Server 启动失败。`maxTransactionDurationMs` 不参与此比较。`register` 自身抛错也会导致启动失败。
 - `transactions: 'none'` 时，`write` 或 `execute` 首次失败原样抛出后端错误；即使 Handler 捕获了错误，同一请求或内部工作内后续的 `write` 和 `execute` 也会被拒绝，已生效的写入不撤销。`read` 和 `query` 仍可用，读失败不建立写屏障。`full` 和 `limited` 不启用此屏障。无论后端能力如何，Handler 结束或执行进入终态后，[四个入口](../packages/core/src/server/dispatcher-scope.ts)都先报事务上下文已过期。
 
-`StorageTransaction` 的入口按副作用选择，而非按是否返回行选择。`read` 和 `query` 只接受用 `mud-framework-core` 的 `read(sql)` 声明为无副作用的 `ReadStatement`。可能写入的语句（包括 DDL、带 `WITH` 的写入和有副作用的函数调用）使用 `write<T>` 取得返回行，无返回行时得到 `[]`；不需要结果时用 `execute`，返回 `void`。
+`StorageTransaction` 的入口按副作用选择，而非按是否返回行选择。`read` 和 `query` 只接受用 `@fokink/mud-core` 的 `read(sql)` 声明为无副作用的 `ReadStatement`。可能写入的语句（包括 DDL、带 `WITH` 的写入和有副作用的函数调用）使用 `write<T>` 取得返回行，无返回行时得到 `[]`；不需要结果时用 `execute`，返回 `void`。
 
 第三方后端须同时实现四个入口。`read(sql)` 只是调用方的类型声明，不检查 SQL。把写入声明成只读违反契约，框架不保证这类写入受屏障保护。迁移理由见 [ADR-0010](adr/0010-storage-transaction-read-write.md)。
 
@@ -78,8 +78,8 @@
 
 ```ts
 import { deepStrictEqual } from 'node:assert';
-import { read } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { read } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 const backend = SqliteBackend.open();
 try {
@@ -120,7 +120,7 @@ try {
 
 ## Server 内部工作
 
-从 `mud-framework-core` 导入 [Extension](../packages/core/src/server/extension.ts) 与[工作类型](../packages/core/src/server/work.ts)。[表决示例](../examples/vote/README.md)用系统信号触发一次快照；[Server 装配](../examples/vote/server.ts)按扩展对象身份批准触发源。
+从 `@fokink/mud-core` 导入 [Extension](../packages/core/src/server/extension.ts) 与[工作类型](../packages/core/src/server/work.ts)。[表决示例](../examples/vote/README.md)用系统信号触发一次快照；[Server 装配](../examples/vote/server.ts)按扩展对象身份批准触发源。
 
 1. 在扩展上声明同步 `startWork(source: WorkSource)`。注册成功后，框架仅对有该钩子的扩展调用 `ServerProcessOptions.allowWork(extension)`。缺少批准函数或未明确返回 `true` 会使 Server 启动失败；因能力不足被跳过的扩展不会参与。初始化期在 `register` 取得资源并用 `onDispose` 登记，不启动触发源。
 2. Portal 选定本代并发出 `grant` 后，Server 按注册顺序调用获准扩展的 `startWork`。钩子同步安装触发源并返回 `undefined`；抛错或返回其他值（包括 Promise）使[许可失败](PROTOCOL.md#自主运行许可与通知)。在触发回调中调用 `source.run(handler, options?)`，得到 `Promise<WorkOutcome>`。`run` 绑定到扩展和本代许可，不能指定其他扩展名。框架不向 `register` 或客户端方法提供 `run`，也不沙箱化应用代码；不要自行转交入口。
@@ -166,7 +166,7 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 
 **两款应用可以不采用彼此的世界、时间、身份或交互规则，仍共用框架的事务、通知、排空和切换保证。** [游戏切片](../examples/game-slice/README.md#运行)由具名玩家发起移动、拾取等请求，不需要表决的信号触发源。[无房间表决](../examples/vote/README.md#运行与切换)由匿名订阅者提交数值，Server 也能在空闲时响应系统信号，不需要房间、角色或游戏时钟。两者各自[选择收件 Session](RESPONSIBILITY.md#成员资格与路由观察)。
 
-两个示例都用 `mud-framework-core`、`mud-framework-connector-ws` 和 `mud-framework-storage-sqlite` 的公开入口装配，各有一对 Portal 和 Server 进程、真实 WebSocket 连接和独立的 SQLite 文件。
+两个示例都用 `@fokink/mud-core`、`@fokink/mud-connector-ws` 和 `@fokink/mud-storage-sqlite` 的公开入口装配，各有一对 Portal 和 Server 进程、真实 WebSocket 连接和独立的 SQLite 文件。
 
 在支持 `SIGUSR2` 的系统上，从仓库根运行 `bun test tests/integration/type-neutral.test.ts`。[这组集成用例](../tests/integration/type-neutral.test.ts)共四例，本地未配置 [PostgreSQL 测试库](CONTRIBUTING.md#postgresql-测试库)时跳过其中的 PostgreSQL 用例。
 

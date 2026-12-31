@@ -1,6 +1,6 @@
-import { read } from 'mud-framework-core';
-import type { StorageBackend } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { read } from '@fokink/mud-core';
+import type { StorageBackend } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 import { PostgresBackend } from '../../../packages/storage-postgres';
 

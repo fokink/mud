@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import type { EventBacklogSnapshot } from 'mud-framework-core';
+import type { EventBacklogSnapshot } from '@fokink/mud-core';
 import {
   advanceTimersByTime,
   withFakeTimers,

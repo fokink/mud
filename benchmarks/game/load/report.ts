@@ -1,4 +1,4 @@
-import type { EventBacklogSnapshot } from 'mud-framework-core';
+import type { EventBacklogSnapshot } from '@fokink/mud-core';
 
 import {
   integerText,

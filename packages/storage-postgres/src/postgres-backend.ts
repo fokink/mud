@@ -1,12 +1,12 @@
 import { SQL } from 'bun';
 
-import { safeLogger } from 'mud-framework-core';
+import { safeLogger } from '@fokink/mud-core';
 import type {
   Logger,
   StorageBackend,
   StorageCapabilities,
   StorageTransaction,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 export interface PostgresBackendOptions {
   url?: string;

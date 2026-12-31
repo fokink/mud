@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 
-import { JsonCodec } from 'mud-framework-core';
+import { JsonCodec } from '@fokink/mud-core';
 
 test('the minimal client waits for the login response across events and unknown frames', async () => {
   const codec = new JsonCodec();

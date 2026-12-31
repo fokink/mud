@@ -1,18 +1,31 @@
 {
-  "name": "mud-framework-storage-postgres",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@fokink/mud-storage-postgres",
+  "version": "0.1.0",
   "description": "PostgreSQL storage backend for the MUD framework",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fokink/mud.git",
+    "directory": "packages/storage-postgres"
+  },
+  "files": [
+    "src"
+  ],
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
-    "mud-framework-core": "workspace:*"
+    "@fokink/mud-core": "workspace:^"
   },
   "devDependencies": {
     "mud-framework-test-support": "workspace:*"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
   }
 }

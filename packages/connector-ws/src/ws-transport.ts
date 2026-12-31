@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 
-import { safeLogger } from 'mud-framework-core';
+import { safeLogger } from '@fokink/mud-core';
 import type {
   LogFields,
   Logger,
@@ -9,7 +9,7 @@ import type {
   TransportCloseReason,
   TransportConnection,
   TransportHandlers,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 import {
   FRAMEWORK_CLOSE_CODES,

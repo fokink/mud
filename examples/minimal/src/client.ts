@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { AUTH_REQUIRED } from 'mud-framework-core';
+import { AUTH_REQUIRED } from '@fokink/mud-core';
 
 import { readPort } from './ports.ts';
 

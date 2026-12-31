@@ -1,0 +1,85 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      - name: Install npm with trusted publishing support
+        run: npm install -g npm@11.21.3
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres createuser "$USER"
+          sudo -u postgres createdb --owner="$USER" mud_test
+
+      - name: Run gates
+        env:
+          MUD_TEST_POSTGRES_URL: postgres:///mud_test?host=/var/run/postgresql
+        run: sh scripts/ci.sh --skip-install
+
+      - name: Publish packages to npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+
+          # 标签只标识批次。逐包读取版本，先发 core 再发依赖方。
+          for pkg in core connector-ws storage-sqlite storage-postgres; do
+            name="@fokink/mud-$pkg"
+            if ! version=$(jq -er --arg name "$name" \
+              'select(.name == $name and .private != true) | .version' \
+              "packages/$pkg/package.json"); then
+              echo "Expected public package $name with a version" >&2
+              exit 1
+            fi
+            spec="$name@$version"
+            if result=$(npm view "$spec" version --json --silent); then
+              echo "Skip $spec: already published"
+              continue
+            fi
+            # 仅缺少目标版本时才继续，不能把网络或权限错误当成未发布。
+            if ! jq -e '.error.code == "E404"' <<<"$result" >/dev/null; then
+              echo "npm view $spec failed: $result" >&2
+              exit 1
+            fi
+
+            mkdir "$out/$pkg"
+            (cd "packages/$pkg" && bun pm pack --destination "$out/$pkg")
+            npm publish "$out/$pkg"/*.tgz --access public
+          done

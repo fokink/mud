@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test';
 
-import { read } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { read } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 import { rejectionOf } from 'mud-framework-test-support';
 
 import { openPlayersBackend } from '../src/backend.ts';
