@@ -11,6 +11,16 @@ if [ "$#" -lt 2 ] || [ "$(( $# % 2 ))" -ne 0 ]; then
   exit 2
 fi
 
+# grep validates one line at a time, and the plan uses tabs and newlines as delimiters.
+for arg in "$@"; do
+  case "$arg" in
+    *[[:cntrl:]]*)
+      echo "Invalid argument: control characters (including newlines, carriage returns and tabs) are not allowed" >&2
+      exit 2
+      ;;
+  esac
+done
+
 # Strict SemVer 2.0 release syntax: no leading v or build metadata.
 semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)))*)?$'
 plan=$(mktemp)
