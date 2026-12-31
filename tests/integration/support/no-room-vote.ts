@@ -46,9 +46,6 @@ export const SWITCH_PREVIOUS_LOST =
 export const SWITCH_PREVIOUS_RETIRED =
   'server switch failed after the previous server retired; restarting the previous version';
 
-const CURRENT_SERVER_LOST_WITHOUT_PID = new Set([
-  'server lost during shutdown',
-]);
 const CURRENT_SERVER_LOST = new Set([
   'server process lost',
   'server channel lost while the process was alive; killing it',
@@ -73,24 +70,21 @@ export class VoteServerTracker {
       // The human-readable Portal lines are not JSON.
       return;
     }
-    const { msg, pid } = entry;
-    if (typeof msg === 'string') {
-      this.seenLogs.add(msg);
-      const waiters = this.logWaiters.get(msg);
-      if (waiters !== undefined) {
-        this.logWaiters.delete(msg);
-        for (const resolve of waiters) resolve();
-      }
-    }
+    const { msg, pid, reason } = entry;
+    if (typeof msg !== 'string') return;
+    this.recordLog(msg);
 
-    // These rollback diagnostics have no pid. They are definitive: the old
-    // generation cannot serve, so retaining its pid would make cleanup or a
-    // later probe signal a dead process. Check them before pid validation.
+    // The ledger reports shutdown loss only as a reason on each pending
+    // request failure. Neither this diagnostic nor the rollbacks carry a pid.
     if (
-      typeof msg === 'string' &&
-      (ROLLBACK_WITHOUT_CURRENT.has(msg) ||
-        CURRENT_SERVER_LOST_WITHOUT_PID.has(msg))
+      msg === 'pending request failed' &&
+      reason === 'server lost during shutdown'
     ) {
+      this.recordLog(reason);
+      this.currentServerPid = undefined;
+      return;
+    }
+    if (ROLLBACK_WITHOUT_CURRENT.has(msg)) {
       this.currentServerPid = undefined;
       return;
     }
@@ -101,7 +95,7 @@ export class VoteServerTracker {
       return;
     }
 
-    if (typeof msg === 'string' && CURRENT_SERVER_LOST.has(msg)) {
+    if (CURRENT_SERVER_LOST.has(msg)) {
       if (pid === this.currentServerPid) this.currentServerPid = undefined;
       return;
     }
@@ -112,6 +106,14 @@ export class VoteServerTracker {
     if (!current && msg !== 'server process ready') return;
     if (!this.serverPids.includes(pid)) this.serverPids.push(pid);
     if (current) this.currentServerPid = pid;
+  }
+
+  private recordLog(message: string): void {
+    this.seenLogs.add(message);
+    const waiters = this.logWaiters.get(message);
+    if (waiters === undefined) return;
+    this.logWaiters.delete(message);
+    for (const resolve of waiters) resolve();
   }
 
   waitForLog(message: string): Promise<void> {

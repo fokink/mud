@@ -37,7 +37,7 @@ async function join(
   return withDeadline(reader.next(), REQUEST_TIMEOUT_MS, `${id} response`);
 }
 
-test('tracks every current-Server invalidation without clearing a serving rollback', () => {
+test('tracks every current-Server invalidation without clearing a serving rollback', async () => {
   const servers = new VoteServerTracker();
   const log = (msg: string, pid?: number) => {
     servers.track(JSON.stringify(pid === undefined ? { msg } : { msg, pid }));
@@ -56,6 +56,7 @@ test('tracks every current-Server invalidation without clearing a serving rollba
   ).toBeUndefined();
   expect(log('server process ready', 303)).toBeUndefined();
   expect(log('replacement server ready', 303)).toBe(303);
+  expect(log('previous server retired', 202)).toBe(303);
   expect(log('previous server retired', 303)).toBeUndefined();
   expect(log('server process ready', 404)).toBeUndefined();
   expect(log('server ready', 404)).toBe(404);
@@ -65,7 +66,23 @@ test('tracks every current-Server invalidation without clearing a serving rollba
   expect(log(SWITCH_PREVIOUS_RETIRED)).toBeUndefined();
   expect(log('server process ready', 606)).toBeUndefined();
   expect(log('server ready', 606)).toBe(606);
-  expect(log('server lost during shutdown')).toBeUndefined();
+
+  const reason = 'server lost during shutdown';
+  servers.track(
+    JSON.stringify({ msg: SWITCH_KEEPS_SERVING, pid: 606, reason }),
+  );
+  expect(servers.currentServerPid).toBe(606);
+  servers.track(
+    JSON.stringify({
+      msg: 'pending request failed',
+      reason: 'executor closed',
+    }),
+  );
+  expect(servers.currentServerPid).toBe(606);
+  const lost = servers.waitForLog(reason);
+  servers.track(JSON.stringify({ msg: 'pending request failed', reason }));
+  expect(servers.currentServerPid).toBeUndefined();
+  await lost;
   expect(servers.serverPids).toEqual([101, 202, 303, 404, 505, 606]);
 });
 
