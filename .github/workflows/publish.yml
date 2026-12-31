@@ -184,8 +184,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          # gh release view can report "release not found" even when the REST lookup failed.
+          tag=$(jq -rn --arg tag "$GITHUB_REF_NAME" '$tag | @uri')
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+          if gh api --include "repos/{owner}/{repo}/releases/tags/$tag" >"$out/response" 2>"$out/error"; then
             echo "Skip $GITHUB_REF_NAME: GitHub Release already exists"
             exit 0
+          else
+            probe_status=$?
+            if ! read -r protocol code _ <"$out/response" || [[ $protocol != HTTP/* || $code != 404 ]]; then
+              cat "$out/response"
+              cat "$out/error" >&2
+              exit "$probe_status"
+            fi
           fi
           gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
