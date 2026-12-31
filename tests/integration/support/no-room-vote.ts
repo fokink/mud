@@ -13,11 +13,8 @@ import { killPids } from './two-process-harness.ts';
 const PORTAL_ENTRY = join(
   import.meta.dir,
   '..',
-  '..',
-  '..',
-  'examples',
-  'vote',
-  'portal.ts',
+  'fixtures',
+  'no-room-vote-portal.ts',
 );
 const START_TIMEOUT_MS = 20_000;
 const STOP_TIMEOUT_MS = 20_000;
@@ -45,6 +42,9 @@ export const SWITCH_PREVIOUS_LOST =
   'server switch failed because the previous server was lost; restarting the previous version';
 export const SWITCH_PREVIOUS_RETIRED =
   'server switch failed after the previous server retired; restarting the previous version';
+export const SWITCH_CANDIDATE_HELLO_HELD = 'test vote candidate hello held';
+export const SWITCH_CANDIDATE_PREPARED_HELD =
+  'test vote candidate prepared held';
 
 const CURRENT_SERVER_LOST = new Set([
   'server process lost',
@@ -59,8 +59,14 @@ const ROLLBACK_WITHOUT_CURRENT = new Set([
 export class VoteServerTracker {
   readonly serverPids: number[] = [];
   currentServerPid: number | undefined;
+  private currentServerSealed = false;
   private readonly seenLogs = new Set<string>();
   private readonly logWaiters = new Map<string, Set<() => void>>();
+
+  sealCurrentServer(): void {
+    this.currentServerSealed = true;
+    this.currentServerPid = undefined;
+  }
 
   track(line: string): void {
     let entry: Record<string, unknown>;
@@ -105,7 +111,7 @@ export class VoteServerTracker {
       msg === 'server ready' || msg === 'replacement server ready';
     if (!current && msg !== 'server process ready') return;
     if (!this.serverPids.includes(pid)) this.serverPids.push(pid);
-    if (current) this.currentServerPid = pid;
+    if (current && !this.currentServerSealed) this.currentServerPid = pid;
   }
 
   private recordLog(message: string): void {
@@ -142,6 +148,7 @@ function portalAddress(
 
 export async function startVotePortal(
   databasePath: string,
+  options: { holdCandidate?: 'hello' | 'prepared' } = {},
 ): Promise<VotePortal> {
   const child = Bun.spawn({
     cmd: [process.execPath, 'run', PORTAL_ENTRY],
@@ -152,12 +159,14 @@ export async function startVotePortal(
       ...process.env,
       PORTAL_PORT: '0',
       VOTE_DATABASE_PATH: databasePath,
+      VOTE_HOLD_CANDIDATE: options.holdCandidate ?? '',
     },
   });
   const stdoutReader = new LineReader(child.stdout);
   const stderr = new Response(child.stderr).text();
   const servers = new VoteServerTracker();
   const { serverPids } = servers;
+  void child.exited.then(() => servers.sealCurrentServer());
   let url: string | undefined;
   let controlUrl: string | undefined;
   let pump: Promise<void> | undefined;
@@ -207,6 +216,7 @@ export async function startVotePortal(
     let stopped: Promise<void> | undefined;
     const stop = (): Promise<void> => {
       stopped ??= (async () => {
+        servers.sealCurrentServer();
         if (child.exitCode === null) {
           child.kill('SIGTERM');
           try {
@@ -229,6 +239,10 @@ export async function startVotePortal(
       return stopped;
     };
     const signalCurrentServer = (): boolean => {
+      if (child.exitCode !== null) {
+        servers.sealCurrentServer();
+        return false;
+      }
       const pid = servers.currentServerPid;
       if (pid === undefined) return false;
       process.kill(pid, 'SIGUSR2');

@@ -11,6 +11,7 @@ import {
   SWITCH_KEEPS_SERVING,
   SWITCH_PREVIOUS_LOST,
   SWITCH_PREVIOUS_RETIRED,
+  SWITCH_CANDIDATE_HELLO_HELD,
   SWITCH_STARTED,
   VoteServerTracker,
 } from './support/no-room-vote.ts';
@@ -91,8 +92,9 @@ test('invalidates the current PID when a v1-to-v1 switch loses its previous Serv
   let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
   let failure: unknown;
   try {
-    portal = await startVotePortal(database.path);
+    portal = await startVotePortal(database.path, { holdCandidate: 'hello' });
     const started = portal.waitForLog(SWITCH_STARTED);
+    const candidateHeld = portal.waitForLog(SWITCH_CANDIDATE_HELLO_HELD);
     const rolledBack = portal.waitForLog(SWITCH_PREVIOUS_LOST);
     const responsePromise = fetch(portal.controlUrl, {
       method: 'POST',
@@ -100,6 +102,11 @@ test('invalidates the current PID when a v1-to-v1 switch loses its previous Serv
       body: JSON.stringify({ version: 'v1' }),
     });
     await withDeadline(started, SWITCH_TIMEOUT_MS, 'v1-to-v1 switch start');
+    await withDeadline(
+      candidateHeld,
+      SWITCH_TIMEOUT_MS,
+      'candidate hello hold',
+    );
     const previousPid = portal.currentServerPid;
     if (previousPid === undefined) {
       throw new Error('missing current vote Server while switch is preparing');
@@ -117,6 +124,53 @@ test('invalidates the current PID when a v1-to-v1 switch loses its previous Serv
       error: 'switch failed',
     });
     await withDeadline(rolledBack, SWITCH_TIMEOUT_MS, 'v1-to-v1 rollback');
+    expect(portal.currentServerPid).toBeUndefined();
+    expect(portal.signalCurrentServer()).toBe(false);
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await portal?.stop().catch((error: unknown) => {
+      if (failure === undefined) throw error;
+    });
+    database.remove();
+  }
+}, 120_000);
+
+test('seals the current PID when a Portal stops with no pending requests', async () => {
+  const database = tempDatabase({ prefix: 'mud-no-room-vote-stop-' });
+  let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+  let failure: unknown;
+  try {
+    portal = await startVotePortal(database.path);
+    expect(portal.currentServerPid).toEqual(expect.any(Number));
+    await portal.stop();
+    expect(portal.currentServerPid).toBeUndefined();
+    expect(portal.signalCurrentServer()).toBe(false);
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await portal?.stop().catch((error: unknown) => {
+      if (failure === undefined) throw error;
+    });
+    database.remove();
+  }
+}, 120_000);
+
+test('seals the current PID when the Portal exits before its output pump observes loss', async () => {
+  const database = tempDatabase({ prefix: 'mud-no-room-vote-exit-' });
+  let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+  let failure: unknown;
+  try {
+    portal = await startVotePortal(database.path);
+    expect(portal.currentServerPid).toEqual(expect.any(Number));
+    portal.child.kill('SIGKILL');
+    await withDeadline(
+      portal.child.exited,
+      SWITCH_TIMEOUT_MS,
+      'vote Portal forced exit',
+    );
     expect(portal.currentServerPid).toBeUndefined();
     expect(portal.signalCurrentServer()).toBe(false);
   } catch (error) {
