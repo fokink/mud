@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+import { read } from 'mud-framework-core';
 import type { StorageBackend, StorageTransaction } from 'mud-framework-core';
 import { SqliteBackend } from 'mud-framework-storage-sqlite';
 
@@ -33,8 +34,24 @@ async function initializeVoteSchema(backend: StorageBackend): Promise<void> {
 async function createSchema(tx: StorageTransaction): Promise<void> {
   await tx.execute(
     `CREATE TABLE IF NOT EXISTS vote_subscribers (
-       session_id TEXT PRIMARY KEY
+       session_id TEXT PRIMARY KEY,
+       expires_at_ms INTEGER NOT NULL DEFAULT 0
      )`,
+  );
+  // A pre-lease row carries no evidence of a recent join. Expire it rather
+  // than renewing every historical connection on the first upgrade.
+  const lease = await tx.read(
+    read(
+      "SELECT 1 FROM pragma_table_info('vote_subscribers') WHERE name = 'expires_at_ms'",
+    ),
+  );
+  if (lease.length === 0) {
+    await tx.execute(
+      'ALTER TABLE vote_subscribers ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  await tx.execute(
+    'CREATE INDEX IF NOT EXISTS vote_subscribers_expiry ON vote_subscribers (expires_at_ms)',
   );
   await tx.execute(
     `CREATE TABLE IF NOT EXISTS vote_totals (

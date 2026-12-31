@@ -31,7 +31,7 @@ async function join(
 }
 
 describe('no-room vote across a real Portal and Server switch', () => {
-  test('keeps both anonymous sockets, accumulates one SQLite total, and broadcasts one event id', async () => {
+  test('keeps both sockets and unexpired leases, accumulates one SQLite total, and broadcasts one event id', async () => {
     const database = tempDatabase({ prefix: 'mud-no-room-vote-' });
     let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
     let alice: WebSocket | undefined;
@@ -148,7 +148,7 @@ describe('no-room vote across a real Portal and Server switch', () => {
       for (let i = 0; i < 2; i += 1) {
         if (i === 1) {
           // Receiving a WebSocket frame does not mean the Server processed its
-          // only credit. An idempotent join travels behind that credit on the
+          // only credit. A lease renewal travels behind that credit on the
           // same ordered IPC channel, unlike a second OS signal.
           const rejoin = await join(alice, aliceFrames, 'alice-rejoin');
           expect(rejoin).toEqual({ ...aliceJoin, id: 'alice-rejoin' });
