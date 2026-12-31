@@ -70,6 +70,7 @@ function stalledExtension() {
   };
   return {
     extension,
+    started: () => registrar !== undefined,
     finish: () => gate.resolve(),
     /** The registrar the pending `register` was given. */
     registrar: (): ExtensionRegistrar => {
@@ -118,6 +119,90 @@ function stopAsTheStartReturns(stop: (portal: IpcChannel) => void) {
 
 describe('stop requests while the start is running', () => {
   afterEach(() => vi.useRealTimers());
+
+  test('a close in the prepare log prevents sending prepared even during buffered hello replay', async () => {
+    const attempted: string[] = [];
+    const h = activationHarness({
+      buffered: [{ type: 'hello' }],
+      wrapChannel: (channel) => ({
+        ...channel,
+        send(message) {
+          attempted.push(message.type);
+          channel.send(message);
+        },
+      }),
+      onLog(line, portal) {
+        if (line.msg === 'server prepared; waiting for activation') {
+          portal.close('portal gone');
+        }
+      },
+    });
+
+    expect(await rejectionOf(h.done)).toBeInstanceOf(ServerChannelClosedError);
+    expect(attempted).toEqual([]);
+    expect(h.created()).toBe(0);
+    expect(h.logs().filter((line) => line.level === 'error')).toMatchObject([
+      { code: 'IPC_CHANNEL_CLOSED', reason: 'portal gone' },
+    ]);
+  });
+
+  test.each([
+    ['activation received; starting server', 0],
+    ['storage capability degraded', 1],
+  ] as const)(
+    'a close in the "%s" log stops before registration and leaves no open storage',
+    async (message, opened) => {
+      vi.useFakeTimers();
+      const storage = countedBackend();
+      const stalled = stalledExtension();
+      const h = activationHarness({
+        abortTimeoutMs: BUDGET_MS,
+        createBackend: () => Promise.resolve(storage.backend),
+        extensions: [stalled.extension],
+        onLog(line, portal) {
+          if (line.msg === message) portal.close('portal gone');
+        },
+      });
+
+      const failure = rejectionOf(h.done);
+      hello(h);
+      activate(h);
+      await advanceTimersByTime(BUDGET_MS);
+
+      expect(Bun.peek.status(h.done)).toBe('rejected');
+      expect(await failure).toBeInstanceOf(ServerChannelClosedError);
+      expect(h.created()).toBe(opened);
+      expect(stalled.started()).toBe(false);
+      expect(storage.closes()).toBe(opened);
+      expect(types(h)).toEqual(['prepared']);
+      expect(h.logs().filter((line) => line.level === 'error')).toMatchObject([
+        { code: 'IPC_CHANNEL_CLOSED', reason: 'portal gone' },
+      ]);
+    },
+  );
+
+  test('a close while reading register cannot start the hook after storage closes', async () => {
+    const storage = countedBackend();
+    const stalled = stalledExtension();
+    const h = activationHarness({
+      createBackend: () => Promise.resolve(storage.backend),
+      extensions: [
+        {
+          name: 'stalled',
+          get register() {
+            h.portal.close('portal gone');
+            return stalled.extension.register.bind(stalled.extension);
+          },
+        },
+      ],
+    });
+
+    hello(h);
+    activate(h);
+    expect(await rejectionOf(h.done)).toBeInstanceOf(ServerChannelClosedError);
+    expect(storage.closes()).toBe(1);
+    expect(stalled.started()).toBe(false);
+  });
 
   test('the startup stop budget includes the first shutdown log', async () => {
     vi.useFakeTimers();

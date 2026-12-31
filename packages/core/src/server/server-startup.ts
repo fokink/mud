@@ -98,12 +98,13 @@ export class ServerStartup {
     } catch (error) {
       throw this.failure(error);
     }
+    if (this.released) throw releasedError();
     let backend: StorageBackend;
     try {
-      backend = await this.resources.open(
-        (context) => options.createBackend(context),
-        this.stop.signal,
-      );
+      // A hook getter can itself stop the start. Read it before open checks
+      // the signal and publishes the pending acquisition.
+      const createBackend = options.createBackend.bind(options);
+      backend = await this.resources.open(createBackend, this.stop.signal);
     } catch (error) {
       throw this.failure(
         new ServerStartupError(
@@ -242,6 +243,8 @@ async function registerExtensions(
     const unmet = unmetRequirements(capabilities, extension.requires ?? {});
     if (unmet.length === 0) {
       const owner = extension.name;
+      const register = extension.register.bind(extension);
+      if (released.aborted) break;
       const hook = resources.hook(owner, released);
       const registrar: ExtensionRegistrar = {
         register: (method, handler, options) => {
@@ -251,7 +254,7 @@ async function registerExtensions(
         },
       };
       try {
-        const step = extension.register(registrar, hook.context);
+        const step = register(registrar, hook.context);
         // Synchronous registration must lose its authority before even a
         // queued microtask can run. For async hooks revoke at settlement.
         if (step !== undefined) {

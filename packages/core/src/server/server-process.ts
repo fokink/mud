@@ -213,11 +213,12 @@ class ServerProcess {
    */
   private async begin(): Promise<void> {
     this.parentWatch.start();
-    this.channel.onMessage((raw) => {
-      this.onMessage(raw);
-    });
+    // onMessage can replay the whole handshake. Observe a close even inside it.
     this.channel.onClose((reason) => {
       this.onChannelClose(reason);
+    });
+    this.channel.onMessage((raw) => {
+      this.onMessage(raw);
     });
     await this.activation.promise;
   }
@@ -377,6 +378,8 @@ class ServerProcess {
       { pid: process.pid },
       'server prepared; waiting for activation',
     );
+    // A log sink can synchronously close the link before the barrier.
+    if (this.phase !== 'preparing') return;
     try {
       this.sendBarrier(preparedMessage(process.pid), 'prepared');
     } catch (error) {
@@ -392,6 +395,8 @@ class ServerProcess {
         { pid: process.pid },
         'activation received; starting server',
       );
+      // Never let beginStarting overwrite a stop that took over in the log.
+      if (this.phase !== 'preparing') return;
       void startAndServe(this.activationDeps()).catch((error: unknown) => {
         this.activation.reject(error);
       });

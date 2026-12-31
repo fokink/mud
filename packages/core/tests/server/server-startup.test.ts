@@ -224,28 +224,32 @@ describe('ServerStartup', () => {
     },
   );
 
-  test('a stop during option validation cannot open storage after cleanup', async () => {
-    const h = harness();
-    let created = false;
-    const deps = h.deps({
-      createBackend: () => {
-        created = true;
-        return new MemoryStorageBackend();
-      },
-    });
-    const startup = new ServerStartup(deps);
-    Object.defineProperty(deps.options, 'timeoutMs', {
-      get() {
-        startup.release('shutdown', 'stopped during validation');
-        void startup.resources.close(1000);
-        return 1000;
-      },
-    });
-    expect((await rejectionOf(startup.run())).message).toContain('released');
-    await startup.resources.close(1000);
-    expect(created).toBe(false);
-    expect(h.logs()).toEqual([]);
-  });
+  test.each(['timeoutMs', 'createBackend'] as const)(
+    'a stop while reading %s cannot open storage after cleanup',
+    async (option) => {
+      const h = harness();
+      let created = false;
+      const deps = h.deps({
+        createBackend: () => {
+          created = true;
+          return new MemoryStorageBackend();
+        },
+      });
+      const startup = new ServerStartup(deps);
+      const value = deps.options[option];
+      Object.defineProperty(deps.options, option, {
+        get() {
+          startup.release('shutdown', 'stopped while reading options');
+          void startup.resources.close(1000);
+          return value;
+        },
+      });
+      expect((await rejectionOf(startup.run())).message).toContain('released');
+      await startup.resources.close(1000);
+      expect(created).toBe(false);
+      expect(h.logs()).toEqual([]);
+    },
+  );
 
   test('throws ServerStartupError when the backend cannot be created', async () => {
     const test1 = harness();
