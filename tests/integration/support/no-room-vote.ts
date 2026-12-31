@@ -13,6 +13,15 @@ import { killPids } from './two-process-harness.ts';
 const PORTAL_ENTRY = join(
   import.meta.dir,
   '..',
+  '..',
+  '..',
+  'examples',
+  'vote',
+  'portal.ts',
+);
+const HELD_PORTAL_ENTRY = join(
+  import.meta.dir,
+  '..',
   'fixtures',
   'no-room-vote-portal.ts',
 );
@@ -32,6 +41,7 @@ export interface VotePortal {
   /** Sends the signal only when the Portal still reports a current Server. */
   readonly signalCurrentServer: () => boolean;
   readonly waitForLog: (message: string) => Promise<void>;
+  readonly observeNextLog: VoteServerTracker['observeNextLog'];
   readonly stop: () => Promise<void>;
 }
 
@@ -78,16 +88,19 @@ export class VoteServerTracker {
     }
     const { msg, pid, reason } = entry;
     if (typeof msg !== 'string') return;
+    this.updateServer(msg, pid, reason);
     this.recordLog(msg);
+  }
 
+  private updateServer(msg: string, pid: unknown, reason: unknown): void {
     // The ledger reports shutdown loss only as a reason on each pending
     // request failure. Neither this diagnostic nor the rollbacks carry a pid.
     if (
       msg === 'pending request failed' &&
       reason === 'server lost during shutdown'
     ) {
-      this.recordLog(reason);
       this.currentServerPid = undefined;
+      this.recordLog(reason);
       return;
     }
     if (ROLLBACK_WITHOUT_CURRENT.has(msg)) {
@@ -119,18 +132,23 @@ export class VoteServerTracker {
     const waiters = this.logWaiters.get(message);
     if (waiters === undefined) return;
     this.logWaiters.delete(message);
-    for (const resolve of waiters) resolve();
+    for (const notify of waiters) notify();
   }
 
   waitForLog(message: string): Promise<void> {
     if (this.seenLogs.has(message)) return Promise.resolve();
+    return this.observeNextLog(message, () => undefined);
+  }
+
+  /** Sample synchronously after this line updates the PID, before the pump can read the next line. */
+  observeNextLog<T>(message: string, observe: () => T): Promise<T> {
     return new Promise((resolve) => {
       let waiters = this.logWaiters.get(message);
       if (waiters === undefined) {
         waiters = new Set();
         this.logWaiters.set(message, waiters);
       }
-      waiters.add(resolve);
+      waiters.add(() => resolve(Promise.try(observe)));
     });
   }
 }
@@ -150,8 +168,10 @@ export async function startVotePortal(
   databasePath: string,
   options: { holdCandidate?: 'hello' | 'prepared' } = {},
 ): Promise<VotePortal> {
+  const entry =
+    options.holdCandidate === undefined ? PORTAL_ENTRY : HELD_PORTAL_ENTRY;
   const child = Bun.spawn({
-    cmd: [process.execPath, 'run', PORTAL_ENTRY],
+    cmd: [process.execPath, 'run', entry],
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -258,6 +278,8 @@ export async function startVotePortal(
       },
       signalCurrentServer,
       waitForLog: (message: string) => servers.waitForLog(message),
+      observeNextLog: (message, observe) =>
+        servers.observeNextLog(message, observe),
       stop,
     };
   } catch (error) {

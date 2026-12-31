@@ -1,3 +1,5 @@
+// Only for tests that hold the candidate handshake. Keep the Portal wiring
+// and switch endpoint in sync with examples/vote/portal.ts.
 import { join } from 'node:path';
 
 import { WsTransport } from 'mud-framework-connector-ws';

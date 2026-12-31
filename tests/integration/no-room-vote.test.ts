@@ -61,9 +61,14 @@ test('tracks every current-Server invalidation without clearing a serving rollba
   expect(log('previous server retired', 303)).toBeUndefined();
   expect(log('server process ready', 404)).toBeUndefined();
   expect(log('server ready', 404)).toBe(404);
+  const atRollback = servers.observeNextLog(
+    SWITCH_PREVIOUS_LOST,
+    () => servers.currentServerPid,
+  );
   expect(log(SWITCH_PREVIOUS_LOST)).toBeUndefined();
   expect(log('server process ready', 505)).toBeUndefined();
   expect(log('server ready', 505)).toBe(505);
+  expect(await atRollback).toBeUndefined();
   expect(log(SWITCH_PREVIOUS_RETIRED)).toBeUndefined();
   expect(log('server process ready', 606)).toBeUndefined();
   expect(log('server ready', 606)).toBe(606);
@@ -89,13 +94,20 @@ test('tracks every current-Server invalidation without clearing a serving rollba
 
 test('invalidates the current PID when a v1-to-v1 switch loses its previous Server while preparing', async () => {
   const database = tempDatabase({ prefix: 'mud-no-room-vote-rollback-' });
-  let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+  let stopPortal: (() => Promise<void>) | undefined;
   let failure: unknown;
   try {
-    portal = await startVotePortal(database.path, { holdCandidate: 'hello' });
+    const portal = await startVotePortal(database.path, {
+      holdCandidate: 'hello',
+    });
+    stopPortal = portal.stop;
     const started = portal.waitForLog(SWITCH_STARTED);
     const candidateHeld = portal.waitForLog(SWITCH_CANDIDATE_HELLO_HELD);
-    const rolledBack = portal.waitForLog(SWITCH_PREVIOUS_LOST);
+    // Recovery can grant a new Server before the HTTP response is consumed.
+    const rolledBack = portal.observeNextLog(SWITCH_PREVIOUS_LOST, () => ({
+      currentServerPid: portal.currentServerPid,
+      signalSent: portal.signalCurrentServer(),
+    }));
     const responsePromise = fetch(portal.controlUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -123,14 +135,18 @@ test('invalidates the current PID when a v1-to-v1 switch loses its previous Serv
       ok: false,
       error: 'switch failed',
     });
-    await withDeadline(rolledBack, SWITCH_TIMEOUT_MS, 'v1-to-v1 rollback');
-    expect(portal.currentServerPid).toBeUndefined();
-    expect(portal.signalCurrentServer()).toBe(false);
+    const atRollback = await withDeadline(
+      rolledBack,
+      SWITCH_TIMEOUT_MS,
+      'v1-to-v1 rollback',
+    );
+    expect(atRollback.currentServerPid).toBeUndefined();
+    expect(atRollback.signalSent).toBe(false);
   } catch (error) {
     failure = error;
     throw error;
   } finally {
-    await portal?.stop().catch((error: unknown) => {
+    await stopPortal?.().catch((error: unknown) => {
       if (failure === undefined) throw error;
     });
     database.remove();
