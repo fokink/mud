@@ -171,7 +171,20 @@ function checkCode(file: string, source: ts.SourceFile): void {
 // Prove closure by checking every edge, not only those a bundler retains.
 // Every entry and every local edge from production must resolve to another
 // checked production module. This covers cycles and disconnected files too.
-async function checkPackage(root: string): Promise<void> {
+type CheckStage = 'creation' | 'inspection' | 'release' | 'close';
+
+type CheckProgress = {
+  file: string;
+  stage: CheckStage;
+  completed: number;
+  total: number;
+  elapsedMs: number;
+};
+
+async function checkPackage(
+  root: string,
+  onProgress?: (progress: CheckProgress) => void,
+): Promise<void> {
   const manifest: Record<string, unknown> = await Bun.file(
     join(root, 'package.json'),
   ).json();
@@ -224,24 +237,54 @@ async function checkPackage(root: string): Promise<void> {
     checkEntry(manifest[key]);
   }
 
-  await using api = new API();
-  for (const file of files) {
-    await using lease = await api.createSourceFileFromFile(join(root, file));
-    const source = lease.sourceFile;
-    checkCode(file, source);
-    // TypeScript retains type-only imports, re-exports and import('...').T.
-    for (const node of source.imports) {
-      if (!ts.isStringLiteralLikeNode(node))
-        throw new Error(`${file}: unknown import`);
-      if (node.text === 'bun' && isIpcTypeImport(node.parent)) continue;
-      checkEdge(file, node.text);
+  let currentFile = files.values().next().value ?? 'package.json';
+  let stage: CheckStage = 'creation';
+  let completed = 0;
+  const startedAt = performance.now();
+  const progressTimer = onProgress
+    ? setTimeout(() => {
+        onProgress({
+          file: currentFile,
+          stage,
+          completed,
+          total: files.size,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+      }, 4500)
+    : undefined;
+
+  try {
+    await using api = new API();
+    for (const file of files) {
+      currentFile = file;
+      stage = 'creation';
+      {
+        await using lease = await api.createSourceFileFromFile(
+          join(root, file),
+        );
+        const source = lease.sourceFile;
+        stage = 'inspection';
+        checkCode(file, source);
+        // TypeScript retains type-only imports, re-exports and import('...').T.
+        for (const node of source.imports) {
+          if (!ts.isStringLiteralLikeNode(node))
+            throw new Error(`${file}: unknown import`);
+          if (node.text === 'bun' && isIpcTypeImport(node.parent)) continue;
+          checkEdge(file, node.text);
+        }
+        for (const reference of [
+          ...source.referencedFiles,
+          ...source.typeReferenceDirectives,
+        ]) {
+          checkEdge(file, reference.fileName);
+        }
+        stage = 'release';
+      }
+      completed++;
     }
-    for (const reference of [
-      ...source.referencedFiles,
-      ...source.typeReferenceDirectives,
-    ]) {
-      checkEdge(file, reference.fileName);
-    }
+    stage = 'close';
+  } finally {
+    if (progressTimer !== undefined) clearTimeout(progressTimer);
   }
 }
 
@@ -274,8 +317,14 @@ async function checkFixture(
 
 describe('core package boundary (INV-015, INV-016)', () => {
   test('keeps the public graph and all production and type modules independent', async () => {
-    await checkPackage(core);
-  });
+    await checkPackage(core, (progress) => {
+      console.warn(
+        `[core-boundary] slow path: file=${progress.file} stage=${progress.stage} ` +
+          `completed=${progress.completed}/${progress.total} ` +
+          `elapsed=${progress.elapsedMs}ms`,
+      );
+    });
+  }, 15_000);
 
   test('rejects a backend re-export behind a local barrel', async () => {
     const error = await rejectionOf(
