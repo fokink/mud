@@ -133,6 +133,8 @@ class ServerProcess {
    * never retried, so this does not prove the link is closed.
    */
   private channelClosed = false;
+  /** A synchronous close cannot decide activation until the prepared send returns. */
+  private sendingPrepared?: { closeReason?: string };
 
   constructor(options: ServerRuntimeOptions) {
     this.options = options;
@@ -215,6 +217,11 @@ class ServerProcess {
     this.parentWatch.start();
     // onMessage can replay the whole handshake. Observe a close even inside it.
     this.channel.onClose((reason) => {
+      this.channelClosed = true;
+      if (this.sendingPrepared) {
+        this.sendingPrepared.closeReason = reason;
+        return;
+      }
       this.onChannelClose(reason);
     });
     this.channel.onMessage((raw) => {
@@ -380,12 +387,18 @@ class ServerProcess {
     );
     // A log sink can synchronously close the link before the barrier.
     if (this.phase !== 'preparing') return;
+    // Portal can close during delivery, or the logger can close while reporting
+    // a failed send. Only a successful send leaves the close to fail activation.
+    this.sendingPrepared = {};
     try {
       this.sendBarrier(preparedMessage(process.pid), 'prepared');
     } catch (error) {
-      // Fail activation rather than leave run() waiting for a missing activate.
       this.phase = 'shutting-down';
       this.activation.reject(error);
+    } finally {
+      const { closeReason } = this.sendingPrepared;
+      this.sendingPrepared = undefined;
+      if (closeReason !== undefined) this.onChannelClose(closeReason);
     }
   }
 
@@ -512,10 +525,8 @@ class ServerProcess {
    * cannot leave a second writer behind.
    */
   private onChannelClose(reason: string): void {
-    this.channelClosed = true;
     if (this.phase === 'shutting-down') {
-      // Our own `close` at the end of an orderly shutdown, or the close that an
-      // abort already issued.
+      // Shutdown, an abort or a failed start already owns the outcome.
       return;
     }
     this.enterShuttingDown();

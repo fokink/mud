@@ -1,11 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 
-import { rejectionOf, tick } from 'mud-framework-test-support';
+import { recordingLogger, rejectionOf, tick } from 'mud-framework-test-support';
 
+import { ServerChannelClosedError } from '../../src/server/server-process.ts';
 import { ServerStartupError } from '../../src/server/server-startup.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';
+import { createInMemoryChannelPair } from '../fixtures/in-memory-channel.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
+import { runServerProcessWithTestOptions } from '../support/run-server-process.ts';
 import {
+  answerHandshake,
   echoRegistration,
   messageTypes,
   received,
@@ -14,7 +18,106 @@ import {
   startupFailure,
 } from '../support/server-process.ts';
 
+/** Keep the caller's actual hooks and getters intact through the process entry. */
+function startupLink() {
+  const [portal, channel] = createInMemoryChannelPair();
+  const { logger, lines } = recordingLogger();
+  const messages: unknown[] = [];
+  portal.onMessage((raw) => {
+    messages.push(raw);
+    if (answerHandshake(portal, raw)) {
+      portal.send({ type: 'shutdown', timeoutMs: 1000 });
+    }
+  });
+  return {
+    portal,
+    options: { channel, logger, timeoutMs: 1000, parentCheckIntervalMs: 0 },
+    messages,
+    errors: () =>
+      lines.filter((line) => line.level === 'error').map((line) => line.fields),
+  };
+}
+
 describe('runServerProcess startup', () => {
+  test.each(['createBackend', 'register'] as const)(
+    'reaches ready with the original receivers without inspecting %s.name',
+    async (hook) => {
+      const h = startupLink();
+      const receivers: unknown[] = [];
+      function register(this: unknown) {
+        receivers.push(this);
+      }
+      function createBackend(this: unknown) {
+        receivers.push(this);
+        return new MemoryStorageBackend();
+      }
+      const extension = { name: 'echo', register };
+      const options = { ...h.options, extensions: [extension], createBackend };
+      const callback = hook === 'createBackend' ? createBackend : register;
+      Object.defineProperty(callback, 'name', {
+        get() {
+          throw new Error('hook name unavailable');
+        },
+      });
+
+      const done = runServerProcessWithTestOptions(options);
+      h.portal.send({ type: 'hello' });
+      await done;
+      expect(receivers[0]).toBe(options);
+      expect(receivers[1]).toBe(extension);
+      expect(messageTypes(h.messages)).toContain('ready');
+      expect(h.errors()).toEqual([]);
+    },
+  );
+
+  test.each(['disconnect', 'shutdown'] as const)(
+    'a createBackend getter failure wins over a subsequent same-turn %s',
+    async (stop) => {
+      const h = startupLink();
+      const done = runServerProcessWithTestOptions({
+        ...h.options,
+        extensions: [],
+        get createBackend(): never {
+          throw new Error('factory unavailable');
+        },
+      });
+      h.portal.send({ type: 'hello' });
+      const reason =
+        'storage backend could not be created: factory unavailable';
+      expect(h.errors()).toEqual([{ code: 'SERVER_STARTUP_FAILED', reason }]);
+      if (stop === 'disconnect') h.portal.close('portal gone');
+      else h.portal.send({ type: 'shutdown', timeoutMs: 1000 });
+
+      expect((await startupFailure(done)).reason).toBe(reason);
+      expect(h.errors()).toHaveLength(1);
+      expect(messageTypes(h.messages)).toEqual(['prepared']);
+    },
+  );
+
+  test('a disconnect in the createBackend getter prevents calling the factory', async () => {
+    const h = startupLink();
+    let created = false;
+    const done = runServerProcessWithTestOptions({
+      ...h.options,
+      extensions: [],
+      get createBackend() {
+        h.portal.close('portal gone');
+        return () => {
+          created = true;
+          return new MemoryStorageBackend();
+        };
+      },
+    });
+    h.portal.send({ type: 'hello' });
+
+    expect(await rejectionOf(done)).toBeInstanceOf(ServerChannelClosedError);
+    expect(h.errors()).toEqual([
+      { code: 'IPC_CHANNEL_CLOSED', reason: 'portal gone' },
+    ]);
+    expect(created).toBe(false);
+    expect(messageTypes(h.messages)).toEqual(['prepared']);
+  });
+
   test('sends ready with the backend declaration', async () => {
     const backend = new MemoryStorageBackend({
       capabilities: {
