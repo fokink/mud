@@ -1,18 +1,18 @@
 import { describe, expect, test, vi } from 'bun:test';
 
-import { createJsonLogger, IpcExecutor, read } from 'mud-framework-core';
+import { createJsonLogger, IpcExecutor, read } from '@fokink/mud-core';
 import type {
   RequestContext,
   StorageBackend,
   WorkContext,
-} from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+} from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 import {
   nextTurn,
   parseJsonLine,
   rejectionOf,
   silentLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { requestOutcome } from '../../packages/core/src/server/request-runner.ts';
 import { ServerStartup } from '../../packages/core/src/server/server-startup.ts';

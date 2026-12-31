@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 
-import { withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import { waitForProcessExits } from './process-exit.ts';
 

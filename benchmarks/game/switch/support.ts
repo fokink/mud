@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { isProcessAlive, withDeadline } from 'mud-framework-test-support';
+import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
 
 import {
   isRecord,

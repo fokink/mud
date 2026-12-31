@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { parseJsonLine, withDeadline } from 'mud-framework-test-support';
+import { parseJsonLine, withDeadline } from '@fokink/mud-test-support';
 
 const EXIT_TIMEOUT_MS = 2000;
 const CHILD_CHANNEL_URL = new URL('../../src/ipc/bun-child.ts', import.meta.url)

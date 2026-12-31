@@ -2,14 +2,14 @@
 // and switch endpoint in sync with examples/vote/portal.ts.
 import { join } from 'node:path';
 
-import { WsTransport } from 'mud-framework-connector-ws';
+import { WsTransport } from '@fokink/mud-connector-ws';
 import {
   ConnectionLayer,
   createJsonLogger,
   IpcExecutor,
   spawnBunServer,
-} from 'mud-framework-core';
-import type { SpawnedServer } from 'mud-framework-core';
+} from '@fokink/mud-core';
+import type { SpawnedServer } from '@fokink/mud-core';
 
 import type { VoteVersion } from '../../../examples/vote/vote.ts';
 

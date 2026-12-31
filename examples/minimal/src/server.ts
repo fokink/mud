@@ -3,9 +3,9 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { read, runServerProcess } from 'mud-framework-core';
-import type { Extension } from 'mud-framework-core';
-import type { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { read, runServerProcess } from '@fokink/mud-core';
+import type { Extension } from '@fokink/mud-core';
+import type { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 import { openPlayersBackend } from './backend.ts';
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { tick } from 'mud-framework-test-support';
+import { tick } from '@fokink/mud-test-support';
 
 import type { Codec, Envelope, ServerFrame } from '../../src/shared/codec.ts';
 import { JsonCodec } from '../../src/shared/codec.ts';

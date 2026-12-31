@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { silentLogger } from 'mud-framework-test-support';
+import { silentLogger } from '@fokink/mud-test-support';
 
 import { SessionRouter } from '../../src/portal/session-router.ts';
 import type { UnbindResult } from '../../src/portal/session-router.ts';

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { openClient, tempDatabase } from 'mud-framework-test-support';
+import { openClient, tempDatabase } from '@fokink/mud-test-support';
 
 import {
   expectStartupTimeout,

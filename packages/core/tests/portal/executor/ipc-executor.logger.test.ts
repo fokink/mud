@@ -4,7 +4,7 @@ import {
   parseFrame,
   rejectionOf,
   throwingLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../../src/logging/json-logger.ts';
 import {

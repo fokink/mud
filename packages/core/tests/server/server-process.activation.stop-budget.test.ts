@@ -4,7 +4,7 @@ import {
   withDeadline,
   advanceTimersByTime,
   rejectionOf,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import type { IpcChannel } from '../../src/ipc/channel.ts';
 import type {

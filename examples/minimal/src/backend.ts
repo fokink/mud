@@ -1,4 +1,4 @@
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 /**
  * Opens the players database and creates its schema. Kept apart from

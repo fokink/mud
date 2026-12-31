@@ -1,11 +1,7 @@
 import { fileURLToPath } from 'node:url';
 
-import { WsTransport } from 'mud-framework-connector-ws';
-import {
-  ConnectionLayer,
-  IpcExecutor,
-  spawnBunServer,
-} from 'mud-framework-core';
+import { WsTransport } from '@fokink/mud-connector-ws';
+import { ConnectionLayer, IpcExecutor, spawnBunServer } from '@fokink/mud-core';
 
 import { readPort } from './ports.ts';
 import { shutdownPortal } from './shutdown.ts';

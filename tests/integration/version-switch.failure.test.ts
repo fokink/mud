@@ -8,7 +8,7 @@ import {
   rejectionOf,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { isServerSwitchError } from '../../packages/core/src/index.ts';
 import type {

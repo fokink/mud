@@ -8,7 +8,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { rejectionOf } from 'mud-framework-test-support';
+import { rejectionOf } from '@fokink/mud-test-support';
 import * as ts from 'typescript/ast';
 import { API } from 'typescript/async';
 
@@ -24,7 +24,7 @@ function checkDependencies(manifest: Record<string, unknown>): void {
     for (const [name, version] of Object.entries(value)) {
       if (
         field !== 'devDependencies' ||
-        name !== 'mud-framework-test-support' ||
+        name !== '@fokink/mud-test-support' ||
         version !== 'workspace:*'
       ) {
         throw new Error(`package.json: unexpected ${field}.${name}`);
@@ -54,7 +54,7 @@ const testGlobals = new Set([
 ]);
 const testImports = new Set([
   'bun:test',
-  'mud-framework-test-support',
+  '@fokink/mud-test-support',
   'node:fs',
   'node:path',
 ]);
@@ -282,10 +282,10 @@ describe('core package boundary (INV-015, INV-016)', () => {
       checkFixture({
         'src/index.ts': "export * from './relay';",
         'src/relay.ts':
-          "export { SqliteBackend } from 'mud-framework-storage-sqlite';",
+          "export { SqliteBackend } from '@fokink/mud-storage-sqlite';",
       }),
     );
-    expect(error.message).toBe('src/relay.ts -> mud-framework-storage-sqlite');
+    expect(error.message).toBe('src/relay.ts -> @fokink/mud-storage-sqlite');
   });
 
   test('rejects a lazy relative edge into a sibling package', async () => {
@@ -303,12 +303,10 @@ describe('core package boundary (INV-015, INV-016)', () => {
     const error = await rejectionOf(
       checkFixture({
         'src/private.d.ts':
-          "export type WS = import('mud-framework-connector-ws').WsTransport;",
+          "export type WS = import('@fokink/mud-connector-ws').WsTransport;",
       }),
     );
-    expect(error.message).toBe(
-      'src/private.d.ts -> mud-framework-connector-ws',
-    );
+    expect(error.message).toBe('src/private.d.ts -> @fokink/mud-connector-ws');
   });
 
   test('rejects a type-only edge to a test double, even via an extensionless directory', async () => {
@@ -350,13 +348,14 @@ describe('core package boundary (INV-015, INV-016)', () => {
   });
 
   test.each([
-    ["import 'mud-framework-connector-ws';", 'mud-framework-connector-ws'],
+    ["import '@fokink/mud-connector-ws';", '@fokink/mud-connector-ws'],
+    ["import '@fokink/mud-test-support';", '@fokink/mud-test-support'],
     ["import type { Driver } from 'pg';", 'pg'],
     ["export * from 'node:sqlite';", 'node:sqlite'],
     ["import { createServer } from 'node:net';", 'node:net'],
     [
-      "void import('mud-framework-storage-postgres');",
-      'mud-framework-storage-postgres',
+      "void import('@fokink/mud-storage-postgres');",
+      '@fokink/mud-storage-postgres',
     ],
     ['void import(`bun:sqlite`);', 'bun:sqlite'],
     ["const path = 'ws'; void import(path);", 'non-literal import()'],
@@ -407,17 +406,17 @@ describe('core package boundary (INV-015, INV-016)', () => {
       'tests/example.test.ts': `import 'bun:test';
         import '../src/index.ts';
         import './fixtures/fake.ts';`,
-      'tests/fixtures/fake.ts': `import 'mud-framework-test-support';
+      'tests/fixtures/fake.ts': `import '@fokink/mud-test-support';
         export const fake = { async start() {}, async stop() {} };`,
     });
   });
 
   test.each([
-    ['dependencies', { 'mud-framework-connector-ws': 'workspace:*' }],
-    ['optionalDependencies', { 'mud-framework-storage-sqlite': 'workspace:*' }],
+    ['dependencies', { '@fokink/mud-connector-ws': 'workspace:*' }],
+    ['optionalDependencies', { '@fokink/mud-storage-sqlite': 'workspace:*' }],
     ['peerDependencies', { pg: '*' }],
-    ['devDependencies', { 'mud-framework-test-support': 'npm:ws' }],
-    ['bundledDependencies', ['mud-framework-storage-postgres']],
+    ['devDependencies', { '@fokink/mud-test-support': 'npm:ws' }],
+    ['bundledDependencies', ['@fokink/mud-storage-postgres']],
   ] as const)('rejects adapters declared in %s', async (field, value) => {
     const error = await rejectionOf(checkFixture({}, { [field]: value }));
     expect(error.message).toContain(`package.json: unexpected ${field}`);

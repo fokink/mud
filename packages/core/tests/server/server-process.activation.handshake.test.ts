@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { silentLogger, tick } from 'mud-framework-test-support';
+import { silentLogger, tick } from '@fokink/mud-test-support';
 
 import { IpcExecutor } from '../../src/portal/executor/ipc-executor.ts';
 import { createInMemoryChannelPair } from '../fixtures/in-memory-channel.ts';

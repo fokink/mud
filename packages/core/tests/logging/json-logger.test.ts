@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { parseJsonLine as parseLine } from 'mud-framework-test-support';
+import { parseJsonLine as parseLine } from '@fokink/mud-test-support';
 
 import { JsonLogger, createJsonLogger } from '../../src/logging/json-logger.ts';
 import type { LogFields, LogLevel } from '../../src/logging/types.ts';

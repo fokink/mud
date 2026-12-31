@@ -5,7 +5,7 @@ import {
   isProcessAlive,
   rejectionOf,
   tempDatabase,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { read } from '../../packages/core/src/index.ts';
 import type { ServerExitStatus } from '../../packages/core/src/index.ts';

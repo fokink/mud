@@ -6,7 +6,7 @@ import {
   rejectionOf,
   throwingLogger,
   tick,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { createProcessChannel } from '../../src/ipc/bun-child.ts';
 import type { IpcChannel } from '../../src/ipc/channel.ts';

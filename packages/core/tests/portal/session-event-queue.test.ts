@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { recordingLogger } from 'mud-framework-test-support';
+import { recordingLogger } from '@fokink/mud-test-support';
 
 import type { ConnectionState } from '../../src/portal/connection-state.ts';
 import { EventBacklog } from '../../src/portal/event-backlog.ts';

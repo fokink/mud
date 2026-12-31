@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { rejectionOf, throwingLogger, tick } from 'mud-framework-test-support';
+import { rejectionOf, throwingLogger, tick } from '@fokink/mud-test-support';
 
 import { ServerStartupError } from '../../src/server/server-startup.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';

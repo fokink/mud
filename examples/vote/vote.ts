@@ -1,11 +1,11 @@
-import { BusinessError, read } from 'mud-framework-core';
+import { BusinessError, read } from '@fokink/mud-core';
 import type {
   Extension,
   RequestContext,
   StorageTransaction,
   WorkContext,
   WorkEvent,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 
 export type VoteVersion = 'v1' | 'v2';
 

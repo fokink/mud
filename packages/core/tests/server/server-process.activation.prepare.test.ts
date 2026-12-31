@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { withDeadline, tick } from 'mud-framework-test-support';
+import { withDeadline, tick } from '@fokink/mud-test-support';
 
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import {

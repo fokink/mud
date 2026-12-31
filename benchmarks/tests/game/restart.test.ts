@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { rejectionOf, withDeadline } from 'mud-framework-test-support';
+import { rejectionOf, withDeadline } from '@fokink/mud-test-support';
 
 import {
   measureRestart,

@@ -8,7 +8,7 @@ import {
   test,
 } from 'bun:test';
 
-import { advanceTimersByTime } from 'mud-framework-test-support';
+import { advanceTimersByTime } from '@fokink/mud-test-support';
 
 import { SendQueue } from '../src/send-queue.ts';
 import type {

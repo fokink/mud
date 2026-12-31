@@ -1,11 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { Buffer } from 'node:buffer';
 
-import type {
-  TransportConnection,
-  TransportHandlers,
-} from 'mud-framework-core';
-import { openClient, tick as settle } from 'mud-framework-test-support';
+import type { TransportConnection, TransportHandlers } from '@fokink/mud-core';
+import { openClient, tick as settle } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../src/ws-transport.ts';
 import type { FakeSocket } from './support/ws-transport.ts';

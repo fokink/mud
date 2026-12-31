@@ -1,6 +1,6 @@
 # 无房间表决示例
 
-同一批订阅者可以收到两种事件：玩家提交表决后随成功结果交付的 `vote.total`，以及 Server 响应系统信号发出的 `vote.snapshot`。两者使用同一种[客户端事件帧](../../docs/PROTOCOL.md#客户端线格式)，都只尽力投递。示例只使用 `mud-framework-core`、`mud-framework-connector-ws` 和 `mud-framework-storage-sqlite` 的公开入口及 Bun 运行时。
+同一批订阅者可以收到两种事件：玩家提交表决后随成功结果交付的 `vote.total`，以及 Server 响应系统信号发出的 `vote.snapshot`。两者使用同一种[客户端事件帧](../../docs/PROTOCOL.md#客户端线格式)，都只尽力投递。示例只使用 `@fokink/mud-core`、`@fokink/mud-connector-ws` 和 `@fokink/mud-storage-sqlite` 的公开入口及 Bun 运行时。
 
 ## 运行与切换
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 
-import { advanceTimersByTime } from 'mud-framework-test-support';
+import { advanceTimersByTime } from '@fokink/mud-test-support';
 
 import type { ResultMessage } from '../../../src/ipc/protocol.ts';
 import { SHUTDOWN_ACK_SLACK_MS } from '../../../src/shared/budget.ts';

@@ -1,4 +1,4 @@
-import { parseFrame } from 'mud-framework-test-support';
+import { parseFrame } from '@fokink/mud-test-support';
 
 export interface FrameReader {
   next(): Promise<Record<string, unknown>>;

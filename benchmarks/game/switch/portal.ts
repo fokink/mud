@@ -1,11 +1,7 @@
 import { fileURLToPath } from 'node:url';
 
-import { WsTransport } from 'mud-framework-connector-ws';
-import {
-  ConnectionLayer,
-  IpcExecutor,
-  spawnBunServer,
-} from 'mud-framework-core';
+import { WsTransport } from '@fokink/mud-connector-ws';
+import { ConnectionLayer, IpcExecutor, spawnBunServer } from '@fokink/mud-core';
 
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS } from '../../../packages/core/src/shared/budget.ts';
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';

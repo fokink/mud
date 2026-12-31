@@ -1,5 +1,5 @@
-import { BusinessError, read } from 'mud-framework-core';
-import type { StorageBackend, StorageTransaction } from 'mud-framework-core';
+import { BusinessError, read } from '@fokink/mud-core';
+import type { StorageBackend, StorageTransaction } from '@fokink/mud-core';
 
 /**
  * The game slice's data layer: schema, seed and the SQL the handlers use.

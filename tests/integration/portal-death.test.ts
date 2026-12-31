@@ -5,7 +5,7 @@ import {
   LineReader,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { read } from '../../packages/core/src/index.ts';
 import { SqliteBackend } from '../../packages/storage-sqlite/src/index.ts';

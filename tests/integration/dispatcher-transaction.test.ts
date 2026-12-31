@@ -1,10 +1,10 @@
 import { SQLiteError } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
 
-import { read } from 'mud-framework-core';
-import type { StorageBackend } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
-import { rejectionOf } from 'mud-framework-test-support';
+import { read } from '@fokink/mud-core';
+import type { StorageBackend } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
+import { rejectionOf } from '@fokink/mud-test-support';
 
 import { WRITE_ABORTED_MESSAGE } from '../../packages/core/src/server/dispatcher-scope.ts';
 import { quietDispatcher } from '../../packages/core/tests/support/dispatcher.ts';

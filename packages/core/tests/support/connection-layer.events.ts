@@ -1,4 +1,4 @@
-import { parseFrame } from 'mud-framework-test-support';
+import { parseFrame } from '@fokink/mud-test-support';
 
 import type { EventBacklogSnapshot } from '../../src/portal/event-backlog.ts';
 import type {

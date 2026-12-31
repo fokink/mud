@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Buffer } from 'node:buffer';
 
-import { parseFrame } from 'mud-framework-test-support';
+import { parseFrame } from '@fokink/mud-test-support';
 
 import type { Codec } from '../../src/shared/codec.ts';
 import { JsonCodec } from '../../src/shared/codec.ts';

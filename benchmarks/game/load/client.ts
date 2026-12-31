@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import { sleep, withDeadline } from '@fokink/mud-test-support';
 
 import {
   GameClient,

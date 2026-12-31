@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn } from 'mud-framework-test-support';
+import { nextTurn } from '@fokink/mud-test-support';
 
 import {
   effectiveTimeoutMs,

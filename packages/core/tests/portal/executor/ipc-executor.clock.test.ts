@@ -1,6 +1,6 @@
 import { describe, expect, vi, spyOn, test } from 'bun:test';
 
-import { advanceTimersByTime } from 'mud-framework-test-support';
+import { advanceTimersByTime } from '@fokink/mud-test-support';
 
 import type { ResultMessage } from '../../../src/ipc/protocol.ts';
 import {

@@ -1,7 +1,7 @@
 import { appendFileSync } from 'node:fs';
-import { runServerProcess } from 'mud-framework-core';
-import type { Extension, WorkSource } from 'mud-framework-core';
-import { silentLogger } from 'mud-framework-test-support';
+import { runServerProcess } from '@fokink/mud-core';
+import type { Extension, WorkSource } from '@fokink/mud-core';
+import { silentLogger } from '@fokink/mud-test-support';
 import { openWorkEntries, rows } from '../support/work-entries.ts';
 
 const backend = process.argv[2];

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import { spawnBunServer } from '../../src/ipc/bun-spawn.ts';
 import type { LogFields, Logger } from '../../src/logging/types.ts';

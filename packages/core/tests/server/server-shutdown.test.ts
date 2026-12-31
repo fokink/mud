@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import type { ChannelCloseStage } from '../../src/server/server-shutdown.ts';

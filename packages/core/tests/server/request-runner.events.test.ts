@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { tick } from 'mud-framework-test-support';
+import { tick } from '@fokink/mud-test-support';
 
 import type { IpcMessage } from '../../src/ipc/protocol.ts';
 import { startRunner } from '../support/request-runner.ts';

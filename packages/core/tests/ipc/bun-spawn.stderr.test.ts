@@ -17,7 +17,7 @@ import {
   LineReader,
   parseJsonLine,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { spawnBunServer } from '../../src/ipc/bun-spawn.ts';
 

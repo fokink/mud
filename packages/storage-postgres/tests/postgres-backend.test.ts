@@ -3,15 +3,15 @@ import { describe, expect, vi, spyOn, test } from 'bun:test';
 import { SQL } from 'bun';
 import type { TransactionSQL } from 'bun';
 
-import { createJsonLogger, read } from 'mud-framework-core';
-import type { StorageTransaction } from 'mud-framework-core';
+import { createJsonLogger, read } from '@fokink/mud-core';
+import type { StorageTransaction } from '@fokink/mud-core';
 import {
   deferred,
   parseJsonLine,
   rejectionOf,
   storageBackendContract,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { PostgresBackend } from '../src/index.ts';
 import type {

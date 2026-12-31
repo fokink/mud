@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 
-import { silentLogger } from 'mud-framework-test-support';
+import { silentLogger } from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import type { EventDeliveryHost } from '../../src/portal/event-frame.ts';

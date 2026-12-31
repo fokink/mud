@@ -1,12 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 
-import { createJsonLogger } from 'mud-framework-core';
-import type {
-  TransportConnection,
-  TransportHandlers,
-} from 'mud-framework-core';
-import { parseJsonLine } from 'mud-framework-test-support';
+import { createJsonLogger } from '@fokink/mud-core';
+import type { TransportConnection, TransportHandlers } from '@fokink/mud-core';
+import { parseJsonLine } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../../src/ws-transport.ts';
 import type { WsTransportOptions } from '../../src/ws-transport.ts';

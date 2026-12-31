@@ -4,7 +4,7 @@ import {
   advanceTimersByTime,
   nextTurn,
   withFakeTimers,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/index.ts';
 import { RequestRunner } from '../../src/server/request-runner.ts';

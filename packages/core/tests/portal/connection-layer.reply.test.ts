@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 
-import { parseFrame } from 'mud-framework-test-support';
+import { parseFrame } from '@fokink/mud-test-support';
 
 import { sessionHarness } from '../support/connection-layer.ts';
 import { flushMicrotasks } from '../support/ipc-messages.ts';

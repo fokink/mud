@@ -1,5 +1,5 @@
-import { BusinessError } from 'mud-framework-core';
-import type { Extension, RequestContext } from 'mud-framework-core';
+import { BusinessError } from '@fokink/mud-core';
+import type { Extension, RequestContext } from '@fokink/mud-core';
 
 import type { AppliedMove, ItemRow, ItemView, PlayerRow } from './world.ts';
 import {

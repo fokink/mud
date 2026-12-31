@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import { sleep, withDeadline } from '@fokink/mud-test-support';
 
 import {
   DRILL,
@@ -156,7 +156,7 @@ describe('hot-switch drill lifecycle', () => {
       const tag = process.env[TAG_NAME];
       if (!tag) throw new Error('startup probe test tag is required');
       const ownedPids = () => taggedProcesses(tag).map(({ pid }) => pid);
-      const { withDeadline } = await import('mud-framework-test-support');
+      const { withDeadline } = await import('@fokink/mud-test-support');
       const { cleanUp } = await import(process.argv[1]);
       const { spawnPortal } = await import(process.argv[2]);
       const { waitForProcessExits } = await import(process.argv[6]);

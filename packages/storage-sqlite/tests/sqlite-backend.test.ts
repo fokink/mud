@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 
-import { createJsonLogger, read } from 'mud-framework-core';
+import { createJsonLogger, read } from '@fokink/mud-core';
 import {
   parseJsonLine,
   rejectionOf,
   throwingLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { SqliteBackend } from '../src/sqlite-backend.ts';
 import type { SqliteBackendOptions } from '../src/sqlite-backend.ts';

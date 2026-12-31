@@ -4,7 +4,7 @@ import {
   openClient,
   rejectionOf,
   throwingLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { WsTransport } from '../src/ws-transport.ts';
 import {

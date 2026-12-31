@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { advanceTimersByTime, rejectionOf } from 'mud-framework-test-support';
+import { advanceTimersByTime, rejectionOf } from '@fokink/mud-test-support';
 
 import {
   failureOf,

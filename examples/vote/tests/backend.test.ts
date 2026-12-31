@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 
-import { read } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
-import { tempDatabase } from 'mud-framework-test-support';
+import { read } from '@fokink/mud-core';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
+import { tempDatabase } from '@fokink/mud-test-support';
 
 import { openVoteBackend } from '../backend.ts';
 

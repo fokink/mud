@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { silentLogger } from 'mud-framework-test-support';
+import { silentLogger } from '@fokink/mud-test-support';
 
 import { createEndpointChannel } from '../../src/ipc/channel-endpoint.ts';
 import type { IpcChannel } from '../../src/ipc/channel.ts';

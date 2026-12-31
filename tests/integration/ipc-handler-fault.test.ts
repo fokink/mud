@@ -4,7 +4,7 @@ import {
   LineReader,
   parseJsonLine,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import type { IpcMessage } from '../../packages/core/src/ipc/protocol.ts';
 import { parseIpcMessage } from '../../packages/core/src/ipc/protocol.ts';

@@ -3,14 +3,14 @@ import { describe, expect, test, vi } from 'bun:test';
 import type {
   TransportCloseReason,
   TransportConnection,
-} from 'mud-framework-core';
+} from '@fokink/mud-core';
 import {
   nextTurn,
   openClient,
   rejectionOf,
   tick as settle,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { SEND_BACKLOG_CLOSE_CODE } from '../src/close-codes.ts';
 import { WsTransport } from '../src/ws-transport.ts';

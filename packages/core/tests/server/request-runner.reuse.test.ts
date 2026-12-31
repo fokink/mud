@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn, tick } from 'mud-framework-test-support';
+import { nextTurn, tick } from '@fokink/mud-test-support';
 
 import { startRunner } from '../support/request-runner.ts';
 import { requestMessage } from '../support/server-process.ts';

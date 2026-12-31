@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { withDeadline, rejectionOf, tick } from 'mud-framework-test-support';
+import { withDeadline, rejectionOf, tick } from '@fokink/mud-test-support';
 
 import type { IpcChannel } from '../../src/ipc/channel.ts';
 import { ServerChannelClosedError } from '../../src/server/server-process.ts';

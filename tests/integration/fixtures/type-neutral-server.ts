@@ -4,9 +4,9 @@ import {
   createJsonLogger,
   createProcessChannel,
   runServerProcess,
-} from 'mud-framework-core';
-import type { Extension, StorageBackend } from 'mud-framework-core';
-import { parseJsonLine } from 'mud-framework-test-support';
+} from '@fokink/mud-core';
+import type { Extension, StorageBackend } from '@fokink/mud-core';
+import { parseJsonLine } from '@fokink/mud-test-support';
 
 import { openWorkEntries, rows } from '../support/work-entries.ts';
 

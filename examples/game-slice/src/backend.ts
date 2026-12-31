@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 import { initializeWorld } from './world.ts';
 

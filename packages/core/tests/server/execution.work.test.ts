@@ -5,7 +5,7 @@ import {
   nextTurn,
   rejectionOf,
   withFakeTimers,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import {
   read,

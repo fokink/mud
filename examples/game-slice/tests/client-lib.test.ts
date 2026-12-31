@@ -1,9 +1,6 @@
 import { expect, vi, test } from 'bun:test';
 
-import {
-  advanceTimersByTime,
-  withFakeTimers,
-} from 'mud-framework-test-support';
+import { advanceTimersByTime, withFakeTimers } from '@fokink/mud-test-support';
 
 import { CLOSE_WAIT_MS, GameClient } from '../src/client-lib.ts';
 

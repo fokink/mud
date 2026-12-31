@@ -23,11 +23,11 @@
     "prepare": "git config core.hooksPath .githooks || true"
   },
   "devDependencies": {
+    "@fokink/mud-connector-ws": "workspace:*",
+    "@fokink/mud-core": "workspace:*",
+    "@fokink/mud-storage-sqlite": "workspace:*",
+    "@fokink/mud-test-support": "workspace:*",
     "@types/bun": "1.4.5",
-    "mud-framework-connector-ws": "workspace:*",
-    "mud-framework-core": "workspace:*",
-    "mud-framework-storage-sqlite": "workspace:*",
-    "mud-framework-test-support": "workspace:*",
     "oxfmt": "0.84.0",
     "oxlint": "1.99.0",
     "oxlint-tsgolint": "7.1.2000",

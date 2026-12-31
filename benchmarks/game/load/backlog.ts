@@ -1,5 +1,5 @@
-import type { EventBacklogSnapshot } from 'mud-framework-core';
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import type { EventBacklogSnapshot } from '@fokink/mud-core';
+import { sleep, withDeadline } from '@fokink/mud-test-support';
 
 import { isRecord } from '../../../packages/core/src/shared/validation.ts';
 import type { MeasurementWindow } from './support.ts';

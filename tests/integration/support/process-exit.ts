@@ -1,6 +1,6 @@
 import { dlopen, ptr } from 'bun:ffi';
 
-import { isProcessAlive, withDeadline } from 'mud-framework-test-support';
+import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
 
 const POLLHUP = 0x10;
 

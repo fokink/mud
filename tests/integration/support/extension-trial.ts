@@ -1,4 +1,4 @@
-import { tempDatabase } from 'mud-framework-test-support';
+import { tempDatabase } from '@fokink/mud-test-support';
 
 import {
   createPortal,

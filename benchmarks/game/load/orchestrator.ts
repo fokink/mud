@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';
 import { stopAndReport } from '../cleanup.ts';

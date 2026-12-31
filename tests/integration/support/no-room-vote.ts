@@ -5,7 +5,7 @@ import {
   LineReader,
   parseJsonLine,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { waitForProcessExits } from './process-exit.ts';
 import { killPids } from './two-process-harness.ts';

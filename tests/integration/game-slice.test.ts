@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 import {
   isRecord,
   tick,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import {
   CLOSE_WAIT_MS,

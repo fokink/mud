@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { recordingLogger } from 'mud-framework-test-support';
+import { recordingLogger } from '@fokink/mud-test-support';
 
 import { EventDropLog } from '../../src/portal/event-drop-log.ts';
 

@@ -5,7 +5,7 @@ import {
   parseFrame,
   rejectionOf,
   silentLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import { closeBudget } from '../../src/shared/budget.ts';

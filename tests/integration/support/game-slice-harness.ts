@@ -5,7 +5,7 @@ import {
   isRecord,
   LineReader,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { waitForProcessExits } from './process-exit.ts';
 

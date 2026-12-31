@@ -8,7 +8,7 @@ import {
   vi,
 } from 'bun:test';
 
-import { advanceTimersByTime } from 'mud-framework-test-support';
+import { advanceTimersByTime } from '@fokink/mud-test-support';
 
 import type { IpcMessage } from '../../../src/ipc/protocol.ts';
 import type { BufferedServerEvent } from '../../../src/shared/events.ts';

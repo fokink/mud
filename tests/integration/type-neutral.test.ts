@@ -2,19 +2,15 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { WsTransport } from 'mud-framework-connector-ws';
-import {
-  ConnectionLayer,
-  IpcExecutor,
-  spawnBunServer,
-} from 'mud-framework-core';
+import { WsTransport } from '@fokink/mud-connector-ws';
+import { ConnectionLayer, IpcExecutor, spawnBunServer } from '@fokink/mud-core';
 import {
   openClient,
   parseJsonLine,
   recordingLogger,
   tempDatabase,
   withDeadline,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import {
   cleanupPortalBudgetMs,

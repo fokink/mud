@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { tick, withDeadline } from 'mud-framework-test-support';
+import { tick, withDeadline } from '@fokink/mud-test-support';
 
 import type { StderrMirrorStatus } from '../../src/index.ts';
 import {

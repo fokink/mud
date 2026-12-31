@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { silentLogger, tick } from 'mud-framework-test-support';
+import { silentLogger, tick } from '@fokink/mud-test-support';
 
 import { deliverServerEvent } from '../../src/portal/connection-events.ts';
 import type { ConnectionState } from '../../src/portal/connection-state.ts';

@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   parseJsonLine as parseLine,
   throwingLogger,
-} from 'mud-framework-test-support';
+} from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { safeLogger } from '../../src/logging/safe-logger.ts';

@@ -9,7 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import { SERVER_EXIT_TIMEOUT_MS } from '../../examples/game-slice/hot-switch/config.ts';
 import { cleanUp } from '../../examples/game-slice/hot-switch/lifecycle.ts';

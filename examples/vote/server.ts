@@ -1,4 +1,4 @@
-import { runServerProcess } from 'mud-framework-core';
+import { runServerProcess } from '@fokink/mud-core';
 
 import { openVoteBackend } from './backend.ts';
 import { readVoteVersion, VOTE_WORK_LIMITS, voteExtension } from './vote.ts';
