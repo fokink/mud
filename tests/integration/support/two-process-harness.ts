@@ -395,23 +395,31 @@ export async function waitForFile(
       if (name === null || name === basename(path)) notify();
     },
   );
-  let failure: Error | undefined;
+  let outcome: string | Error | undefined;
   watcher.on('error', (error) => {
-    failure = error;
+    outcome ??= error;
     notify();
   });
   // Arm the one real deadline before the caller can switch to a fake clock.
-  let expired = false;
   const timer = setTimeout(() => {
-    expired = true;
+    // Snapshot even an unnotified match here: other callbacks can write or
+    // report a watch error before the notified waiter resumes.
+    try {
+      outcome ??=
+        current() ?? new Error(`${description} within ${timeoutMs}ms`);
+    } catch (error) {
+      outcome =
+        error instanceof Error
+          ? error
+          : new Error('file check failed', { cause: error });
+    }
     notify();
   }, timeoutMs);
   try {
     for (;;) {
-      if (failure !== undefined) throw failure;
-      const contents = current();
-      if (contents !== undefined) return contents;
-      if (expired) throw new Error(`${description} within ${timeoutMs}ms`);
+      const result = outcome ?? current();
+      if (result instanceof Error) throw result;
+      if (result !== undefined) return result;
       await Atomics.waitAsync(wake, 0, 0, 25).value;
     }
   } finally {
