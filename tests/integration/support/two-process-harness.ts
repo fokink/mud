@@ -380,33 +380,52 @@ export async function waitForFile(
   if (found !== undefined) {
     return found;
   }
-  const written = Promise.withResolvers<void>();
+  // fs.watch can coalesce appends. Atomics.waitAsync uses a real timeout even
+  // if the caller freezes Bun's timers, and notify ends the wait immediately.
+  const wake = new Int32Array(
+    new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+  );
+  const notify = (): void => {
+    Atomics.notify(wake, 0);
+  };
   const watcher = watch(
     dirname(path),
     { persistent: false },
     (_event, name) => {
-      if (
-        (name === null || name === basename(path)) &&
-        current() !== undefined
-      ) {
-        written.resolve();
-      }
+      if (name === null || name === basename(path)) notify();
     },
   );
-  watcher.on('error', written.reject);
+  let outcome: string | Error | undefined;
+  watcher.on('error', (error) => {
+    outcome ??= error;
+    notify();
+  });
+  // Arm the one real deadline before the caller can switch to a fake clock.
+  const timer = setTimeout(() => {
+    // Snapshot even an unnotified match here: other callbacks can write or
+    // report a watch error before the notified waiter resumes.
+    try {
+      outcome ??=
+        current() ?? new Error(`${description} within ${timeoutMs}ms`);
+    } catch (error) {
+      outcome =
+        error instanceof Error
+          ? error
+          : new Error('file check failed', { cause: error });
+    }
+    notify();
+  }, timeoutMs);
   try {
-    const raced = current();
-    if (raced === undefined) {
-      await withDeadline(written.promise, timeoutMs, description);
+    for (;;) {
+      const result = outcome ?? current();
+      if (result instanceof Error) throw result;
+      if (result !== undefined) return result;
+      await Atomics.waitAsync(wake, 0, 0, 25).value;
     }
   } finally {
+    clearTimeout(timer);
     watcher.close();
   }
-  const contents = current();
-  if (contents === undefined) {
-    throw new Error(`${description} but the file did not match`);
-  }
-  return contents;
 }
 
 export async function startupFailure(databasePath: string): Promise<string> {
