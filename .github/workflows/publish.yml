@@ -2,26 +2,108 @@ name: Publish
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["@fokink/*@*"]
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: npm-publish
+  queue: max
   cancel-in-progress: false
 
 jobs:
-  publish:
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres createuser "$USER"
+          sudo -u postgres createdb --owner="$USER" mud_test
+
+      - name: Run gates
+        env:
+          MUD_TEST_POSTGRES_URL: postgres:///mud_test?host=/var/run/postgresql
+        run: sh scripts/ci.sh --skip-install
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release tag and commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/tags/@fokink/*@* ]]; then
+            echo "Select a release tag like @fokink/mud-core@0.2.0 when dispatching this workflow" >&2
+            exit 1
+          fi
+
+          tag="$GITHUB_REF_NAME"
+          package_name="${tag%@*}"
+          version="${tag##*@}"
+          # Strict SemVer 2.0 release syntax: no leading v or build metadata.
+          semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)))*)?$'
+          case "$package_name" in
+            @fokink/mud-core) package_dir=core ;;
+            @fokink/mud-connector-ws) package_dir=connector-ws ;;
+            @fokink/mud-storage-sqlite) package_dir=storage-sqlite ;;
+            @fokink/mud-storage-postgres) package_dir=storage-postgres ;;
+            *)
+              echo "Tag $tag does not name a public package" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! $version =~ $semver_regex ]]; then
+            echo "Tag $tag does not contain a publishable exact semver" >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Release commit $GITHUB_SHA is not reachable from origin/main" >&2
+            exit 1
+          fi
+
+          manifest="packages/$package_dir/package.json"
+          manifest_name=$(jq -er '.name | strings' "$manifest")
+          manifest_version=$(jq -er '.version | strings' "$manifest")
+          if [[ "$manifest_name" != "$package_name" || "$manifest_version" != "$version" ]]; then
+            echo "Tag $tag does not match $manifest ($manifest_name@$manifest_version)" >&2
+            exit 1
+          fi
+          if [[ $(jq -r '.private // false' "$manifest") == true ]]; then
+            echo "Refusing to publish private package $package_name" >&2
+            exit 1
+          fi
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -38,48 +120,52 @@ jobs:
       - name: Install npm with trusted publishing support
         run: npm install -g npm@11.21.3
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Start PostgreSQL
-        run: |
-          sudo systemctl start postgresql.service
-          sudo -u postgres createuser "$USER"
-          sudo -u postgres createdb --owner="$USER" mud_test
-
-      - name: Run gates
-        env:
-          MUD_TEST_POSTGRES_URL: postgres:///mud_test?host=/var/run/postgresql
-        run: sh scripts/ci.sh --skip-install
-
-      - name: Publish packages to npm
+      - name: Publish package to npm
         shell: bash
         run: |
           set -euo pipefail
           out=$(mktemp -d)
           trap 'rm -rf "$out"' EXIT
-
-          # 标签只标识批次。逐包读取版本，先发 core 再发依赖方。
-          for pkg in core connector-ws storage-sqlite storage-postgres; do
-            name="@fokink/mud-$pkg"
-            if ! version=$(jq -er --arg name "$name" \
-              'select(.name == $name and .private != true) | .version' \
-              "packages/$pkg/package.json"); then
-              echo "Expected public package $name with a version" >&2
+          tag="$GITHUB_REF_NAME"
+          package_name="${tag%@*}"
+          version="${tag##*@}"
+          case "$package_name" in
+            @fokink/mud-core) package_dir=core ;;
+            @fokink/mud-connector-ws) package_dir=connector-ws ;;
+            @fokink/mud-storage-sqlite) package_dir=storage-sqlite ;;
+            @fokink/mud-storage-postgres) package_dir=storage-postgres ;;
+            *)
+              echo "Tag $tag does not name a public package" >&2
+              exit 1
+              ;;
+          esac
+          spec="$package_name@$version"
+          view_stdout="$out/view.stdout"
+          view_stderr="$out/view.stderr"
+          if npm view "$spec" version --json --silent >"$view_stdout" 2>"$view_stderr"; then
+            result=$(<"$view_stdout")
+            if [[ -z $result ]] || ! queried=$(jq -er \
+              'if type == "string" then . else error("npm view returned non-string JSON") end' \
+              "$view_stdout"); then
+              echo "npm view $spec returned invalid JSON version output" >&2
               exit 1
             fi
-            spec="$name@$version"
-            if result=$(npm view "$spec" version --json --silent); then
-              echo "Skip $spec: already published"
-              continue
-            fi
-            # 仅缺少目标版本时才继续，不能把网络或权限错误当成未发布。
-            if ! jq -e '.error.code == "E404"' <<<"$result" >/dev/null; then
-              echo "npm view $spec failed: $result" >&2
+            if [[ $queried != "$version" ]]; then
+              echo "npm view $spec returned version $queried instead of $version" >&2
               exit 1
             fi
+            echo "Skip $spec: already published"
+            exit 0
+          else
+            npm_status=$?
+            error_codes=$(grep -Eho 'E[0-9]{3}' "$view_stdout" "$view_stderr" | sort -u || true)
+            if [[ $error_codes != E404 ]]; then
+              echo "npm view $spec failed with status $npm_status:" >&2
+              cat "$view_stdout" "$view_stderr" >&2
+              exit 1
+            fi
+          fi
 
-            mkdir "$out/$pkg"
-            (cd "packages/$pkg" && bun pm pack --destination "$out/$pkg")
-            npm publish "$out/$pkg"/*.tgz --access public
-          done
+          mkdir "$out/$package_dir"
+          (cd "packages/$package_dir" && bun pm pack --destination "$out/$package_dir")
+          npm publish "$out/$package_dir"/*.tgz --access public
