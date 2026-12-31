@@ -36,6 +36,8 @@ const CODES = {
   AUTH_REQUIRED: 'AUTH_REQUIRED',
   /** The injected access policy refused the request. */
   FORBIDDEN: 'FORBIDDEN',
+  /** The Server has no slot left for another unfinished request attempt. */
+  FRAMEWORK_SERVER_BUSY: 'FRAMEWORK_SERVER_BUSY',
 } as const;
 
 export const {
@@ -50,6 +52,7 @@ export const {
   INTERNAL_ERROR,
   AUTH_REQUIRED,
   FORBIDDEN,
+  FRAMEWORK_SERVER_BUSY,
 } = CODES;
 
 /**
@@ -59,10 +62,12 @@ export const {
 export const WIRE_CODES: readonly string[] = Object.values(CODES);
 
 /**
- * A handler failure whose code is part of the Extension's own contract. Only
- * errors of this type (and the framework's own) decide the wire code: a driver
- * error such as `ENOENT` or `SQLITE_CONSTRAINT_UNIQUE` must not leak into it,
- * because downstream alerts key on those codes.
+ * A handler failure whose code is part of the Extension's own contract.
+ * Choose a non-empty code outside `WIRE_CODES`: collisions pass through and
+ * cannot be distinguished from framework failures on the wire.
+ * Only this type and framework errors decide the wire code. Driver codes like
+ * `ENOENT` or `SQLITE_CONSTRAINT_UNIQUE` must not leak into it because
+ * downstream alerts key on those codes.
  */
 export class BusinessError extends Error {
   readonly code: string;
@@ -72,6 +77,11 @@ export class BusinessError extends Error {
     this.name = 'BusinessError';
     this.code = code;
   }
+}
+
+export class ServerBusyError extends Error {
+  readonly code = FRAMEWORK_SERVER_BUSY;
+  override name = 'ServerBusyError';
 }
 
 export class FrameworkTimeoutError extends Error {
@@ -154,13 +164,8 @@ export class ForbiddenError extends Error {
 }
 
 /**
- * The framework's own wire codes, listed one by one rather than matched by
- * prefix: a business code may legitimately be called anything, including
- * something starting with `FRAMEWORK_`, and a prefix rule would silently
- * downgrade a real failure to a warning. Both the Portal (`IpcExecutor`, which
- * only receives `{code, message}` over IPC) and the Server (`server-process`,
- * which also has `kind`) classify through this one function, so the two
- * processes cannot disagree.
+ * Only exact values are reserved. A prefix rule would make both the Server
+ * and Portal log a business refusal like `FRAMEWORK_LOOKALIKE` as an error.
  */
 const FRAMEWORK_CODES: ReadonlySet<string> = new Set(WIRE_CODES);
 
@@ -209,6 +214,7 @@ export function describeFailure(error: unknown): {
   try {
     if (
       error instanceof FrameworkTimeoutError ||
+      error instanceof ServerBusyError ||
       error instanceof RequestCancelledError ||
       error instanceof UnknownHandlerError ||
       error instanceof AuthenticationRequiredError ||

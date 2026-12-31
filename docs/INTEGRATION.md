@@ -7,7 +7,7 @@
 先按[贡献指南](CONTRIBUTING.md#开发环境)安装依赖，再按[最小示例](../examples/minimal/README.md#运行)分别启动 Portal 与客户端，检查登录、登出后的访问控制和[健康端点](../examples/minimal/README.md#数据与健康检查)。只由 Portal 启动 Server。下文参数、对象形状与方法调用均说明相应组件的使用上下文，只有标明运行方式的代码块是独立示例。
 
 - [Portal 入口](../examples/minimal/src/portal.ts)用 `spawn`、`timeoutMs` 构造 [IpcExecutor](../packages/core/src/portal/executor/ipc-executor.ts)，把它和具体 `Transport` 注入 [ConnectionLayer](../packages/core/src/portal/connection-layer.ts)。执行器就绪后才启动传输。
-- [Server 入口](../examples/minimal/src/server.ts)每个 OS 进程只调用一次 `runServerProcess`，传入 `createBackend`、`extensions` 和 `timeoutMs`。可选 `authorize`、`maxEventsPerRequest`、[`allowWork` 与内部工作上限](#server-内部工作)、`logger` 和 `channel` 见 [ServerProcessOptions](../packages/core/src/server/server-process-options.ts)。
+- [Server 入口](../examples/minimal/src/server.ts)每个 OS 进程只调用一次 `runServerProcess`，传入 `createBackend`、`extensions` 和 `timeoutMs`。可选 `authorize`、[`maxPendingRequests`](#server-请求准入)、`maxEventsPerRequest`、[`allowWork` 与内部工作上限](#server-内部工作)、`logger` 和 `channel` 见 [ServerProcessOptions](../packages/core/src/server/server-process-options.ts)。
 - 自定义 [RequestExecutor](../packages/core/src/shared/executor.ts) 须实现[带通知入口的启动](#迁移执行器与-ipc-对端)、执行、取消、关闭与健康快照。`execute` 必须在请求时限内结算，失败返回 `ok: false`；`execute` 和 `cancel` 均不得抛错。连接层对[执行器抛错或返回畸形结果](../packages/core/tests/portal/connection-layer.request.outcome.test.ts)的保护不能代替执行器履约。
 - [`spawnBunServer`](../packages/core/src/ipc/bun-spawn.ts) 只支持 Bun 子进程；使用裸命令名时，部署环境的 `PATH` 必须包含 Bun。
 - 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或[准备阶段](PROTOCOL.md#启动与恢复)执行；后端成功返回后由 Server 独占关闭责任；`createBackend` 自身失败时，应用须关闭未交给 Server 的后端。
@@ -111,7 +111,7 @@ try {
 ## Handler 与 Session
 
 - Handler 默认 `access: 'session'`；登录等入口声明 `access: 'public'`，需要绑定或解绑时另声明 `mayChangeSession: true`。
-- 检查顺序是 method、入口 Session、可选 `authorize(ctx, method, payload)`、存储事务、Handler；拒绝结果见 [错误码语义](PROTOCOL.md#错误码语义)。[AccessContext](../packages/core/src/server/dispatcher-context.ts) 提供请求身份、可选 `extension`、`signal` 与 `logger`，没有事务、事件或绑定操作。公开入口也经过授权，授权等待和等候事务槽均计入请求 deadline。
+- 通过 [Server 请求准入](#server-请求准入)后，检查顺序是 method、入口 Session、可选 `authorize(ctx, method, payload)`、存储事务、Handler；拒绝结果见 [错误码语义](PROTOCOL.md#错误码语义)。[AccessContext](../packages/core/src/server/dispatcher-context.ts) 提供请求身份、可选 `extension`、`signal` 与 `logger`，没有事务、事件或绑定操作。公开入口也经过授权，授权等待和等候事务槽均计入请求 deadline。
 - `ctx.bindSession(id)` 要求非空 ID，`ctx.unbindSession()` 无参数；每请求至多声明一次变更，仅成功且发起连接仍在、未因积压被请求断开时应用。Handler 返回后即使仍在提交也不能再用上下文读写、变更 Session 或发射事件。
 - 一个传输连接（Connection）至多持有一个 Session，也可未绑定。显式绑定可接管（takeover）路由，原持有连接（holder）仍连接但失去该身份。原 holder 的迟到解绑不解除新路由；重新绑定则可再次接管。已绑定 Session 的未结束请求屏障不随路由转移或断开而消失，等待结束后重新检查入口身份。
 - 请求按开始时的入口 Session 归属；无 Session 的首次 public 绑定请求不在目标 Session 的串行保证内，业务须保护登录共享状态。
@@ -178,7 +178,7 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 - **额度耗尽（同两例）**：将 `maxPendingNotices` 设为 1，在 IPC 通道上暂扣 Portal 发回的首个 `credit`。测试在 `target` 收到首帧后再次向 Server 发送 `SIGUSR2`。第二次写入成功提交，但 Server 因无额度整批丢弃通知，记录 [`EVENTS_DROPPED`](PROTOCOL.md#事件丢弃日志)（`reason: 'notice-no-credit'`）。放行 `credit` 后，`other` 能读到两行，第三次信号产生新通知，不补发第二批。额度不是客户端收件回执。
 - **背压（SQLite）**：将 Portal 的 `maxQueuedEventBytes` 设为 1。编码后的事件超出 Session 缓冲上限，只有 `target` 的 holder 因 `event-backlog` 断开（WebSocket 关闭码 `1013`）。Portal 记录 [`EVENT_BACKLOG_DISCONNECTED`](PROTOCOL.md#积压日志)，`other` 仍能读到已提交的行。
 
-**共同保证的边界。** 并行用例验证两套应用互不依赖；[房间事件与接管](../tests/integration/game-slice.test.ts)和[表决跨版本广播与快照](../tests/integration/no-room-vote.test.ts)分别验证各自的玩法。事务强度受[后端能力](#存储)限制。[INV-021 至 INV-026](INVARIANTS.md#注册执行与资源) 中的执行、排空与交付规则另有独立用例：
+**共同保证的边界。** 并行用例验证两套应用互不依赖；[房间事件与接管](../tests/integration/game-slice.test.ts)和[表决跨版本广播与快照](../tests/integration/no-room-vote.test.ts)分别验证各自的玩法。事务强度受[后端能力](#存储)限制。[INV-021 至 INV-027](INVARIANTS.md#注册执行与资源) 中的准入、执行、排空与交付规则另有独立用例：
 
 - [事务与排空](../tests/integration/server-execution.test.ts)：在 SQLite、PostgreSQL 上，请求和内部工作取消或超时后，Server 在关闭预算内等待 Handler 退出、事务结算，再释放扩展资源和关库。已开始的提交可能成功，但不补发事件。
 - [切换与通知](../tests/integration/work-notices.test.ts)：两种后端的用例都检查旧代停收后，已准入的工作仍可在排空窗口内交付提交后的通知；新代在获许可前不启动触发源，原连接保持打开。这不保证通知必达，也不表示两个示例可以互相热切换。
@@ -188,6 +188,13 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 - `maxConnections`、`maxQueuedPerConnection`、`maxPending`、`maxQueuedEvents`、`maxQueuedEventBytes` 和 `eventBacklogWarnBytes` 均为正整数。`maxConnections` 限制活跃连接数，满时以 `connection-limit` 请求关闭新连接；`maxQueuedPerConnection` 限制每连接等待的输入（含坏帧及尚在等 Session 屏障的输入），`maxPending` 限制整个 `IpcExecutor` 未确认请求数。见[输入拒绝顺序](PROTOCOL.md#客户端线格式)和[执行器准入](PROTOCOL.md#请求尝试凭据)。
 - `maxQueuedEvents` 与 `maxQueuedEventBytes` 分别约束每个 Connection 和每个 Session 事件缓冲的帧数与编码后字节数，不是进程总量上限。恰好装满允许，尝试超出任一上限就以 `event-backlog` 请求断开当时的 holder，没有 holder 则按目标缺失丢弃。积压断开不取消已开始的请求，尚未开始的请求与事件不再执行或写出。
 - 单连接输入队列满、关闭开始后新到输入的拒绝响应不经单写者，可并发 `send()`。每连接至多 64 个在途拒绝（[MAX_REFUSALS_IN_FLIGHT](../packages/core/src/portal/connection-admission.ts)）；满时不再写新的拒绝，首次以 `refusal-backlog` 请求断开，已有积压断开则只记丢弃。`eventBacklogWarnBytes` 只触发聚合告警，不改变投递。部署方按容器内存设置连接数、各队列预算与告警阈值。字段见[积压日志](PROTOCOL.md#积压日志)。
+
+### Server 请求准入
+
+在 `runServerProcess` 上设置 `maxPendingRequests`，限制每个 Server 未实际收尾的客户端请求尝试数。默认 **256**，须为正安全整数，非法值在[开库前](../packages/core/src/server/server-startup.ts)拒绝启动。可恰好占满；再来一项立即返回 [`FRAMEWORK_SERVER_BUSY`](PROTOCOL.md#错误码语义)，不等空位、不调用授权或后端。它不借用 Portal 未确认缓冲 `maxPending`、Server 内部工作 `maxPendingWork` 或通知额度 `maxPendingNotices`。
+
+- **计数**：从同步预占起，等待启动、授权、等待事务槽、Handler 回调、提交或回滚以及 Server 结果处理均占名额。超时或取消仍立即结算，不延长 Session 终态屏障；同 ID 新尝试可以参与准入，但旧尝试须等上述环节全部退出才归还名额，不等客户端物理写出。对照 [IPC 防重](PROTOCOL.md#请求尝试凭据)和[关闭快照](PROTOCOL.md#关闭日志)。
+- **选值**：默认按给未收尾请求预留 64 MiB、每项暂估保留 256 KiB 的预算取 256 项，不是实测值或内存硬上限。部署时扣除进程基线、存储池和内部工作等开销，按可用请求预算除以高负载下单项保留量（含输入、回调持有对象和事件）向下取整，再按后端吞吐和可接受排队时间收紧。单项大小差异很大时，还应限制输入和业务扇出。
 
 ### 等待超时与底层发送
 

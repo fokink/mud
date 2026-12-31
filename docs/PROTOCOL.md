@@ -59,9 +59,9 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 `request`、`cancel` 和 `result` 都必须带 `attemptId`，取值为 `1` 至 `Number.MAX_SAFE_INTEGER` 的整数。它与 `requestId` 一起标识一次准入，不是客户端 `id`、业务幂等键或鉴权凭据。
 
 - Portal 在单个 `IpcExecutor` 生命周期内为新准入单调分配尝试号，耗尽后拒绝新准入，不回绕。前一次请求结算后可复用 `requestId`，但须换号。重放则保持两项 ID 不变，递增 `replayCount`，只下发剩余预算。
-- Server 只对同一在途 `(requestId, attemptId)` 防重。接受取消或进入结果回报阶段即释放该尝试的准入位，不保留终态历史。新尝试不必等旧 Handler 退出、旧结果发送返回或旧 `cancel` 到达。
+- Server 只对同一在途 `(requestId, attemptId)` 防重。接受取消或进入结果回报阶段即释放该尝试的 **IPC 防重位**，不保留终态历史。旧 Handler 未退出、旧结果发送未返回或旧 `cancel` 尚未到达都不妨碍新尝试参与准入，但旧尝试实际收尾前仍占一个 [Server 请求名额](INTEGRATION.md#server-请求准入)。
 - `cancel` 沿用原请求的两项 ID，仅在精确匹配时生效。合法但错号或未知的取消只记录诊断，即使同 ID 仅有一个在途尝试也不推断目标。取消没有独立确认消息。
-- Server 在成功、失败、关停拒绝和去事件重发的 `result` 中都原样回显两项 ID。Portal 只用 deadline 前到达、与当前在途尝试匹配的合法结果结算；错号或终态后的结果不影响新尝试。
+- Server 在成功、失败（含停收和容量拒绝）和去事件重发的 `result` 中都原样回显两项 ID。Portal 只用 deadline 前到达、与当前在途尝试匹配的合法结果结算；错号或终态后的结果不影响新尝试。
 - 两项 ID 匹配后还须确认 Portal 曾向回包通道投递该尝试。以调用 `send` 为界，允许同步回包；重放不取消旧代已投递尝试的回包资格。若从未向该代投递，记 warn `ipc message rejected`（`pid`、`reason: 'result without delivery'`），不结算、不发布事件。见 [an old generation can settle / accepts a synchronous result](../packages/core/tests/portal/executor/ipc-executor.replay.test.ts)。
 
 缺号、显式 `undefined` 或非法值均在解析时拒收，记录 warn `ipc message rejected`。Server 记录 `code: INVALID_IPC_MESSAGE` 和 `reason`，不执行、不取消、不回包；Portal 记录 `pid` 和 `reason`，不结算、不变更 Session、不发布事件，原 deadline 继续生效。解析拒绝不计作迟到结果或 `EVENTS_DROPPED`。
@@ -70,7 +70,7 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 
 1. [readPositiveId](../packages/core/src/ipc/protocol-parse.ts) 与[类型负例](../packages/core/tests/ipc/protocol.typecheck.ts)：[require a positive safe integer](../packages/core/tests/ipc/protocol.validation.test.ts) 覆盖缺号、非法值和边界。双端拒收见 [missing only its attemptId](../packages/core/tests/server/server-process.requests.test.ts)、[rejects untagged cancels](../packages/core/tests/server/server-process.cancel.test.ts)、[an untagged success](../packages/core/tests/portal/executor/ipc-executor.events.test.ts)。
 2. [IpcExecutor.execute](../packages/core/src/portal/executor/ipc-executor.ts) 先拒绝[显式空 `clientRequestId`](../packages/core/tests/portal/executor/ipc-executor.result.test.ts)，再查执行器状态。未启动、启动失败或恢复阻塞时返回 `INTERNAL_ERROR`，关闭中或已关闭时返回 `FRAMEWORK_SHUTDOWN`。可准入时先查缓冲容量，再查重复在途 `requestId` 和[序号耗尽](../packages/core/src/portal/executor/ipc-pending.ts)，后两者拒绝为 `INTERNAL_ERROR`。见 [before start / reports a full buffer ahead of a duplicate](../packages/core/tests/portal/executor/ipc-executor.handshake.test.ts)、[after a failed start / an exit wait timeout](../packages/core/tests/portal/executor/ipc-executor.restart.test.ts) 和 [while closing / after close](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)。通用 [ExecutorRequest](../packages/core/src/shared/executor.ts) 不带尝试号，`RequestExecutor.cancel(requestId, code)` 仍为两参；[请求出口 requestOutcome](../packages/core/src/server/request-runner.ts)和 [Dispatcher.cancel](../packages/core/src/server/dispatcher.ts) 则按尝试定位。
-3. [RequestRunner.accept / cancel](../packages/core/src/server/request-runner.ts) 先忽略精确重复的在途投递，再判断是否停收。每个尝试首次重复时记 warn `DUPLICATE_REQUEST`，含[请求身份](#请求与存储日志)、`code`、`reason` 和重复投递的 `replayCount`，已知时带 `extension`。取消获准后不回报结果，执行前收到取消可跳过 Handler。未知请求的取消记 debug，带 `requestId`、`code`、`reason`；错号同为 debug，不带 `code`，仅同 ID 恰有一个在途尝试时可补该尝试的身份与 Extension 供诊断。释放准入位后，排空仍独立跟踪执行工作。见 [logs DUPLICATE_REQUEST once](../packages/core/tests/server/server-process.requests.test.ts)、[a new admission can overtake / synchronous result callback](../packages/core/tests/server/request-runner.reuse.test.ts)、[an accepted cancel sends nothing / cancel of an unknown request](../packages/core/tests/server/request-runner.cancel.test.ts) 和 [rejects untagged cancels / same delivery batch](../packages/core/tests/server/server-process.cancel.test.ts)。
+3. [RequestRunner.accept / cancel](../packages/core/src/server/request-runner.ts) 先忽略精确重复的在途投递，再判断是否停收，最后同步检查并预占 Server 请求名额。满时[记录拒绝](#积压日志)，立即回报 `FRAMEWORK_SERVER_BUSY`，不排队、不占防重位。见 [reserves before start / a pre-start cancel / a synchronous result callback](../packages/core/tests/server/request-runner.reuse.test.ts)。每个尝试首次重复时记 warn `DUPLICATE_REQUEST`，含[请求身份](#请求与存储日志)、`code`、`reason` 和重复投递的 `replayCount`，已知时带 `extension`。取消获准后不回报结果，执行前收到取消可跳过 Handler。未知请求的取消记 debug，带 `requestId`、`code`、`reason`；错号同为 debug，不带 `code`，仅同 ID 恰有一个在途尝试时可补该尝试的身份与 Extension 供诊断。释放防重位后，排空仍独立跟踪执行工作。见 [logs DUPLICATE_REQUEST once](../packages/core/tests/server/server-process.requests.test.ts)、[a new admission can overtake / synchronous result callback](../packages/core/tests/server/request-runner.reuse.test.ts)、[an accepted cancel sends nothing / cancel of an unknown request](../packages/core/tests/server/request-runner.cancel.test.ts) 和 [rejects untagged cancels / same delivery batch](../packages/core/tests/server/server-process.cancel.test.ts)。
 4. [resultEnvelope / report](../packages/core/src/server/request-result-writer.ts) 回显身份；[DeliveryLedger.acceptResult](../packages/core/src/portal/executor/delivery-ledger.ts) 先匹配尝试和投递通道，再比较单调截止点。错号或未投递通道的结果不能触发当前请求过期，匹配但到点即超时。见 [echoes the attemptId](../packages/core/tests/server/server-process.requests.test.ts)、[refusing during shutdown](../packages/core/tests/server/request-runner.result.test.ts)、[falls back to the bare result](../packages/core/tests/server/request-runner.events.test.ts)、[an old success cannot bind](../packages/core/tests/portal/executor/ipc-executor.cancel.test.ts) 和 [a stale attempt cannot expire / sends and enforces](../packages/core/tests/portal/executor/ipc-executor.clock.test.ts)。
 
 ### 启动与恢复
@@ -137,12 +137,17 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 
 ## 错误码语义
 
-失败响应的 `error.code` 取框架码或显式 `BusinessError` 的非空业务码，`message` 不是稳定契约。驱动、运行时异常上偶然的 `code` 和空业务码均映射为 `INTERNAL_ERROR`。框架码按 [WIRE_CODES / describeFailure](../packages/core/src/shared/wire-codes.ts) 的显式集合判定，不看前缀。`failureLogLevel` 对业务码、`AUTH_REQUIRED`、`FORBIDDEN` 取 warn，对其余框架失败取 error；具体拒绝或写出点可另记诊断。见 [matches the wire code snapshot / passes a non-empty BusinessError / degrades an ordinary Error](../packages/core/tests/shared/wire-codes.test.ts)。
+失败响应的 `error.code` 取框架码或显式 `BusinessError` 的非空业务码，`message` 不是稳定契约。驱动、运行时异常上偶然的 `code` 和空业务码均映射为 `INTERNAL_ERROR`。
+
+[WIRE_CODES](../packages/core/src/shared/wire-codes.ts) 列出的**精确值**由框架保留，不保留整个 `FRAMEWORK_` 前缀。扩展不得用 `BusinessError` 复用保留码，也不得自行抛出 `ServerBusyError` 等框架异常来表示业务失败。`describeFailure` 仍透传非空业务码，不校验冲突；若扩展违反约定，接收方仅凭错误码无法区分业务异常和框架拒绝。
+
+`failureLogLevel` 对业务码、`AUTH_REQUIRED`、`FORBIDDEN` 取 warn，对其余框架失败取 error；具体拒绝或写出点可另记诊断。见 [matches the wire code snapshot / passes a non-empty BusinessError / degrades an ordinary Error](../packages/core/tests/shared/wire-codes.test.ts)。
 
 | 码                           | 含义                                     | 对应路径与用例                                                                                                                                                                                     |
 | ---------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `FRAMEWORK_TIMEOUT`          | 请求到达 deadline                        | [DeliveryLedger.expire](../packages/core/src/portal/executor/delivery-ledger.ts) · [beats a delayed deadline timer](../packages/core/tests/portal/executor/ipc-executor.timeout.test.ts)           |
 | `FRAMEWORK_QUEUE_FULL`       | 连接输入队列或 Portal 未确认缓冲已满     | [输入拒绝](#客户端线格式)与[执行器准入](#请求尝试凭据)                                                                                                                                             |
+| `FRAMEWORK_SERVER_BUSY`      | Server 未实际收尾的请求尝试数已达上限    | [Dispatcher.admitRequest](../packages/core/src/server/dispatcher.ts) · [keeps the Server full](../tests/integration/server-execution.test.ts)                                                      |
 | `FRAMEWORK_SHUTDOWN`         | 请求因关闭未取得成功确认                 | [关闭](#关闭) · [close fails a request that never reached a server](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)                                                             |
 | `FRAMEWORK_REPLAY_EXHAUSTED` | 重放额度用尽                             | [DeliveryLedger.deliver](../packages/core/src/portal/executor/delivery-ledger.ts) · [gives up with FRAMEWORK_REPLAY_EXHAUSTED](../packages/core/tests/portal/executor/ipc-executor.replay.test.ts) |
 | `TRANSPORT_CLOSED`           | 请求因传输关闭而结束                     | [cancelQuietly](../packages/core/src/portal/connection-request.ts) · [calls the executor cancel](../packages/core/tests/portal/connection-layer.disconnect.test.ts)                                |
@@ -153,7 +158,9 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 | `AUTH_REQUIRED`              | Handler 要求 Session，入口未携带         | [Dispatcher.dispatch](../packages/core/src/server/dispatcher.ts) · [a default handler requires a session](../packages/core/tests/server/dispatcher.access.test.ts)                                 |
 | `FORBIDDEN`                  | `authorize` 返回 `false`                 | [decideAccess](../packages/core/src/server/dispatcher.ts) · [a false decision refuses](../packages/core/tests/server/dispatcher.authorize.test.ts)                                                 |
 
-按 method、入口 Session、`authorize` 的顺序检查。授权抛错（包括 `BusinessError`）或返回非布尔值映射为 `INTERNAL_ERROR`；超时或取消已胜出时不采纳迟到决定。见 [a truthy non-boolean / a policy throwing / an accepted cancel wins](../packages/core/tests/server/dispatcher.authorize.test.ts)。
+Server 准入检查返回的 `FRAMEWORK_SERVER_BUSY` 表示这次投递未获准入，不证明此前的投递没有提交。它是普通失败 `result`，回显 `requestId`、`attemptId` 和可选的 `requestSessionId`，不带绑定变更或事件。Portal 按[通道、尝试与时限](#请求尝试凭据)匹配后结算失败，不因繁忙重试或淘汰该代。见 [accepts a server capacity refusal](../packages/core/tests/ipc/protocol.result.test.ts)。
+
+Server 只对获准请求按 method、入口 Session、`authorize` 的顺序检查，然后才申请事务。授权抛错（包括 `BusinessError`）或返回非布尔值映射为 `INTERNAL_ERROR`；超时或取消已胜出时不采纳迟到决定。见 [a truthy non-boolean / a policy throwing / an accepted cancel wins](../packages/core/tests/server/dispatcher.authorize.test.ts)。
 
 码可枚举不代表客户端必能收到失败帧。断线或写出失败时可能只见日志。`encodeReply` 编码失败先记 error `INTERNAL_ERROR`，再尝试编码同 `id` 的错误响应；再次失败记 warn `TRANSPORT_SEND_FAILED`（`stage: 'encode'`），不写帧。发送失败或等待超时则记同一 warn 码（`stage: 'send'`），均含 `connectionId` 和 `reason`。见 [a fallback that cannot be encoded](../packages/core/tests/portal/connection-layer.events.outcome.test.ts)。下文其它诊断码不加入框架错误码集合。
 
@@ -188,6 +195,7 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 
 - [onConnect / refuseQueue](../packages/core/src/portal/connection-admission.ts)：连接数满时记 warn `connectionId`、`limit`、`closeReason: 'connection-limit'`。输入队列满时记 warn `code: FRAMEWORK_QUEUE_FULL`、`connectionId`、`queued`、`limit`；只对解码成功的请求给出 `requestId`、`clientRequestId`、`method`。见 [passes the semantic connection-limit reason](../packages/core/tests/portal/connection-layer.admission.test.ts)、[malformed frames consume / logs a queue rejection](../packages/core/tests/portal/connection-layer.queue.test.ts)。
 - [IpcExecutor.refuseQueueFull](../packages/core/src/portal/executor/ipc-executor.ts)：未确认缓冲满时同样记 warn `code: FRAMEWORK_QUEUE_FULL`，带请求身份、`pending` 和 `limit`，不是每连接的 `queued`。见 [once the pending buffer is full](../packages/core/tests/portal/executor/ipc-executor.handshake.test.ts)。
+- [Dispatcher.admitRequest](../packages/core/src/server/dispatcher.ts)：Server 请求名额已满时记 warn `code: FRAMEWORK_SERVER_BUSY`，带[请求身份](#请求与存储日志)、可得的 `extension`、`reason`、`pendingRequests`（与[关闭快照](#关闭日志)同口径）和 `limit`。见 [policy retains capacity](../packages/core/tests/server/execution.requests.test.ts)。
 
 Portal 的以下四种积压日志均为 warn：
 
@@ -237,7 +245,7 @@ Portal 的以下四种积压日志均为 warn：
 
 ## 关闭日志
 
-Server 的 info `server shutting down` 记录 `budgetMs` 和停收时的未收尾快照。它与 `SHUTDOWN_DRAIN_TIMEOUT`、运行期的 `STORAGE_CLOSE_TIMEOUT` 使用同一口径，分别取记日志时的快照：`pendingRequests`、`requestIds` 统计尚未实际收尾的请求尝试，含等待执行、已取消或超时但回调尚未退出或事务未结算者；同一 `requestId` 可重复。`pendingWork`、`workIds` 单列未收尾的内部工作，不计入请求。两类快照均不统计尚未归还的通知额度或客户端待写帧。释放 IPC 尝试准入位不等于实际收尾。
+Server 的 info `server shutting down` 记录 `budgetMs` 和停收时的未收尾快照。它与 `SHUTDOWN_DRAIN_TIMEOUT`、运行期的 `STORAGE_CLOSE_TIMEOUT` 使用同一口径，分别取记日志时的快照：`pendingRequests`、`requestIds` 统计尚未实际收尾的请求尝试，含等待执行、已取消或超时但回调尚未退出或事务未结算者；同一 `requestId` 可重复。`pendingWork`、`workIds` 单列未收尾的内部工作，不计入请求。两类快照均不统计尚未归还的通知额度或客户端待写帧。释放 IPC 防重位不等于实际收尾。
 
 Server 下列日志为 error。停收、排空、逆序清理、关库共享截止点；超时仅结束等待，不证明资源释放，也不阻止有序关闭继续。
 

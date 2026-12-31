@@ -23,6 +23,7 @@ interface RunnerHarness {
 }
 
 interface RunnerOptions {
+  readonly maxPendingRequests?: number;
   /**
    * What `send` reports. The default records the message and reports success;
    * returning false models a dead IPC channel without changing what the runner
@@ -46,7 +47,12 @@ export function startRunner(
       lines.push(line);
     },
   });
-  const dispatcher = new Dispatcher({ backend, timeoutMs, logger });
+  const dispatcher = new Dispatcher({
+    backend,
+    timeoutMs,
+    logger,
+    maxPendingRequests: options.maxPendingRequests,
+  });
   const sent: IpcMessage[] = [];
   const runner = new RequestRunner({
     dispatcher,

@@ -22,6 +22,8 @@ import {
 export interface ActivationHarnessOptions extends Pick<
   ServerProcessOptions,
   | 'allowWork'
+  | 'authorize'
+  | 'maxPendingRequests'
   | 'maxPendingWork'
   | 'maxEventsPerWork'
   | 'maxEventTargetsPerWork'
@@ -79,6 +81,8 @@ export function activationHarness(options: ActivationHarnessOptions = {}) {
     },
     extensions: options.extensions ?? [],
     allowWork: options.allowWork,
+    authorize: options.authorize,
+    maxPendingRequests: options.maxPendingRequests,
     maxPendingWork: options.maxPendingWork,
     maxEventsPerWork: options.maxEventsPerWork,
     maxEventTargetsPerWork: options.maxEventTargetsPerWork,

@@ -22,6 +22,12 @@ export interface ServerProcessOptions extends WorkLimits {
   /** Ceiling for both sources; effective = min(this, backend max, source budget). */
   timeoutMs: number;
   /**
+   * Server-wide request attempts, including those still unwinding after a
+   * timeout or cancellation. Defaults to 256. Must be a positive safe integer.
+   * A full Server refuses new attempts with `FRAMEWORK_SERVER_BUSY`.
+   */
+  maxPendingRequests?: number;
+  /**
    * `ctx.emit`, `ctx.emitToSession` and `ctx.emitToSessions` share one
    * per-request event budget. A nonempty broadcast counts as one event.
    * Defaults to 1024. Must be a safe integer of at least 1; an invalid value

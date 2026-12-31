@@ -6,7 +6,11 @@ import { safeLogger } from '../logging/safe-logger.ts';
 import type { Logger } from '../logging/types.ts';
 import type { NoticeBatch } from '../shared/events.ts';
 import { elapsedMs, tightenTimeout } from '../shared/timeout.ts';
-import { MAX_TIMER_DELAY_MS, messageOf } from '../shared/validation.ts';
+import {
+  assertPositiveSafeInteger,
+  MAX_TIMER_DELAY_MS,
+  messageOf,
+} from '../shared/validation.ts';
 import {
   FrameworkTimeoutError,
   RequestCancelledError,
@@ -36,6 +40,7 @@ interface ExecutionOptions extends WorkLimits {
   backend: StorageBackend;
   timeoutMs: number;
   logger?: Logger;
+  maxPendingRequests?: number;
   maxEventsPerRequest?: number;
 }
 
@@ -51,8 +56,11 @@ export function executionLimits(options: Omit<ExecutionOptions, 'backend'>) {
       `timeoutMs must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${timeoutMs}`,
     );
   }
+  const { maxPendingRequests = 256 } = options;
+  assertPositiveSafeInteger(maxPendingRequests, 'maxPendingRequests');
   return {
     timeoutMs,
+    maxPendingRequests,
     maxEventsPerRequest: resolveMaxEventsPerRequest(
       options.maxEventsPerRequest,
     ),
@@ -172,12 +180,19 @@ export class ServerExecution {
     );
   }
 
-  admitRequest(id: string): Admission {
+  // Reserve synchronously against the same set drain waits for. A refusal is
+  // not an admission and must never join the transaction queue.
+  admitRequest(
+    id: string,
+  ): Admission | { pendingRequests: number; limit: number } {
+    if (this.stopped) throw new Error('server execution is closed');
+    const pendingRequests = this.requests.size;
+    const limit = this.limits.maxPendingRequests;
+    if (pendingRequests >= limit) return { pendingRequests, limit };
     return this.admit('request', id);
   }
 
   private admit(source: Source, id: string): Admission {
-    if (this.stopped) throw new Error('server execution is closed');
     const entries = source === 'request' ? this.requests : this.work;
     const entry = new Admission(source, id, () => {
       entries.delete(entry);
