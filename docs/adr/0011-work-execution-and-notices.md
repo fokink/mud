@@ -56,7 +56,7 @@ Server 统一持有后端和扩展资源。两个入口按来源赋予不同能�
 
 [请求执行](../../packages/core/src/server/request-runner.ts)的包装 Promise 可能先于回调和事务结束。为避免延迟超时或提前销毁资源，对外终态仍立即使上下文失效，按原规则释放请求屏障；Server 另行追踪回调退出和事务提交或回滚完成。取消不能抢占 JavaScript 或撤回已开始的 COMMIT；迟到提交须诊断，不补发成功结果、Session 变更或事件。
 
-请求包装 Promise 已结算、尝试已释放准入位，都不能证明 Handler 已退出。若按这两个条件统计，尚有工作占用资源时也可能报告零个请求。[关闭日志](../PROTOCOL.md#关闭日志)因此按实际收尾统计：`pendingRequests` 与 `requestIds` 统计请求尝试，`pendingWork` 与 `workIds` 单列内部工作，未归还的通知额度不算在内。
+请求包装 Promise 已结算、尝试已释放 IPC 防重位，都不能证明 Handler 已退出。若按这两个条件统计，尚有工作占用资源时也可能报告零个请求。[关闭日志](../PROTOCOL.md#关闭日志)因此按实际收尾统计：`pendingRequests` 与 `requestIds` 统计请求尝试，`pendingWork` 与 `workIds` 单列内部工作，未归还的通知额度不算在内。
 
 ### 接管、热切换与停服
 
@@ -64,9 +64,11 @@ Server 统一持有后端和扩展资源。两个入口按来源赋予不同能�
 - [热切换](../PROTOCOL.md#版本切换)：旧代收到停收指令即停止接纳内部工作。为保留合法的在途交付，旧请求结果仍按尝试和期限判断；排空期仅接收该代停收前已接纳、成功提交且未被抑制的内部工作所发的通知。Portal 以实际通道和所记录的世代判定来源，封闭该代后拒绝迟到通知，不能借新代许可继续投递。
 - [Portal 停服](../../packages/core/src/portal/connection-layer.ts)：不沿用热切换的交付窗口。停止开始即关闭两类事件入口，丢弃未写事件并记录，避免排空请求时重新积压事件；已交给传输的帧不保证撤回。
 
-### 内部工作与自主通知的容量
+### 请求尝试、内部工作与自主通知的容量
 
-[广播](0009-broadcast-delivery.md)按发射次数计数，不能限制单批扇出；[IPC 发送](../../packages/core/src/ipc/channel.ts)返回也不代表接收方已处理。为避免积压从 Portal 转移到 Server，限制待执行和执行中的内部工作，未实际收尾的残留工作仍占容量。自主通知除发射条数外，还限制每批字节数和目标总数。Portal 按世代给出有界接收额度，Server 发送前扣减，Portal 处理或丢弃批次后归还。额度只限制未处理批次，不是客户端收件回执。超限或无额度时显式拒绝或丢弃并记录，不设无界等待队列。
+为避免积压从 Portal 转移到 Server，每个 Server 对[客户端请求尝试](../INTEGRATION.md#server-请求准入)（`maxPendingRequests`，INV-027）和[内部工作](../INTEGRATION.md#server-内部工作)（`maxPendingWork`，INV-023）分别设限。两者从等待执行到实际收尾都占用各自的名额，超时或取消不提前归还。
+
+[广播](0009-broadcast-delivery.md)按发射次数计数，不能限制单批扇出；[IPC 发送](../../packages/core/src/ipc/channel.ts)返回也不代表接收方已处理。自主通知除发射条数外，还限制每批字节数和目标总数。Portal 按世代给出有界接收额度，Server 发送前扣减，Portal 处理或丢弃批次后归还。额度只限制未处理批次，不是客户端收件回执。超限或无额度时显式拒绝或丢弃并记录，不设无界等待队列。
 
 [Server](../../packages/core/src/server/work-permit.ts) 只保存未归还的 `workId`，不缓存批次重试。发送抛错也可能已经交付，所以不凭异常补回额度。[Portal](../../packages/core/src/portal/executor/notice-ingress.ts) 只向仍有效的原通道按世代和 `workId` 归还，迟到或重复归还不能扩大窗口。内置接收函数完成有界入队或丢弃即返回，不让慢连接占住整代额度。
 

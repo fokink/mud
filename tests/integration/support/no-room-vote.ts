@@ -31,22 +31,18 @@ export interface VotePortal {
   readonly url: string;
   readonly controlUrl: string;
   readonly serverPids: readonly number[];
+  readonly currentServerPid: number | undefined;
   readonly stop: () => Promise<void>;
 }
 
-function serverPidOf(line: string): number | undefined {
+function serverReadyOf(line: string) {
   try {
-    const parsed = parseJsonLine(line);
-    if (
-      (parsed.msg === 'server ready' ||
-        parsed.msg === 'replacement server ready' ||
-        parsed.msg === 'server process ready') &&
-      typeof parsed.pid === 'number' &&
-      Number.isInteger(parsed.pid) &&
-      parsed.pid > 0
-    ) {
-      return parsed.pid;
-    }
+    const { msg, pid } = parseJsonLine(line);
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 1)
+      return undefined;
+    const current =
+      msg === 'server ready' || msg === 'replacement server ready';
+    if (current || msg === 'server process ready') return { pid, current };
   } catch {
     // The two human-readable Portal lines are not JSON.
   }
@@ -81,6 +77,14 @@ export async function startVotePortal(
   const stdoutReader = new LineReader(child.stdout);
   const stderr = new Response(child.stderr).text();
   const serverPids: number[] = [];
+  let currentServerPid: number | undefined;
+  const trackServer = (line: string): void => {
+    const ready = serverReadyOf(line);
+    if (!ready) return;
+    // Track local readiness for cleanup, but only the Portal confirms a grant.
+    if (!serverPids.includes(ready.pid)) serverPids.push(ready.pid);
+    if (ready.current) currentServerPid = ready.pid;
+  };
   let url: string | undefined;
   let controlUrl: string | undefined;
   let pump: Promise<void> | undefined;
@@ -114,8 +118,7 @@ export async function startVotePortal(
           `vote Portal exited before startup; stderr: ${await stderr}`,
         );
       }
-      const pid = serverPidOf(line);
-      if (pid !== undefined && !serverPids.includes(pid)) serverPids.push(pid);
+      trackServer(line);
       url ??= portalAddress(line, 'listening');
       controlUrl ??= portalAddress(line, 'control');
     }
@@ -123,9 +126,7 @@ export async function startVotePortal(
     pump = (async () => {
       let line = await stdoutReader.nextLine();
       while (line !== undefined) {
-        const pid = serverPidOf(line);
-        if (pid !== undefined && !serverPids.includes(pid))
-          serverPids.push(pid);
+        trackServer(line);
         line = await stdoutReader.nextLine();
       }
     })().catch(() => undefined);
@@ -154,7 +155,16 @@ export async function startVotePortal(
       })();
       return stopped;
     };
-    return { child, url, controlUrl, serverPids, stop };
+    return {
+      child,
+      url,
+      controlUrl,
+      serverPids,
+      get currentServerPid() {
+        return currentServerPid;
+      },
+      stop,
+    };
   } catch (error) {
     if (child.exitCode === null) child.kill('SIGKILL');
     await withDeadline(

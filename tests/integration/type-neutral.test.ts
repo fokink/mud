@@ -68,9 +68,6 @@ test(
     resources.defer(vote.stop);
     expect(new URL(game.url).port).not.toBe(new URL(vote.url).port);
     expect(game.process.pid).not.toBe(vote.child.pid);
-    const [votePid] = vote.serverPids;
-    if (!votePid) throw new Error('missing vote Server pid');
-    expect(game.serverPids).not.toContain(votePid);
 
     const player = await connect(resources, game.url);
     const voter = await connect(resources, vote.url);
@@ -124,6 +121,9 @@ test(
 
     // No outstanding calls on either connection. Only the vote Server has
     // this trigger; the room game need not implement a clock or a vote phase.
+    const votePid = vote.currentServerPid;
+    if (!votePid) throw new Error('missing current vote Server pid');
+    expect(game.serverPids).not.toContain(votePid);
     process.kill(votePid, 'SIGUSR2');
     expect(await voter.next('idle vote snapshot')).toEqual({
       kind: 'event',
@@ -341,6 +341,11 @@ for (const database of ['SQLite', 'PostgreSQL'] as const) {
         id: 'final',
         ok: true,
         result: { session: 'target', rows },
+      });
+      expect(await other.call('final-other', 'probe')).toEqual({
+        id: 'final-other',
+        ok: true,
+        result: { session: 'other', rows },
       });
     },
     150_000,
