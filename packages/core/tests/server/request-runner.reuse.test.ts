@@ -6,6 +6,113 @@ import { startRunner } from '../support/request-runner.ts';
 import { requestMessage } from '../support/server-process.ts';
 
 describe('RequestRunner requestId reuse', () => {
+  test('reserves before start and checks exact duplicates, shutdown, then capacity', async () => {
+    const h = startRunner(1000, undefined, { maxPendingRequests: 1 });
+    h.register('echo', async () => 'ok', {
+      access: 'public',
+      extension: 'reader',
+    });
+    const first = requestMessage();
+    const fresh = requestMessage({ attemptId: 2, sessionId: 's' });
+    h.runner.accept(first);
+    h.runner.accept({ ...first, replayCount: 1 });
+    h.runner.accept(fresh);
+    expect(h.sent).toEqual([
+      {
+        type: 'result',
+        requestId: 'req-1',
+        attemptId: 2,
+        requestSessionId: 's',
+        ok: false,
+        error: { code: 'FRAMEWORK_SERVER_BUSY', message: expect.any(String) },
+      },
+    ]);
+    expect(
+      h.logs().filter((line) => line.code === 'FRAMEWORK_SERVER_BUSY'),
+    ).toMatchObject([
+      {
+        level: 'warn',
+        reason: expect.any(String),
+        requestId: 'req-1',
+        connectionId: 'c1',
+        clientRequestId: 'client-1',
+        sessionId: 's',
+        extension: 'reader',
+        pendingRequests: 1,
+        limit: 1,
+      },
+    ]);
+    expect(h.runner.pending).toBe(1);
+    expect(h.dispatcher.execution.pending.requestIds).toEqual(['req-1']);
+    h.dispatcher.execution.stop();
+    h.runner.accept({ ...first, replayCount: 2 });
+    h.runner.accept(fresh);
+    expect(h.sent).toHaveLength(2);
+    expect(h.sent[1]).toMatchObject({
+      attemptId: 2,
+      error: { code: 'FRAMEWORK_SHUTDOWN' },
+    });
+    await h.dispatcher.execution.drain();
+    expect(h.sent[2]).toMatchObject({ attemptId: 1, ok: true });
+    expect(
+      h.logs().filter((line) => line.code === 'DUPLICATE_REQUEST'),
+    ).toHaveLength(1);
+  });
+
+  test('a pre-start cancel retires the attempt but holds capacity until the skip runs', async () => {
+    const h = startRunner(1000, undefined, { maxPendingRequests: 1 });
+    h.register('echo', async () => 'ok', { access: 'public' });
+    h.runner.accept(requestMessage());
+    h.runner.cancel({
+      type: 'cancel',
+      requestId: 'req-1',
+      attemptId: 1,
+      code: 'TRANSPORT_CLOSED',
+    });
+    const next = requestMessage({ attemptId: 2 });
+    h.runner.accept(next);
+    expect(h.runner.pending).toBe(0);
+    expect(h.sent).toMatchObject([
+      { attemptId: 2, ok: false, error: { code: 'FRAMEWORK_SERVER_BUSY' } },
+    ]);
+    await h.dispatcher.execution.drain();
+    expect(h.backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
+    h.runner.accept(next);
+    await h.dispatcher.execution.drain();
+    expect(h.sent[1]).toMatchObject({ attemptId: 2, ok: true });
+  });
+
+  test('a synchronous result callback can reuse the key but not the reporting slot', async () => {
+    const h = startRunner(1000, undefined, {
+      maxPendingRequests: 1,
+      send: () => {
+        if (h.sent.length === 1)
+          h.runner.accept(requestMessage({ replayCount: 1 }));
+        return true;
+      },
+    });
+    h.register('echo', async () => 'ok', { access: 'public' });
+    h.runner.accept(requestMessage());
+    await h.dispatcher.execution.drain();
+    expect(h.sent).toEqual([
+      {
+        type: 'result',
+        requestId: 'req-1',
+        attemptId: 1,
+        ok: true,
+        result: 'ok',
+      },
+      {
+        type: 'result',
+        requestId: 'req-1',
+        attemptId: 1,
+        ok: false,
+        error: { code: 'FRAMEWORK_SERVER_BUSY', message: expect.any(String) },
+      },
+    ]);
+    expect(h.backend.stats().committed).toBe(1);
+  });
+
   test.each([
     ['a new attempt', 2, 0, 'new'],
     ['a replay after settlement', 1, 1, 'old'],

@@ -12,6 +12,8 @@ import {
   AuthenticationRequiredError,
   FORBIDDEN,
   ForbiddenError,
+  FRAMEWORK_SERVER_BUSY,
+  ServerBusyError,
   UnknownHandlerError,
 } from '../shared/wire-codes.ts';
 import type { StorageBackend } from '../storage/types.ts';
@@ -51,6 +53,7 @@ export interface DispatcherOptions {
     method: string,
     payload: unknown,
   ) => boolean | Promise<boolean>;
+  maxPendingRequests?: number;
   maxEventsPerRequest?: number;
   createRequestId?: () => string;
   logger?: Logger;
@@ -127,6 +130,36 @@ export class Dispatcher {
     return this.handlers.get(method)?.extension;
   }
 
+  /** Both entry points reserve before access checks. IPC refusals are data,
+   * not exceptions: throwing from an inbox handler would retire the Server. */
+  admitRequest(
+    name: string,
+    meta: DispatchMeta,
+  ): Admission | { code: typeof FRAMEWORK_SERVER_BUSY; message: string } {
+    const requestId = meta.requestId ?? this.createRequestId();
+    const entry = this.execution.admitRequest(requestId);
+    if (!('limit' in entry)) return entry;
+
+    const code = FRAMEWORK_SERVER_BUSY;
+    const message = 'server request capacity exhausted';
+    this.execution.logger.warn(
+      {
+        ...requestLogFields({
+          requestId,
+          connectionId: meta.connectionId ?? '',
+          clientRequestId: meta.clientRequestId,
+          sessionId: meta.sessionId,
+        }),
+        extension: this.extensionOf(name),
+        code,
+        reason: message,
+        ...entry,
+      },
+      'request refused',
+    );
+    return { code, message };
+  }
+
   async dispatch(
     name: string,
     payload: unknown,
@@ -134,8 +167,9 @@ export class Dispatcher {
     admission?: Admission,
   ): Promise<DispatchResult> {
     assertClientRequestId(meta.clientRequestId);
-    const requestId = meta.requestId ?? this.createRequestId();
-    const entry = admission ?? this.execution.admitRequest(requestId);
+    const entry = admission ?? this.admitRequest(name, meta);
+    if ('code' in entry) throw new ServerBusyError(entry.message);
+    const requestId = entry.id;
     const key = dispatchKey(requestId, meta.attemptId);
     try {
       const registered = this.handlers.get(name);

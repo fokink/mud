@@ -300,6 +300,7 @@ describe('ServerStartup', () => {
   );
 
   test.each([
+    'maxPendingRequests',
     'maxPendingWork',
     'maxEventsPerWork',
     'maxEventTargetsPerWork',

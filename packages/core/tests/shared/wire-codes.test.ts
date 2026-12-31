@@ -123,6 +123,7 @@ describe('wire code table', () => {
       'INTERNAL_ERROR',
       'AUTH_REQUIRED',
       'FORBIDDEN',
+      'FRAMEWORK_SERVER_BUSY',
     ];
 
     expect(WIRE_CODES).toEqual(snapshot);

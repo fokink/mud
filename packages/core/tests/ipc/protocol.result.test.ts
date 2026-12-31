@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
+import { FRAMEWORK_SERVER_BUSY } from '../../src/index.ts';
 import { parseIpcMessage } from '../../src/ipc/protocol.ts';
 import { capabilities, expectRejected } from '../support/protocol.ts';
 
@@ -137,6 +138,24 @@ describe('parseIpcMessage', () => {
         requestSessionId: 'entry-1',
         ok: false,
         error: { code: 'FRAMEWORK_TIMEOUT', message: 'timed out' },
+      },
+    });
+  });
+
+  test('accepts a server capacity refusal without a change or events', () => {
+    const failure = {
+      ...resultIds,
+      requestSessionId: 'entry-1',
+      ok: false,
+      error: { code: FRAMEWORK_SERVER_BUSY, message: 'server busy' },
+    } as const;
+    expect(parseIpcMessage(failure)).toEqual({
+      ok: true,
+      message: {
+        ...resultIds,
+        requestSessionId: 'entry-1',
+        ok: false,
+        error: { code: 'FRAMEWORK_SERVER_BUSY', message: 'server busy' },
       },
     });
   });

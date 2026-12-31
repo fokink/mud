@@ -97,6 +97,19 @@ export class RequestRunner {
       );
       return;
     }
+    // Reserve before publishing the attempt or yielding to a same-batch cancel
+    // or shutdown. A refusal never takes a duplicate-suppression slot.
+    const admission = this.deps.dispatcher.admitRequest(
+      message.method,
+      message,
+    );
+    if ('code' in admission) {
+      this.deps.send(
+        { ...resultEnvelope(message), ok: false, error: admission },
+        'busy result',
+      );
+      return;
+    }
     const entry: PendingRequest = {
       message,
       started: false,
@@ -111,11 +124,6 @@ export class RequestRunner {
     } else {
       attempts.set(message.attemptId, entry);
     }
-    // Added synchronously so a `shutdown` in the same batch has a fixed set of
-    // requests to wait for, including ones still inside the pre-start window.
-    const admission = this.deps.dispatcher.execution.admitRequest(
-      message.requestId,
-    );
     void this.executeRequest(entry, admission)
       .catch((error: unknown) => {
         // `executeRequest` is written not to throw; this keeps one unexpected
@@ -201,7 +209,7 @@ export class RequestRunner {
     );
   }
 
-  /** A cancel can free the slot before the old execution unwinds. */
+  /** Retirement frees only the IPC attempt key, not execution capacity. */
   private retire(entry: PendingRequest): void {
     const { requestId, attemptId } = entry.message;
     const attempts = this.inFlight.get(requestId);

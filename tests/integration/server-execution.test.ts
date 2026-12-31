@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'bun:test';
 
-import { createJsonLogger, read } from 'mud-framework-core';
+import { createJsonLogger, IpcExecutor, read } from 'mud-framework-core';
 import type {
   RequestContext,
   StorageBackend,
@@ -11,10 +11,15 @@ import {
   nextTurn,
   parseJsonLine,
   rejectionOf,
+  silentLogger,
 } from 'mud-framework-test-support';
 
 import { requestOutcome } from '../../packages/core/src/server/request-runner.ts';
 import { ServerStartup } from '../../packages/core/src/server/server-startup.ts';
+import {
+  activationHarness,
+  linkedServer,
+} from '../../packages/core/tests/support/server-process.activation.ts';
 import { PostgresBackend } from '../../packages/storage-postgres/src/index.ts';
 
 const url = process.env.MUD_TEST_POSTGRES_URL?.trim();
@@ -28,6 +33,12 @@ for (const database of ['SQLite', 'PostgreSQL'] as const) {
   describe.skipIf(database === 'PostgreSQL' && !url)(
     `${database} Server execution`,
     () => {
+      for (const held of ['queue', 'handler', 'commit'] as const) {
+        test.each(['cancel', 'timeout'] as const)(
+          `request %s in ${held} keeps the Server full until transaction settlement`,
+          (ending) => exerciseAdmission(database, ending, held),
+        );
+      }
       for (const source of ['request', 'work'] as const) {
         test.each(['cancel', 'timeout'] as const)(
           `${source} %s drains a live handler and real rollback before disposal and close`,
@@ -40,6 +51,136 @@ for (const database of ['SQLite', 'PostgreSQL'] as const) {
       }
     },
   );
+}
+
+async function exerciseAdmission(
+  database: 'SQLite' | 'PostgreSQL',
+  ending: 'cancel' | 'timeout',
+  held: 'queue' | 'handler' | 'commit',
+): Promise<void> {
+  const db: StorageBackend =
+    database === 'SQLite'
+      ? SqliteBackend.open()
+      : PostgresBackend.open({ url, max: 1 });
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<void>();
+  let transactions = 0;
+  let authorized = 0;
+  let handled = 0;
+  const backend: StorageBackend = {
+    capabilities: () => db.capabilities(),
+    async transaction(run) {
+      transactions += 1;
+      try {
+        const result = db.transaction(async (tx) => {
+          const value = await run(tx);
+          if (held === 'commit') {
+            blocked.resolve();
+            await release.promise;
+          }
+          return value;
+        });
+        if (held === 'queue') blocked.resolve();
+        return await result;
+      } finally {
+        settled.resolve();
+      }
+    },
+    close: () => db.close(),
+  };
+  const h = activationHarness({
+    maxPendingRequests: 1,
+    createBackend: async () => backend,
+    authorize: () => {
+      authorized += 1;
+      return true;
+    },
+    extensions: [
+      {
+        name: 'reader',
+        register(registrar) {
+          registrar.register('read', async () => {
+            handled += 1;
+            if (held === 'handler') {
+              blocked.resolve();
+              await release.promise;
+            }
+            return 'ok';
+          });
+        },
+      },
+    ],
+  });
+  const executor = new IpcExecutor({
+    spawn: () => linkedServer(h.portal),
+    logger: silentLogger(),
+    maxPending: 1,
+    timeoutMs: 1000,
+  });
+  const request = {
+    requestId: 'first',
+    connectionId: 'c',
+    sessionId: 's',
+    method: 'read',
+    payload: null,
+  };
+  try {
+    await executor.start(() => {});
+    // Occupy the only connection outside the Server to distinguish calls to
+    // transaction() from callbacks the database actually starts.
+    let blocker: Promise<void> | undefined;
+    if (held === 'queue') {
+      const occupied = Promise.withResolvers<void>();
+      blocker = db.transaction(() => {
+        occupied.resolve();
+        return release.promise;
+      });
+      await Promise.race([occupied.promise, blocker]);
+    }
+    vi.useFakeTimers();
+    const first = executor.execute({ ...request, timeoutMs: 10 });
+    await blocked.promise;
+    if (ending === 'timeout') vi.advanceTimersByTime(10);
+    else await executor.cancel(request.requestId, 'TRANSPORT_CLOSED');
+    expect(await first).toMatchObject({
+      ok: false,
+      error: {
+        code: ending === 'timeout' ? 'FRAMEWORK_TIMEOUT' : 'TRANSPORT_CLOSED',
+      },
+    });
+    await nextTurn();
+    for (const requestId of ['first', 'second', 'third']) {
+      // The in-memory link is synchronous; a refusal must not need a timer.
+      const refused = executor.execute({ ...request, requestId });
+      expect(Bun.peek(refused)).toEqual({
+        ok: false,
+        error: { code: 'FRAMEWORK_SERVER_BUSY', message: expect.any(String) },
+      });
+    }
+    expect({ transactions, authorized }).toEqual({
+      transactions: 1,
+      authorized: 1,
+    });
+    expect(
+      h.logs().filter((line) => line.code === 'FRAMEWORK_SERVER_BUSY'),
+    ).toHaveLength(3);
+    expect(executor.health().ready).toBe(true);
+    release.resolve();
+    await Promise.all([blocker, settled.promise]);
+    await nextTurn();
+    expect(handled).toBe(held === 'queue' ? 0 : 1);
+    expect(await executor.execute(request)).toEqual({ ok: true, result: 'ok' });
+    expect({ transactions, authorized }).toEqual({
+      transactions: 2,
+      authorized: 2,
+    });
+  } finally {
+    vi.useRealTimers();
+    release.resolve();
+    await executor.close();
+    await h.done;
+  }
 }
 
 async function exercise(

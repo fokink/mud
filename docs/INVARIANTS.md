@@ -28,6 +28,7 @@
 - **INV-024 自主运行许可**：准备期不开库、不启动自主工作。只有注册成功并获装配方批准的扩展，在 Portal 安装通知接收入口、正式选定世代并授予该代可撤销的许可后，才能启动触发源。初启、恢复、切换时，Portal 均须等待许可确认才宣告就绪、投递请求；许可失败不得静默降级。
 - **INV-025 分源交付**：请求事件只随匹配当前尝试且未过期的成功结果交付。先向有效的发起连接应用 Session 变更，再编码响应；编码失败丢弃事件，不撤销提交或绑定。发起连接先写本次响应再写本次事件，其他目标不必等待。自主通知使用独立工作标识，只向明确的 Session 投递；来源由实际通道与 Portal 记录的世代决定。两类事件共用编码、目标解析、写者和背压，均尽力投递，可能丢失或重复。
 - **INV-026 代际额度与停服**：每代未处理的自主通知批次数有上限。Server 发送前扣减额度，无额度立即丢弃并记录；Portal 处理或丢弃后只向仍有效的原代归还。热切换时旧代停收新工作，只允许停收前已准入且满足 INV-023 的工作在该代窗口内交付，封闭后拒绝迟到通知。Portal 停服立即关闭两类事件入口，丢弃未写事件并记录，已交给传输的帧不保证撤回。
+- **INV-027 Server 请求有界**：每个 Server 独立限制未实际收尾的客户端请求尝试数。等待执行也占名额，满时在方法、Session、授权检查和事务排队前以 `FRAMEWORK_SERVER_BUSY` 拒绝并记录。超时、取消或释放 IPC 防重位不提前归还名额；容量限制不延长 Session 终态屏障，不与内部工作共用额度。
 
 ## 主动变更：自主通知与运行许可
 
@@ -76,3 +77,4 @@
 - **INV-024**：[WorkPermit.accept](../packages/core/src/server/work-permit.ts)；见 [prepared opens nothing / unapproved extension / a failing trigger](../packages/core/tests/server/server-process.notices.test.ts)、[ready alone / an unobserved writer exit / missing confirmation](../packages/core/tests/portal/executor/ipc-executor.notices.test.ts)。
 - **INV-025**：[请求结算](../packages/core/src/portal/connection-request.ts)与[共享投递](../packages/core/src/portal/connection-events.ts)；见 [another target receives / the response precedes](../packages/core/tests/portal/connection-layer.events.outcome.test.ts)、[preserves commit and binding](../tests/integration/work-notices.test.ts) 和[真实表决广播与快照](../tests/integration/no-room-vote.test.ts)。
 - **INV-026**：[NoticeIngress](../packages/core/src/portal/executor/notice-ingress.ts)；见 [only matching credits](../packages/core/tests/server/server-process.notices.test.ts)、[drain accepts / credits follow](../packages/core/tests/portal/executor/ipc-executor.notices.test.ts)、[a slow holder / Portal stop revokes](../packages/core/tests/portal/connection-layer.notices.test.ts)。
+- **INV-027**：[RequestRunner.accept](../packages/core/src/server/request-runner.ts) 和直接调度共用 [ServerExecution.admitRequest / Admission.release](../packages/core/src/server/execution.ts)。见 [reserves before start / a synchronous result callback](../packages/core/tests/server/request-runner.reuse.test.ts)、[policy retains capacity / a driver rejection / internal work budgets](../packages/core/tests/server/execution.requests.test.ts) 和 [SQLite、PostgreSQL 排队、回调及提交窗口](../tests/integration/server-execution.test.ts)。[请求上限](INTEGRATION.md#server-请求准入)与 INV-008、INV-023、INV-026 分开计量。

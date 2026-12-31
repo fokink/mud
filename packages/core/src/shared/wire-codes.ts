@@ -36,6 +36,8 @@ const CODES = {
   AUTH_REQUIRED: 'AUTH_REQUIRED',
   /** The injected access policy refused the request. */
   FORBIDDEN: 'FORBIDDEN',
+  /** The Server has no slot left for another unfinished request attempt. */
+  FRAMEWORK_SERVER_BUSY: 'FRAMEWORK_SERVER_BUSY',
 } as const;
 
 export const {
@@ -50,6 +52,7 @@ export const {
   INTERNAL_ERROR,
   AUTH_REQUIRED,
   FORBIDDEN,
+  FRAMEWORK_SERVER_BUSY,
 } = CODES;
 
 /**
@@ -72,6 +75,11 @@ export class BusinessError extends Error {
     this.name = 'BusinessError';
     this.code = code;
   }
+}
+
+export class ServerBusyError extends Error {
+  readonly code = FRAMEWORK_SERVER_BUSY;
+  override name = 'ServerBusyError';
 }
 
 export class FrameworkTimeoutError extends Error {
@@ -209,6 +217,7 @@ export function describeFailure(error: unknown): {
   try {
     if (
       error instanceof FrameworkTimeoutError ||
+      error instanceof ServerBusyError ||
       error instanceof RequestCancelledError ||
       error instanceof UnknownHandlerError ||
       error instanceof AuthenticationRequiredError ||
