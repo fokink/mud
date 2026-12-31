@@ -6,7 +6,7 @@ import {
   withDeadline,
 } from 'mud-framework-test-support';
 
-import { startVotePortal } from './support/no-room-vote.ts';
+import { startVotePortal, VoteServerTracker } from './support/no-room-vote.ts';
 import { frameReader } from './support/ws-frames.ts';
 import type { FrameReader } from './support/ws-frames.ts';
 
@@ -29,6 +29,28 @@ async function join(
   socket.send(JSON.stringify({ id, method: 'vote.join' }));
   return withDeadline(reader.next(), REQUEST_TIMEOUT_MS, `${id} response`);
 }
+
+test('only a Portal grant restores the current vote Server after loss or retirement', () => {
+  const servers = new VoteServerTracker();
+  const log = (msg: string, pid: number) => {
+    servers.track(JSON.stringify({ msg, pid }));
+    return servers.currentServerPid;
+  };
+
+  expect(log('server ready', 101)).toBe(101);
+  expect(log('server process lost', 101)).toBeUndefined();
+  expect(log('server process ready', 202)).toBeUndefined();
+  expect(servers.serverPids).toEqual([101, 202]);
+  expect(log('server ready', 202)).toBe(202);
+  expect(log('server process lost', 101)).toBe(202);
+
+  expect(log('previous server retired', 202)).toBeUndefined();
+  expect(log('server process ready', 303)).toBeUndefined();
+  expect(servers.serverPids).toEqual([101, 202, 303]);
+  expect(log('replacement server ready', 303)).toBe(303);
+  expect(log('previous server retired', 202)).toBe(303);
+  expect(servers.serverPids).toEqual([101, 202, 303]);
+});
 
 describe('no-room vote across a real Portal and Server switch', () => {
   test('keeps both sockets and unexpired leases, accumulates one SQLite total, and broadcasts one event id', async () => {

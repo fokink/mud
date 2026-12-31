@@ -35,18 +35,33 @@ export interface VotePortal {
   readonly stop: () => Promise<void>;
 }
 
-function serverReadyOf(line: string) {
-  try {
-    const { msg, pid } = parseJsonLine(line);
-    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 1)
-      return undefined;
+export class VoteServerTracker {
+  readonly serverPids: number[] = [];
+  currentServerPid: number | undefined;
+
+  track(line: string): void {
+    let entry: Record<string, unknown>;
+    try {
+      entry = parseJsonLine(line);
+    } catch {
+      // The human-readable Portal lines are not JSON.
+      return;
+    }
+    const { msg, pid } = entry;
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 1) return;
+
+    if (msg === 'server process lost' || msg === 'previous server retired') {
+      if (pid === this.currentServerPid) this.currentServerPid = undefined;
+      return;
+    }
+
+    // Track local readiness for cleanup, but only the Portal confirms a grant.
     const current =
       msg === 'server ready' || msg === 'replacement server ready';
-    if (current || msg === 'server process ready') return { pid, current };
-  } catch {
-    // The two human-readable Portal lines are not JSON.
+    if (!current && msg !== 'server process ready') return;
+    if (!this.serverPids.includes(pid)) this.serverPids.push(pid);
+    if (current) this.currentServerPid = pid;
   }
-  return undefined;
 }
 
 function portalAddress(
@@ -76,15 +91,8 @@ export async function startVotePortal(
   });
   const stdoutReader = new LineReader(child.stdout);
   const stderr = new Response(child.stderr).text();
-  const serverPids: number[] = [];
-  let currentServerPid: number | undefined;
-  const trackServer = (line: string): void => {
-    const ready = serverReadyOf(line);
-    if (!ready) return;
-    // Track local readiness for cleanup, but only the Portal confirms a grant.
-    if (!serverPids.includes(ready.pid)) serverPids.push(ready.pid);
-    if (ready.current) currentServerPid = ready.pid;
-  };
+  const servers = new VoteServerTracker();
+  const { serverPids } = servers;
   let url: string | undefined;
   let controlUrl: string | undefined;
   let pump: Promise<void> | undefined;
@@ -118,7 +126,7 @@ export async function startVotePortal(
           `vote Portal exited before startup; stderr: ${await stderr}`,
         );
       }
-      trackServer(line);
+      servers.track(line);
       url ??= portalAddress(line, 'listening');
       controlUrl ??= portalAddress(line, 'control');
     }
@@ -126,7 +134,7 @@ export async function startVotePortal(
     pump = (async () => {
       let line = await stdoutReader.nextLine();
       while (line !== undefined) {
-        trackServer(line);
+        servers.track(line);
         line = await stdoutReader.nextLine();
       }
     })().catch(() => undefined);
@@ -161,7 +169,7 @@ export async function startVotePortal(
       controlUrl,
       serverPids,
       get currentServerPid() {
-        return currentServerPid;
+        return servers.currentServerPid;
       },
       stop,
     };
