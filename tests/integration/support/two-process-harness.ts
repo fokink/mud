@@ -380,33 +380,44 @@ export async function waitForFile(
   if (found !== undefined) {
     return found;
   }
-  const written = Promise.withResolvers<void>();
+  // fs.watch can coalesce appends. Atomics.waitAsync uses a real timeout even
+  // if the caller freezes Bun's timers, and notify ends the wait immediately.
+  const wake = new Int32Array(
+    new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+  );
+  const notify = (): void => {
+    Atomics.notify(wake, 0);
+  };
   const watcher = watch(
     dirname(path),
     { persistent: false },
     (_event, name) => {
-      if (
-        (name === null || name === basename(path)) &&
-        current() !== undefined
-      ) {
-        written.resolve();
-      }
+      if (name === null || name === basename(path)) notify();
     },
   );
-  watcher.on('error', written.reject);
+  let failure: Error | undefined;
+  watcher.on('error', (error) => {
+    failure = error;
+    notify();
+  });
+  // Arm the one real deadline before the caller can switch to a fake clock.
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    notify();
+  }, timeoutMs);
   try {
-    const raced = current();
-    if (raced === undefined) {
-      await withDeadline(written.promise, timeoutMs, description);
+    for (;;) {
+      if (failure !== undefined) throw failure;
+      const contents = current();
+      if (contents !== undefined) return contents;
+      if (expired) throw new Error(`${description} within ${timeoutMs}ms`);
+      await Atomics.waitAsync(wake, 0, 0, 25).value;
     }
   } finally {
+    clearTimeout(timer);
     watcher.close();
   }
-  const contents = current();
-  if (contents === undefined) {
-    throw new Error(`${description} but the file did not match`);
-  }
-  return contents;
 }
 
 export async function startupFailure(databasePath: string): Promise<string> {

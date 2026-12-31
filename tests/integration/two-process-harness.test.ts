@@ -1,6 +1,8 @@
-import { describe, expect, vi, test } from 'bun:test';
+import { describe, expect, spyOn, vi, test } from 'bun:test';
 import { getEventListeners } from 'node:events';
+import * as fs from 'node:fs';
 import { existsSync } from 'node:fs';
+import { basename } from 'node:path';
 
 import {
   isProcessAlive,
@@ -19,6 +21,7 @@ import {
   serverPids,
   stopQuietly,
   stopQuietlyBudgetMs,
+  waitForFile,
 } from './support/two-process-harness.ts';
 
 const START_TIMEOUT_MS = 10_000;
@@ -76,6 +79,92 @@ function listenerCounts(socket: WebSocket): number[] {
     (type) => getEventListeners(socket, type).length,
   );
 }
+
+async function withControlledWatch(
+  timeoutMs: number,
+  run: (
+    path: string,
+    change: () => void,
+    watcher: fs.FSWatcher,
+  ) => Promise<void>,
+): Promise<void> {
+  const trace = tempDatabase();
+  // Keep the real watcher's lifecycle, but deliver only explicit changes.
+  const watcher = fs.watch(trace.directory, { persistent: false });
+  using watch = spyOn(fs, 'watch').mockReturnValue(watcher);
+  using close = spyOn(watcher, 'close');
+  using arm = spyOn(globalThis, 'setTimeout');
+  using cancel = spyOn(globalThis, 'clearTimeout');
+  const change = () => {
+    const listener = watch.mock.calls[0].at(-1);
+    if (typeof listener !== 'function')
+      throw new Error('missing watch callback');
+    listener('change', basename(trace.path));
+  };
+  try {
+    await run(trace.path, change, watcher);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(arm.mock.calls.map(([, ms]) => ms)).toEqual([timeoutMs]);
+    expect(cancel).toHaveBeenCalledWith(arm.mock.results[0].value);
+  } finally {
+    watcher.close();
+    trace.remove();
+  }
+}
+
+describe('waitForFile', () => {
+  test('rechecks the file when a second append has no watch notification', async () => {
+    const timeoutMs = 500;
+    await withControlledWatch(timeoutMs, async (path, change) => {
+      const started = performance.now();
+      const rechecked = Promise.withResolvers<void>();
+      let partialReads = 0;
+      const waiting = waitForFile(path, timeoutMs, 'diagnostic', (contents) => {
+        if (contents === 'commit\n' && ++partialReads === 2)
+          rechecked.resolve();
+        return contents.includes('notice-no-credit');
+      });
+      vi.useFakeTimers();
+      try {
+        vi.advanceTimersByTime(timeoutMs * 2);
+        fs.appendFileSync(path, 'commit\n');
+        change();
+        // Bun can run a pre-armed interval once, then freeze it on reschedule.
+        await Promise.race([rechecked.promise, waiting]);
+        fs.appendFileSync(path, 'notice-no-credit\n');
+        expect(await waiting).toBe('commit\nnotice-no-credit\n');
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(performance.now() - started).toBeLessThan(timeoutMs);
+    });
+  });
+
+  test('unmatched contents spend one deadline across rechecks', async () => {
+    const timeoutMs = 75;
+    await withControlledWatch(timeoutMs, async (path, change) => {
+      fs.appendFileSync(path, 'commit\n');
+      const start = performance.now();
+      const waiting = waitForFile(path, timeoutMs, 'diagnostic', () => false);
+      change();
+      expect((await rejectionOf(waiting)).message).toBe(
+        'diagnostic within 75ms',
+      );
+      expect(performance.now() - start).toBeGreaterThanOrEqual(timeoutMs - 1);
+    });
+  });
+
+  test('a watch error interrupts the wait and cancels its deadline', async () => {
+    const timeoutMs = 500;
+    await withControlledWatch(timeoutMs, async (path, _change, watcher) => {
+      const waiting = waitForFile(path, timeoutMs, 'diagnostic');
+      const failure = new Error('watch failed');
+      watcher.emit('error', failure);
+      expect(await rejectionOf(waiting)).toBe(failure);
+    });
+  });
+});
 
 describe('two-process reply waits', () => {
   test.each([
