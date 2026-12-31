@@ -34,7 +34,7 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
 
 ## 每次发版
 
-1. 只更新有改动的公开包。用 [`scripts/bump-version.sh`](../scripts/bump-version.sh) 修改版本；它支持 `patch`、`minor`、`major` 或严格的 `X.Y.Z`（可带 prerelease）版本，支持短名 `mud-core` 和全名 `@fokink/mud-core`：
+1. 只更新有改动的公开包。用 [`scripts/bump-version.sh`](../scripts/bump-version.sh) 修改版本；它支持 `patch`、`minor`、`major` 或严格的显式版本 `X.Y.Z`（可带 prerelease，例如 `0.2.0-rc.1`），不支持 `prerelease` 关键字，支持短名 `mud-core` 和全名 `@fokink/mud-core`：
 
    ```sh
    sh scripts/bump-version.sh mud-core patch
@@ -53,7 +53,7 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
 
    多包发版时只为实际更新的包打 tag，并按 `core`、`connector-ws`、`storage-sqlite`、`storage-postgres` 的依赖顺序逐个创建和推送。禁止移动、删除后重建或重指已经使用过的 tag；同名同版本不能覆盖或重发，内容有误时只提升受影响包的版本。
 
-4. 每个符合 `@fokink/*@*` 的 release tag 都会触发[发布工作流](../.github/workflows/publish.yml)。工作流先在 `test` job 安装依赖并运行含 PostgreSQL 的完整门禁，再由仅有发布权限的 `publish` job 校验 tag、清单和 `origin/main` 可达性，查询该包的精确版本，仅在版本不存在时打包并发布。发布组使用 `queue: max` 串行排队且不取消等待中的批次；依赖顺序由逐个推送 tag 保证。npm 经 OIDC 换取短期令牌；不要配置 `NPM_TOKEN` 或 `NODE_AUTH_TOKEN`。从公开仓库以 OIDC 发布公开包时，npm 自动生成 provenance。
+4. 每个符合 `@fokink/*@*` 的 release tag 都会触发[发布工作流](../.github/workflows/publish.yml)。工作流先在 `test` job 安装依赖并运行含 PostgreSQL 的完整门禁，再由仅有发布权限的 `publish` job 校验 tag、清单和 `origin/main` 可达性，查询该包的精确版本，仅在版本不存在时打包并发布。发布组使用 `queue: max` 串行排队，最多允许 100 个 pending；队列满时，后续触发可能被取消，需等队列消化后重新触发。依赖顺序由逐个推送 tag 保证。npm 经 OIDC 换取短期令牌；不要配置 `NPM_TOKEN` 或 `NODE_AUTH_TOKEN`。从公开仓库以 OIDC 发布公开包时，npm 自动生成 provenance。
 5. 发布完成后按[发布验证](#发布验证)冒烟。任一步失败都会中止，已发布的包不会自动撤回；排除故障后只能提升版本并重新发布，不能重发同名同版本。
 
 ### 手动运行工作流
