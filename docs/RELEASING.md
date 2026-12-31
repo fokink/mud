@@ -32,6 +32,8 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
    - **Allowed actions**：勾选 `npm publish`，仅允许 `npm stage publish` 不够
 4. 每个新配置都必须在创建后 **48 小时内**成功通过 OIDC 发布一次，否则需删除过期配置并重建。建议在下一次版本发布时验证每个包的 OIDC 授权；验证成功后，可将该包的 **Settings → Publishing access** 设为 **Require two-factor authentication and disallow tokens**。
 
+首版 `0.1.0` 由维护者在本机手动发布，当时不创建 release tag，也不会自动创建 GitHub Release。维护者需在另行获授权并确认对应 tag 已指向首版提交后，逐包手动补建 GitHub Release，例如 `gh release create "<tag>" --generate-notes --verify-tag`。
+
 ## 每次发版
 
 1. 只更新有改动的公开包。用 [`scripts/bump-version.sh`](../scripts/bump-version.sh) 修改版本；它支持 `patch`、`minor`、`major` 或严格的显式版本 `X.Y.Z`（可带 prerelease，例如 `0.2.0-rc.1`），不支持 `prerelease` 关键字，支持短名 `mud-core` 和全名 `@fokink/mud-core`：
@@ -54,15 +56,16 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
    多包发版时只为实际更新的包打 tag，并按 `core`、`connector-ws`、`storage-sqlite`、`storage-postgres` 的依赖顺序逐个创建和推送。建议等前一个包的发布工作流开始运行后再推送下一个 tag；若下一个包依赖前一个包的新版本，则等前一个包发布成功后再推送。禁止移动、删除后重建或重指已经使用过的 tag；同名同版本不能覆盖或重发，内容有误时只提升受影响包的版本。
 
 4. 每个符合 `@fokink/*@*` 的 release tag 都会触发[发布工作流](../.github/workflows/publish.yml)。工作流先在 `test` job 安装依赖并运行含 PostgreSQL 的完整门禁，再由仅有发布权限的 `publish` job 校验 tag、清单和 `origin/main` 可达性，查询该包的精确版本，仅在版本不存在时打包并发布。发布组使用 `queue: max` 串行排队，最多允许 100 个 pending；队列满时，后续触发可能被取消，需等队列消化后重新触发。GitHub Actions 的并发队列按开始等待时间而非触发时间先进先出（FIFO），几乎同时触发的运行可能互换顺序。npm 经 OIDC 换取短期令牌；不要配置 `NPM_TOKEN` 或 `NODE_AUTH_TOKEN`。从公开仓库以 OIDC 发布公开包时，npm 自动生成 provenance。
-5. 发布完成后按[发布验证](#发布验证)冒烟。任一步失败都会中止，已发布的包不会自动撤回；排除故障后只能提升版本并重新发布，不能重发同名同版本。
+5. 只有推送的 release tag 所指提交包含 `release` job 时，工作流才会在 `publish` 成功后为该 tag 自动创建 GitHub Release，由 GitHub 生成发布说明（release notes）。即使 npm 上已有该版本、`publish` 输出 `Skip`，`release` 仍会补建缺失的 Release，已有则跳过。创建失败会使工作流失败；排除故障后可重跑，无需重发 npm 包。
+6. 发布完成后按[发布验证](#发布验证)冒烟。任一步失败都会中止，已发布的包不会自动撤回；如包内容有误，只能提升版本并重新发布，不能重发同名同版本。
 
 ### 手动运行工作流
 
-在 GitHub Actions 的 **Publish → Run workflow** 中，选择一个完整的 release tag（例如 `@fokink/mud-core@0.2.0`）作为 **Use workflow from** 的引用。工作流手动运行仍执行与 tag 触发相同的校验；在 `main` 或其他非 release tag 引用上运行会立即失败，不能绕过包名、版本或 `main` 可达性检查。
+在 GitHub Actions 的 **Publish → Run workflow** 中，选择一个完整的 release tag（例如 `@fokink/mud-core@0.2.0`）作为 **Use workflow from** 的引用。工作流手动运行仍执行与 tag 触发相同的校验；在 `main` 或其他非 release tag 引用上运行会立即失败，不能绕过包名、版本或 `main` 可达性检查。所选 tag 的工作流包含 `release` job 时，手动运行也会按上述规则创建或跳过 GitHub Release。
 
 ### 发布授权边界
 
-工作流顶层和 `test` job 只有 `contents: read`；只有依赖测试通过的 `publish` job 拥有 `id-token: write`，用于 npm Trusted Publisher OIDC。不要把 npm token 放入仓库、环境或工作流变量。release tag 由维护者创建，必须指向已审核合入 `main` 的提交，且不得移动或重指已用 tag。
+工作流顶层和 `test` job 只有 `contents: read`；只有依赖测试通过的 `publish` job 拥有 `id-token: write`，用于 npm Trusted Publisher OIDC。不要把 npm token 放入仓库、环境或工作流变量。仅在 `publish` 成功后运行的 `release` job 只有 `contents: write`，使用 GitHub 自带的 `github.token` 创建 GitHub Release，无需额外密钥。release tag 由维护者创建，必须指向已审核合入 `main` 的提交，且不得移动或重指已用 tag。
 
 ## 发布验证
 
