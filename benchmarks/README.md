@@ -11,6 +11,12 @@
 | `bun run bench:load`      | 独立生成器进程驱动的玩家级负载        |
 | `bun run bench`           | 仅聚合 logger 与 game                 |
 
+## 历史同配置对照
+
+[PR #9 的 Evidence](https://github.com/fokink/mud/pull/9) 记录了 `d3dea64` 与 `5ebbd5c`（与合入的 `d6eb38f` 同树）在同机 Bun 1.4.5 上的四项对照：游戏热路径、请求广播、版本切换，以及 `realistic` / `saturate` 负载下 Portal 事件积压的峰值与释放。每版仅两轮（ABAB），默认临时目录是 tmpfs 而非目标盘，原始样本未入库。
+
+两项尾延迟待复测：1,024 目标 × 4 MiB 请求广播 p99 从 5.425 升至 5.96 ms（+9.9%），切换窗口 `look` p99 从 21.4 升至 25.8 ms（+20.6%）。广播每组仅 100 个样本，新版先测自主通知，预热历史不同。积压每 100 ms 采样，可能漏峰；饱和负载的帧峰值中位数从 397.5 降至 373，但第二轮方向相反，生成器退出后均观测到归零。不能据此认定性能收益或退化原因。
+
 ## Logger
 
 [`logger.ts`](logger.ts) 对比同一 no-op logger 的直接调用与 `safeLogger` 包装，按 ABBA 交替采样，报告 ns/call、ops/s 与配对差值的中位数 / 范围；只有差值中位数与整个范围均大于零才报告成本与 ratio。`createJsonLogger` 的无 I/O sink 结果单独列作参照。

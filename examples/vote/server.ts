@@ -1,7 +1,7 @@
 import { runServerProcess } from 'mud-framework-core';
 
 import { openVoteBackend } from './backend.ts';
-import { readVoteVersion, voteExtension } from './vote.ts';
+import { readVoteVersion, VOTE_WORK_LIMITS, voteExtension } from './vote.ts';
 
 const databasePath = process.env.VOTE_DATABASE_PATH;
 if (databasePath === undefined || databasePath.length === 0) {
@@ -14,6 +14,7 @@ try {
     createBackend: () => openVoteBackend(databasePath),
     extensions: [vote],
     allowWork: (extension) => extension === vote,
+    ...VOTE_WORK_LIMITS,
     timeoutMs: 5000,
   });
 } catch (error) {
