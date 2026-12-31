@@ -2,6 +2,17 @@
   "name": "@fokink/mud-storage-sqlite",
   "version": "0.1.0",
   "description": "SQLite storage backend for the MUD framework",
+  "keywords": [
+    "bun",
+    "database",
+    "game-server",
+    "mud",
+    "mud-framework",
+    "multiplayer",
+    "sqlite",
+    "storage",
+    "typescript"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
