@@ -2,6 +2,18 @@
   "name": "@fokink/mud-core",
   "version": "0.1.0",
   "description": "Core of the MUD framework: storage and transport contracts, dispatcher, codec and connection layer",
+  "keywords": [
+    "bun",
+    "codec",
+    "game-framework",
+    "game-server",
+    "ipc",
+    "mud",
+    "mud-framework",
+    "multiplayer",
+    "realtime",
+    "typescript"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
