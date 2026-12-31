@@ -1,7 +1,7 @@
 # mud-framework
 
 [![CI](https://img.shields.io/github/actions/workflow/status/fokink/mud/ci.yml?branch=main&label=CI)](https://github.com/fokink/mud/actions/workflows/ci.yml) [![Bun >= 1.4.5](https://img.shields.io/badge/Bun-%3E%3D1.4.5-000000?logo=bun)](https://bun.sh/)
-[![npm @fokink/mud-core](https://img.shields.io/npm/v/@fokink/mud-core?label=@fokink%2Fmud-core)](https://www.npmjs.com/package/@fokink/mud-core) [![npm @fokink/mud-connector-ws](https://img.shields.io/npm/v/@fokink/mud-connector-ws?label=@fokink%2Fmud-connector-ws)](https://www.npmjs.com/package/@fokink/mud-connector-ws) [![npm @fokink/mud-storage-sqlite](https://img.shields.io/npm/v/@fokink/mud-storage-sqlite?label=@fokink%2Fmud-storage-sqlite)](https://www.npmjs.com/package/@fokink/mud-storage-sqlite) [![npm @fokink/mud-storage-postgres](https://img.shields.io/npm/v/@fokink/mud-storage-postgres?label=@fokink%2Fmud-storage-postgres)](https://www.npmjs.com/package/@fokink/mud-storage-postgres)
+[![npm @fokink/mud-core](https://img.shields.io/npm/v/@fokink/mud-core.svg)](https://www.npmjs.com/package/@fokink/mud-core)
 
 基于 Bun + TypeScript 的通用 MUD 游戏框架。
 
