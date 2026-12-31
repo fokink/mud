@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test, vi } from 'bun:test';
 import {
   mkdirSync,
   mkdtempSync,
@@ -8,7 +8,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { rejectionOf } from '@fokink/mud-test-support';
+import { rejectionOf, withFakeTimers } from '@fokink/mud-test-support';
 import * as ts from 'typescript/ast';
 import { API } from 'typescript/async';
 
@@ -343,44 +343,83 @@ describe('core package boundary (INV-015, INV-016)', () => {
   }, 15_000);
 
   test('reports the current scan once at 4500ms even if the timer fires again', async () => {
-    const reports: CheckProgress[] = [];
-    let now = 100;
-    await checkFixture({}, {}, (progress) => reports.push(progress), {
-      now: () => now,
-      schedule(report, delayMs) {
-        expect(delayMs).toBe(4500);
-        now += delayMs;
-        report();
-        now += delayMs;
-        report();
-        return () => {};
-      },
+    await withFakeTimers(async () => {
+      const reports: CheckProgress[] = [];
+      // Start off zero to distinguish elapsed time from the clock reading.
+      vi.advanceTimersByTime(100);
+      await checkFixture({}, {}, (progress) => reports.push(progress), {
+        ...progressClock,
+        schedule(report, delayMs) {
+          const cancel = progressClock.schedule(report, delayMs);
+          vi.advanceTimersByTime(4499);
+          expect(reports).toEqual([]);
+          vi.advanceTimersByTime(1);
+          expect(reports).toHaveLength(1);
+          vi.advanceTimersByTime(4500);
+          report();
+          return cancel;
+        },
+      });
+      expect(reports).toEqual([
+        {
+          file: 'src/index.ts',
+          stage: 'creation',
+          completed: 0,
+          total: 1,
+          elapsedMs: 4500,
+        },
+      ]);
     });
-    expect(reports).toEqual([
-      {
-        file: 'src/index.ts',
-        stage: 'creation',
-        completed: 0,
-        total: 1,
-        elapsedMs: 4500,
-      },
-    ]);
   });
 
-  test('clears the pending timer without reporting when the scan finishes early', async () => {
-    const reports: CheckProgress[] = [];
-    let cleared = false;
-    await checkFixture({}, {}, (progress) => reports.push(progress), {
-      now: () => 0,
-      schedule() {
-        return () => {
-          cleared = true;
-        };
-      },
+  test('reports the completed scan while the TypeScript API is closing', async () => {
+    await withFakeTimers(async () => {
+      const reports: CheckProgress[] = [];
+      using closing = spyOn(API.prototype, 'close').mockImplementation(
+        function (this: API) {
+          closing.mockRestore();
+          vi.advanceTimersByTime(4500);
+          return this.close();
+        },
+      );
+      await checkFixture({}, {}, (progress) => reports.push(progress));
+      expect(reports).toEqual([
+        {
+          file: 'src/index.ts',
+          stage: 'close',
+          completed: 1,
+          total: 1,
+          elapsedMs: 4500,
+        },
+      ]);
     });
-    expect(cleared).toBe(true);
-    expect(reports).toEqual([]);
   });
+
+  test.each(['success', 'failure'])(
+    'clears the pending progress timer on early %s',
+    async (outcome) => {
+      await withFakeTimers(async () => {
+        using arm = spyOn(globalThis, 'setTimeout');
+        using clear = spyOn(globalThis, 'clearTimeout');
+        const reports: CheckProgress[] = [];
+        const report: ProgressSink = (progress) => reports.push(progress);
+        if (outcome === 'success') {
+          await checkFixture({}, {}, report);
+        } else {
+          const error = await rejectionOf(
+            checkFixture({ 'src/index.ts': "import 'pg';" }, {}, report),
+          );
+          expect(error.message).toBe('src/index.ts -> pg');
+        }
+        vi.advanceTimersByTime(4500);
+        expect(reports).toEqual([]);
+        const index = arm.mock.calls.findIndex(([, ms]) => ms === 4500);
+        expect(index).not.toBe(-1);
+        const timer = arm.mock.results[index].value;
+        expect(clear.mock.calls.filter(([id]) => id === timer)).toHaveLength(1);
+      });
+    },
+  );
 
   test('rejects a backend re-export behind a local barrel', async () => {
     const error = await rejectionOf(
