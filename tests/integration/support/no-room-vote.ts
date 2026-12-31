@@ -32,12 +32,38 @@ export interface VotePortal {
   readonly controlUrl: string;
   readonly serverPids: readonly number[];
   readonly currentServerPid: number | undefined;
+  /** Sends the signal only when the Portal still reports a current Server. */
+  readonly signalCurrentServer: () => boolean;
+  readonly waitForLog: (message: string) => Promise<void>;
   readonly stop: () => Promise<void>;
 }
+
+export const SWITCH_STARTED = 'server switch started';
+export const SWITCH_KEEPS_SERVING =
+  'server switch failed; the previous server keeps serving';
+export const SWITCH_PREVIOUS_LOST =
+  'server switch failed because the previous server was lost; restarting the previous version';
+export const SWITCH_PREVIOUS_RETIRED =
+  'server switch failed after the previous server retired; restarting the previous version';
+
+const CURRENT_SERVER_LOST_WITHOUT_PID = new Set([
+  'server lost during shutdown',
+]);
+const CURRENT_SERVER_LOST = new Set([
+  'server process lost',
+  'server channel lost while the process was alive; killing it',
+  'previous server retired',
+]);
+const ROLLBACK_WITHOUT_CURRENT = new Set([
+  SWITCH_PREVIOUS_LOST,
+  SWITCH_PREVIOUS_RETIRED,
+]);
 
 export class VoteServerTracker {
   readonly serverPids: number[] = [];
   currentServerPid: number | undefined;
+  private readonly seenLogs = new Set<string>();
+  private readonly logWaiters = new Map<string, Set<() => void>>();
 
   track(line: string): void {
     let entry: Record<string, unknown>;
@@ -48,9 +74,34 @@ export class VoteServerTracker {
       return;
     }
     const { msg, pid } = entry;
-    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 1) return;
+    if (typeof msg === 'string') {
+      this.seenLogs.add(msg);
+      const waiters = this.logWaiters.get(msg);
+      if (waiters !== undefined) {
+        this.logWaiters.delete(msg);
+        for (const resolve of waiters) resolve();
+      }
+    }
 
-    if (msg === 'server process lost' || msg === 'previous server retired') {
+    // These rollback diagnostics have no pid. They are definitive: the old
+    // generation cannot serve, so retaining its pid would make cleanup or a
+    // later probe signal a dead process. Check them before pid validation.
+    if (
+      typeof msg === 'string' &&
+      (ROLLBACK_WITHOUT_CURRENT.has(msg) ||
+        CURRENT_SERVER_LOST_WITHOUT_PID.has(msg))
+    ) {
+      this.currentServerPid = undefined;
+      return;
+    }
+
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 1) {
+      // The keeps-serving failure is intentionally not in the invalidation set:
+      // its previous generation remains a valid current Server.
+      return;
+    }
+
+    if (typeof msg === 'string' && CURRENT_SERVER_LOST.has(msg)) {
       if (pid === this.currentServerPid) this.currentServerPid = undefined;
       return;
     }
@@ -61,6 +112,18 @@ export class VoteServerTracker {
     if (!current && msg !== 'server process ready') return;
     if (!this.serverPids.includes(pid)) this.serverPids.push(pid);
     if (current) this.currentServerPid = pid;
+  }
+
+  waitForLog(message: string): Promise<void> {
+    if (this.seenLogs.has(message)) return Promise.resolve();
+    return new Promise((resolve) => {
+      let waiters = this.logWaiters.get(message);
+      if (waiters === undefined) {
+        waiters = new Set();
+        this.logWaiters.set(message, waiters);
+      }
+      waiters.add(resolve);
+    });
   }
 }
 
@@ -163,6 +226,12 @@ export async function startVotePortal(
       })();
       return stopped;
     };
+    const signalCurrentServer = (): boolean => {
+      const pid = servers.currentServerPid;
+      if (pid === undefined) return false;
+      process.kill(pid, 'SIGUSR2');
+      return true;
+    };
     return {
       child,
       url,
@@ -171,6 +240,8 @@ export async function startVotePortal(
       get currentServerPid() {
         return servers.currentServerPid;
       },
+      signalCurrentServer,
+      waitForLog: (message: string) => servers.waitForLog(message),
       stop,
     };
   } catch (error) {
