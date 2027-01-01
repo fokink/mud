@@ -12,7 +12,14 @@
 
 运行时行为写在 `*.test.ts`，从 `bun:test` 导入 `test` 和 `expect`。只验证类型约束时用 `*.typecheck.ts`，由 TypeScript 检查，Bun 不执行。可参考[存储类型用例](../packages/core/tests/storage/types.typecheck.ts)，同时写出合法调用和预期编译失败的调用。
 
-在包内，把复用的装配逻辑和辅助函数放在 [tests/support/](../packages/core/tests/support/)，把替身、数据和子进程入口放在 [tests/fixtures/](../packages/core/tests/fixtures/)。集成套件有自己的 [support/](../tests/integration/support/) 和 [fixtures/](../tests/integration/fixtures/)。显式启动的夹具不要命名为 `*.test.ts`，否则 Bun 会自动执行它。
+包内的辅助文件按复用范围放置：
+
+- 只供同一主题的测试使用时，放在用例所在目录，按主题命名为 [`*.support.ts`](../packages/core/tests/portal/connection-layer.events.support.ts) 或 [`*.helpers.ts`](../packages/storage-postgres/tests/postgres-backend.helpers.ts)。
+- 跨主题复用的装配逻辑和辅助函数移到 [tests/support/](../packages/core/tests/support/)，通用替身、测试数据和子进程入口放在 [tests/fixtures/](../packages/core/tests/fixtures/)。集成套件有自己的 [support/](../tests/integration/support/) 和 [fixtures/](../tests/integration/fixtures/)。
+
+辅助文件和显式启动的夹具不要命名为 `*.test.ts`，否则 Bun 会自动执行它们。
+
+不要为绕过 lint 移动文件。只有下一轮依赖上一轮的结果时，才可在对应的 `await` 上一行写 `// oxlint-disable-next-line eslint/no-await-in-loop -- 原因`，说明并行会破坏什么。
 
 跨包复用的辅助函数放在 [`@fokink/mud-test-support`](../packages/test-support/src/index.ts)，只以 `workspace:*` 声明在 `devDependencies` 中。生产代码和示例的非测试代码不得依赖测试目录、`bun:test` 或共享测试包。基准的非测试代码中，只有 [lint 规则](../.oxlintrc.json)列出的文件可按名静态导入指定工具。
 

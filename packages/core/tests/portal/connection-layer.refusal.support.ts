@@ -22,7 +22,7 @@ export async function holdRefusals(
     replies.push(
       transport.receive(connectionId, `{"id":"r${i}","method":"work"}`),
     );
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the next hold would overwrite this one before the send enters
+    // oxlint-disable-next-line eslint/no-await-in-loop -- send must consume the connection's only hold before we arm the next one
     await hold.entered;
     held.push(hold);
   }
