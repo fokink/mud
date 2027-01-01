@@ -744,6 +744,9 @@ describe('failed switch lifecycle ownership', () => {
         const staged = serverAt(h, 1);
         // Kill synchronously, without waiting for registration or process exit.
         expect(staged.killCount).toBe(1);
+        // The old generation must not receive the queued request before the
+        // failed switch settles; keep this ordering check before any await.
+        expect(requestMessages(old)).toEqual([]);
         await flushUntil(() => Bun.peek.status(failure) !== 'pending');
         expect(await failure).toMatchObject({
           details: {
@@ -762,6 +765,9 @@ describe('failed switch lifecycle ownership', () => {
         old.send(successMessage('req-1', 1, 'old'));
         expect(await queued).toEqual({ ok: true, result: 'old' });
       } finally {
+        // Under fake timers, close waits on the queued request's settlement.
+        // Cancel it first so cleanup cannot mask a failed switch assertion.
+        await h.executor.cancel('req-1', 'TRANSPORT_CLOSED');
         await h.executor.close();
       }
       expect(vi.getTimerCount()).toBe(0);
