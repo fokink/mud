@@ -881,9 +881,9 @@ describe('ConnectionLayer refusal writes', () => {
       expect(sends).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
       expect(h.transport.closedWith('c1')).toBeUndefined();
 
-      // Unlike a send fulfilled on return, this one was pending. Re-entering
-      // onMessage in the same stack as resolve() would still see a full bound.
-      // Await the transport's original promise, not the reply diagnostic chain.
+      // send() has returned the pending raw promise, so the layer subscribed first.
+      // Re-entering onMessage in resolve()'s stack still sees a full bound; await
+      // that original promise, not the reply diagnostic chain.
       sends[0].raw.resolve();
       await sends[0].raw.promise;
       expect(sends.filter(({ settled }) => !settled)).toHaveLength(
