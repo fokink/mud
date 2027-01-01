@@ -23,7 +23,7 @@ core 只收纳多个真实消费方共用、且不引入游戏领域模型的机
 
 **哪些 Session 有资格收件**由应用在 Server 事务内决定。core 不提供全量路由观察接口或在线名册。[两种示例](INTEGRATION.md#类型中立验证)采用不同的成员规则，都无需枚举 Portal 上的连接：
 
-- [游戏切片](../examples/game-slice/src/world.ts)从 `players` 选出指定房间内除本人外、`session_id` 非空的玩家。[游戏扩展](../examples/game-slice/src/game.ts)对移动和物品事件逐个调用 `emitToSession`，对同房间发言用 `emitToSessions` 广播。
+- [游戏切片](../examples/game-slice/src/world.ts)从 `players` 选出指定房间内除本人外、`session_id` 非空的玩家。[游戏扩展](../examples/game-slice/src/game.ts)用 `emitToSessions` 广播：`room.say` 和物品事件发给同房间的其他玩家，`room.left` 和 `room.entered` 分别发给原房间和目标房间的其他玩家。
 - [无房间表决](../examples/vote/vote.ts)从 `vote_subscribers` 读取通过 `vote.join` 登记的 Session。`vote.total` 和 `vote.snapshot` 都用 `emitToSessions` 通知订阅者，不按位置筛选。
 
 **哪个连接持有 Session** 可能在排队期间因接管而改变。即使把路由复制到 Server，写出时仍须由 Portal 核对[当前路由](INTEGRATION.md#主动事件)。没有 holder 就[记录并丢弃](PROTOCOL.md#事件丢弃日志)，Portal 不写游戏数据库。
