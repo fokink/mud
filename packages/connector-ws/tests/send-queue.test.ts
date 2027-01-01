@@ -7,10 +7,11 @@ import {
   spyOn,
   test,
 } from 'bun:test';
+import { Buffer } from 'node:buffer';
 
 import { advanceTimersByTime } from '@fokink/mud-test-support';
 
-import { SendQueue } from '../src/send-queue.ts';
+import { payloadBytes, SendQueue } from '../src/send-queue.ts';
 import type {
   SendQueueLimits,
   SendQueueOverflow,
@@ -137,6 +138,104 @@ describe('SendQueue', () => {
     expect(first.state()).toBe('resolved');
     expect(second.state()).toBe('resolved');
   });
+
+  test('snapshots queued binary frames before reuse, resize or transfer', async () => {
+    const { sink, written } = fakeSink([-1]);
+    const queue = new SendQueue(
+      'c1',
+      1000,
+      limits({ maxQueuedBytes: 7 }),
+      sink,
+    );
+    const reused = Buffer.from([0, 1, 2]).subarray(1);
+    const resized = new Uint8Array(new ArrayBuffer(2, { maxByteLength: 8 }));
+    resized.set([3, 4]);
+    const transferred = new Uint8Array([5, 6]);
+    const sent = Promise.all([
+      queue.send('a'),
+      queue.send(reused),
+      queue.send(resized),
+      queue.send(transferred),
+    ]);
+    reused[0] = 9;
+    resized.buffer.resize(8);
+    transferred.buffer.transfer();
+    expect(queue.queuedBytes).toBe(7);
+
+    queue.drain();
+    await sent;
+    expect(written).toEqual([
+      'a',
+      new Uint8Array([1, 2]),
+      new Uint8Array([3, 4]),
+      new Uint8Array([5, 6]),
+    ]);
+    expect(queue.queuedBytes).toBe(0);
+  });
+
+  test.each([false, true])(
+    'rejects detached and out-of-bounds views but accepts an empty view (queued: %p)',
+    async (queued) => {
+      const { sink, written } = fakeSink([queued ? -1 : 1, 0, 4]);
+      const queue = new SendQueue('c1', 1000, limits(), sink);
+      const detached = new Uint8Array(1);
+      detached.buffer.transfer();
+      const buffer = new ArrayBuffer(1, { maxByteLength: 2 });
+      const outOfBounds = new Uint8Array(buffer, 0, 1);
+      const tracking = new Uint8Array(buffer);
+      buffer.resize(0);
+
+      const head = queue.send('a');
+      const invalid = [detached, outOfBounds].map((view) =>
+        tracked(queue.send(view, payloadBytes(view))),
+      );
+      await Promise.resolve();
+      for (const sent of invalid) {
+        expect(sent.error()).toBeInstanceOf(TypeError);
+        expect(sent.error()?.message).toContain('detached or out-of-bounds');
+      }
+      expect(queue.depth).toBe(queued ? 1 : 0);
+      expect(written).toEqual(['a']);
+
+      const empty = queue.send(tracking);
+      const next = queue.send('next');
+      queue.drain();
+      await Promise.all([head, empty, next]);
+      expect(written).toEqual(['a', new Uint8Array(0), 'next']);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
+
+  test.each([true, false])(
+    'writes only the measured range of a growing shared view (queued: %p)',
+    async (queued) => {
+      const { sink, written } = fakeSink([queued ? -1 : 1]);
+      const queue = new SendQueue(
+        'c1',
+        1000,
+        limits({ maxQueuedBytes: 2 }),
+        sink,
+      );
+      const head = queue.send('a');
+      const buffer = new SharedArrayBuffer(2, { maxByteLength: 3 });
+      const payload = new Uint8Array(buffer, 1);
+      payload[0] = 7;
+      const bytes = payloadBytes(payload);
+      // Pin a worker's grow between the transport's size check and queue.send.
+      buffer.grow(3);
+      payload[1] = 8;
+      const sent = queue.send(payload, bytes);
+      if (queued) {
+        expect(queue.queuedBytes).toBe(2);
+        payload[0] = 9;
+      }
+
+      queue.drain();
+      await Promise.all([head, sent]);
+      expect(written).toEqual(['a', new Uint8Array([7])]);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
 
   test('keeps FIFO order across a blocked window', async () => {
     const { sink, written } = fakeSink([-1, 1, 1, 1, 1]);
@@ -571,6 +670,28 @@ describe('SendQueue', () => {
     // A `-1` from a failing sink must not leave an orphan entry behind.
     expect(queue.depth).toBe(0);
     expect(queue.queuedBytes).toBe(0);
+  });
+
+  test('rejects pending writes when drain throws an unprintable value', async () => {
+    const { proxy, revoke } = Proxy.revocable(new Error(), {});
+    revoke();
+    const { sink } = fakeSink([]);
+    const queue = new SendQueue('c1', 1000, limits(), {
+      ...sink,
+      write: (payload) => {
+        if (payload === 'head') return -1;
+        throw proxy;
+      },
+    });
+    const head = queue.send('head');
+    const failed = tracked(queue.send('queued'));
+    const later = tracked(queue.send('later'));
+    queue.drain();
+    await head;
+    expect(failed.error()?.message).toBe('Unknown error');
+    expect(failed.error()?.cause).toBe(proxy);
+    expect(later.error()).toBe(failed.error());
+    expect(queue.depth).toBe(0);
   });
 
   test('rejects queued frames when a later write throws', async () => {

@@ -23,7 +23,7 @@ export async function startTransport(
   overrides: Partial<TransportHandlers> = {},
 ) {
   const transport = new TelnetTransport(options);
-  const waiting: ((connection: TransportConnection) => void)[] = [];
+  const waiting: PromiseWithResolvers<TransportConnection>[] = [];
   const messages: {
     connection: TransportConnection;
     payload: string | Uint8Array;
@@ -33,7 +33,7 @@ export async function startTransport(
   const clients = new Set<Bun.Socket>();
   await transport.start({
     onConnect(connection) {
-      waiting.shift()?.(connection);
+      waiting.shift()?.resolve(connection);
       return overrides.onConnect?.(connection);
     },
     onMessage(connection, payload) {
@@ -49,37 +49,49 @@ export async function startTransport(
     const port = transport.port;
     if (port === undefined)
       throw new Error('expected the transport to bind a port');
-    const connected = deferred<TransportConnection>();
-    waiting.push(connected.resolve);
+    const connected = Promise.withResolvers<TransportConnection>();
+    waiting.push(connected);
     const closed = deferred<void>();
     const chunks: Buffer[] = [];
     let received = 0;
-    const socket = await Bun.connect({
-      hostname: '127.0.0.1',
-      port,
-      socket: {
-        open(client) {
-          clients.add(client);
+    try {
+      const [socket, connection] = await Promise.all([
+        Bun.connect({
+          hostname: '127.0.0.1',
+          port,
+          socket: {
+            open(client) {
+              clients.add(client);
+            },
+            data(_client, bytes) {
+              chunks.push(Buffer.from(bytes));
+              received += bytes.length;
+            },
+            close(client) {
+              clients.delete(client);
+              if (waiting.includes(connected)) {
+                connected.reject(new Error('client closed before onConnect'));
+              }
+              closed.resolve();
+            },
+          },
+        }),
+        connected.promise,
+      ]);
+      return {
+        connection,
+        socket,
+        closed: closed.promise,
+        read: async (size: number) => {
+          await until(() => received >= size, `${size} bytes from the server`);
+          return Buffer.concat(chunks);
         },
-        data(_client, bytes) {
-          chunks.push(Buffer.from(bytes));
-          received += bytes.length;
-        },
-        close(client) {
-          clients.delete(client);
-          closed.resolve();
-        },
-      },
-    });
-    return {
-      connection: await connected.promise,
-      socket,
-      closed: closed.promise,
-      read: async (size: number) => {
-        await until(() => received >= size, `${size} bytes from the server`);
-        return Buffer.concat(chunks);
-      },
-    };
+      };
+    } finally {
+      // A failed dial must not consume the next successful onConnect.
+      const index = waiting.indexOf(connected);
+      if (index !== -1) waiting.splice(index, 1);
+    }
   }
   return {
     transport,
@@ -87,8 +99,14 @@ export async function startTransport(
     disconnected,
     connect,
     async [Symbol.asyncDispose]() {
-      if (transport.port !== undefined) await transport.stop();
-      for (const client of clients) client.terminate();
+      try {
+        if (transport.port !== undefined) await transport.stop();
+      } finally {
+        for (const pending of waiting.splice(0)) {
+          pending.reject(new Error('transport disposed before onConnect'));
+        }
+        for (const client of clients) client.terminate();
+      }
     },
   };
 }

@@ -18,6 +18,7 @@ import {
   TRANSPORT_STOPPED_CLOSE_CODE,
   UNKNOWN_CONNECTION_CLOSE_CODE,
 } from './close-codes.ts';
+import { messageOf, toError } from './errors.ts';
 import { SendQueue, payloadBytes } from './send-queue.ts';
 import type { SendQueueOverflow } from './send-queue.ts';
 import type {
@@ -41,7 +42,7 @@ interface ConnectionState {
   open: boolean;
 }
 
-type Status = 'idle' | 'started' | 'stopped';
+type Status = 'idle' | 'bind-failed' | 'started' | 'stopped';
 
 /** What one of the drop paths wants recorded and closed. */
 interface DropOptions {
@@ -104,7 +105,7 @@ export class WsTransport implements Transport {
   }
 
   async start(handlers: TransportHandlers): Promise<void> {
-    if (this.status !== 'idle') {
+    if (this.status !== 'idle' && this.status !== 'bind-failed') {
       throw new Error(`transport cannot start while ${this.status}`);
     }
     this.handlers = handlers;
@@ -125,7 +126,7 @@ export class WsTransport implements Transport {
         fetch: (request, server) => this.handleFetch(request, server),
       });
     } catch (error) {
-      this.status = 'idle';
+      this.status = 'bind-failed';
       this.handlers = undefined;
       this.server = undefined;
       throw toError(error);
@@ -133,6 +134,8 @@ export class WsTransport implements Transport {
   }
 
   async stop(): Promise<void> {
+    // ConnectionLayer also calls stop after a failed start. No listener was acquired.
+    if (this.status === 'bind-failed') return;
     if (this.status !== 'started') {
       throw new Error(`transport cannot stop while ${this.status}`);
     }
@@ -153,6 +156,7 @@ export class WsTransport implements Transport {
     await Promise.allSettled(this.pending);
     this.pending.clear();
     this.connections.clear();
+    this.handlers = undefined;
   }
 
   private handleFetch(
@@ -352,10 +356,11 @@ export class WsTransport implements Transport {
     // again from here would terminate every connection, so the failure is
     // contained to this socket; its `close` callback still runs cleanup.
     if (state !== undefined) {
+      state.open = false;
       this.dropConnection(state, {
         log: {
           level: 'error',
-          fields: { code: 'TRANSPORT_ERROR', reason: error.message },
+          fields: { code: 'TRANSPORT_ERROR', reason: messageOf(error) },
           message: 'websocket handler failed',
         },
         error: new Error(
@@ -372,20 +377,22 @@ export class WsTransport implements Transport {
     this.logger
       ?.child({ connectionId: ws.data.id })
       .error(
-        { code: 'TRANSPORT_ERROR', reason: error.message },
+        { code: 'TRANSPORT_ERROR', reason: messageOf(error) },
         'websocket handler failed',
       );
     closeQuietly(ws, HANDLER_FAILED_CLOSE_CODE, 'websocket handler failed');
   }
 
-  private handleHandlerFailure(state: ConnectionState, error: Error): void {
+  private handleHandlerFailure(state: ConnectionState, error: unknown): void {
+    // Even reading the reason may run user code; stop admission first.
+    state.open = false;
     this.dropConnection(state, {
       log: {
         level: 'error',
         fields: {
           code: 'TRANSPORT_HANDLER_FAILED',
           connectionId: state.connection.id,
-          reason: error.message,
+          reason: messageOf(error),
         },
         message: 'transport handler failed; closing connection',
       },
@@ -524,7 +531,7 @@ export class WsTransport implements Transport {
     try {
       await call(handlers);
     } catch (error) {
-      this.handleHandlerFailure(state, toError(error));
+      this.handleHandlerFailure(state, error);
     }
   }
 }
@@ -564,8 +571,4 @@ function statusError(status: Status): Error {
   return new Error(
     status === 'idle' ? 'transport is not started' : 'transport is stopped',
   );
-}
-
-function toError(value: unknown): Error {
-  return value instanceof Error ? value : new Error(String(value));
 }

@@ -1,10 +1,12 @@
 import { describe, expect, spyOn, test, vi } from 'bun:test';
 
+import { ConnectionLayer } from '@fokink/mud-core';
 import {
   deferred,
   recordingLogger,
   rejectionOf,
   throwingLogger,
+  withDeadline,
   withFakeTimers,
 } from '@fokink/mud-test-support';
 
@@ -13,6 +15,51 @@ import { TelnetParser } from '../src/telnet-framing.ts';
 import { startTransport, until } from './support/telnet-transport.ts';
 
 const handlers = { onConnect() {}, onMessage() {}, onDisconnect() {} };
+
+describe('Telnet test client', () => {
+  test('a failed dial does not take the next connection', async () => {
+    await using server = await startTransport();
+    const failure = new Error('dial failed');
+    using dial = spyOn(Bun, 'connect').mockRejectedValueOnce(failure);
+    expect(await rejectionOf(server.connect())).toBe(failure);
+    const retry = await withDeadline(server.connect(), 1000, 'retry');
+    expect(dial).toHaveBeenCalledTimes(2);
+    await retry.connection.send('ok');
+    expect((await retry.read(4)).toString()).toBe('ok\r\n');
+  });
+
+  test('a socket closing before onConnect rejects the unpaired client', async () => {
+    await using server = await startTransport();
+    // Dial another listener that closes immediately, so this server never pairs it.
+    await using peer = await startTransport(
+      {},
+      {
+        onConnect: (connection) => connection.close('connection-limit'),
+      },
+    );
+    const port = peer.transport.port;
+    if (port === undefined) throw new Error('missing peer port');
+    const connect = Bun.connect;
+    using dial = spyOn(Bun, 'connect').mockImplementationOnce(({ socket }) =>
+      connect({ hostname: '127.0.0.1', port, socket }),
+    );
+    const error = await rejectionOf(
+      withDeadline(server.connect(), 1000, 'pairing'),
+    );
+    expect(error.message).toContain('closed before onConnect');
+    expect(dial).toHaveBeenCalledTimes(1);
+  });
+
+  test('disposal terminates clients even if transport stop rejects', async () => {
+    await using server = await startTransport();
+    const { closed } = await server.connect();
+    const failure = new Error('stop failed');
+    using stop = spyOn(server.transport, 'stop').mockRejectedValueOnce(failure);
+    expect(await rejectionOf(server[Symbol.asyncDispose]())).toBe(failure);
+    expect(stop).toHaveBeenCalledTimes(1);
+    await withDeadline(closed, 1000, 'client cleanup');
+  });
+});
 
 describe('TelnetTransport lifecycle', () => {
   test('binds port zero once and refuses invalid state transitions', async () => {
@@ -39,7 +86,7 @@ describe('TelnetTransport lifecycle', () => {
     );
   });
 
-  test('a failed bind leaves the transport idle for retry', async () => {
+  test('a failed bind permits retry without an intervening stop', async () => {
     await using server = await startTransport();
     const port = server.transport.port;
     const other = new TelnetTransport({ port });
@@ -53,6 +100,65 @@ describe('TelnetTransport lifecycle', () => {
       await other.stop();
     }
   });
+
+  test('a real bind failure survives layer cleanup and permits retry', async () => {
+    const { transport: owner } = await startTransport();
+    const port = owner.port;
+    const transport = new TelnetTransport({ port });
+    const { logger, lines } = recordingLogger();
+    const layer = new ConnectionLayer({
+      transport,
+      logger,
+      executor: {
+        start: () => Promise.resolve(),
+        close: () => Promise.resolve(),
+        execute: async () => ({ ok: true, result: null }),
+        cancel: () => Promise.resolve(),
+        health: () => ({ state: 'ready', ready: true }),
+      },
+    });
+    try {
+      expect(await rejectionOf(layer.start())).toMatchObject({
+        code: 'EADDRINUSE',
+      });
+      await layer.stop();
+      expect(lines.map((line) => line.message)).not.toContain(
+        'transport stop failed',
+      );
+      await transport.stop();
+    } finally {
+      await owner.stop();
+    }
+    await transport.start(handlers);
+    try {
+      expect(transport.port).toBe(port);
+    } finally {
+      await transport.stop();
+    }
+  });
+
+  test.each(['onConnect', 'onMessage', 'onDisconnect'] as const)(
+    'rejects a reentrant stop from %s without starting shutdown',
+    async (name) => {
+      const result = deferred<Error>();
+      await using server = await startTransport(
+        {},
+        {
+          async [name](): Promise<void> {
+            if (name === 'onMessage') await Promise.resolve();
+            result.resolve(await rejectionOf(server.transport.stop()));
+          },
+        },
+      );
+      const { socket } = await server.connect();
+      if (name === 'onMessage') socket.write('stop\n');
+      if (name === 'onDisconnect') socket.end();
+      const error = await withDeadline(result.promise, 1000, 'reentrant stop');
+      expect(error.message).toContain('cannot stop from a transport handler');
+      expect(server.transport.port).toBeGreaterThan(0);
+      await server.transport.stop();
+    },
+  );
 
   test('stop closes clients without disconnect reports and awaits in-flight handlers', async () => {
     const gate = deferred<void>();

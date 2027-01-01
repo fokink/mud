@@ -54,12 +54,14 @@ const FIELD_CASES: readonly FieldCase[] = [
     'idleTimeoutSeconds',
     [
       [-1, RangeError],
+      [961, RangeError],
+      [3600, RangeError],
       [1.5, RangeError],
       [Number.NaN, RangeError],
       [Number.POSITIVE_INFINITY, RangeError],
       ['30', TypeError],
     ],
-    [0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 960],
     (value) => ({ idleTimeoutSeconds: value as number }),
   ],
   [
@@ -162,6 +164,13 @@ describe('WsTransport option validation', () => {
       createTransport({ maxMessageBytes: big, maxQueuedBytes: big - 1 }),
     ).toThrow(RangeError);
   });
+
+  test.each(['/ws?mode=play', '/ws#top', '/ws?', '/ws#'])(
+    'rejects a query or fragment in configured path %s',
+    (path) => {
+      expect(() => createTransport({ path })).toThrow(RangeError);
+    },
+  );
 
   test('rejects an empty hostname or path, and a path without a leading slash', () => {
     expect(() => createTransport({ hostname: '' })).toThrow(RangeError);

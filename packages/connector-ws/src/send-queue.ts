@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer';
 
+import { toError } from './errors.ts';
+
 /**
  * Bun's `send`: `> 0` accepted, `< 0` accepted but full; `0` also accepts empty
  * frames on an open socket, so the sink must reject a closed socket's write.
@@ -140,11 +142,32 @@ export class SendQueue {
       return Promise.reject(closed);
     }
     const size = bytes ?? payloadBytes(payload);
+    if (size === 0 && typeof payload !== 'string') {
+      // Invalid views also report zero bytes. Creating the iterator validates
+      // the view without reading any bytes or mistaking it for an empty frame.
+      try {
+        Uint8Array.prototype.values.call(payload);
+      } catch (cause) {
+        return Promise.reject(
+          new TypeError('cannot send a detached or out-of-bounds Uint8Array', {
+            cause,
+          }),
+        );
+      }
+    }
     if (this.entries.length + 1 > this.maxQueuedFrames) {
       return this.overflow('maxQueuedFrames', size);
     }
     if (this.unsettledBytes + size > this.maxQueuedBytes) {
       return this.overflow('maxQueuedBytes', size);
+    }
+    // Another worker can grow a length-tracking view after measurement. Pin
+    // the checked range for both the immediate write and the queued copy.
+    if (typeof payload !== 'string') {
+      const { buffer } = payload;
+      if ('growable' in buffer && buffer.growable) {
+        payload = new Uint8Array(buffer, payload.byteOffset, size);
+      }
     }
     // With nothing queued and no flush in progress, this frame is the only
     // work a flush pass would have: write it here and settle it in place. The
@@ -152,9 +175,11 @@ export class SendQueue {
     if (this.entries.length === 0 && !this.blocked && !this.flushing) {
       return this.writeIdle(payload, size);
     }
+    // Snapshot the measured bytes before returning control: drain must write
+    // exactly what was charged, even for Buffers (whose slice aliases storage).
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     this.enqueue({
-      payload,
+      payload: typeof payload === 'string' ? payload : new Uint8Array(payload),
       bytes: size,
       resolve,
       reject,
@@ -440,8 +465,4 @@ export function assertPositiveInteger(value: unknown, name: string): void {
       `${name} must be a positive integer, got ${String(value)}`,
     );
   }
-}
-
-function toError(value: unknown): Error {
-  return value instanceof Error ? value : new Error(String(value));
 }

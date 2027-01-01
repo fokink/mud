@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
 import { safeLogger } from '@fokink/mud-core';
@@ -33,7 +34,8 @@ export class TelnetTransport implements Transport {
   private readonly logger: Logger | undefined;
   private readonly connections = new Map<Bun.Socket, ConnectionState>();
   private readonly pending = new Set<Promise<void>>();
-  private status: 'idle' | 'started' | 'stopped' = 'idle';
+  private readonly currentHandler = new AsyncLocalStorage<Promise<void>>();
+  private status: 'idle' | 'bind-failed' | 'started' | 'stopped' = 'idle';
   private listener: Bun.TCPSocketListener<undefined> | undefined;
   private handlers: TransportHandlers | undefined;
 
@@ -54,29 +56,41 @@ export class TelnetTransport implements Transport {
   }
 
   async start(handlers: TransportHandlers): Promise<void> {
-    if (this.status !== 'idle')
+    if (this.status !== 'idle' && this.status !== 'bind-failed')
       throw new Error(`transport cannot start while ${this.status}`);
-    // Bun.listen binds synchronously. A failed bind leaves this instance idle.
-    this.listener = Bun.listen({
-      hostname: this.settings.hostname,
-      port: this.settings.port,
-      exclusive: true,
-      socket: {
-        open: (socket) => this.open(socket),
-        data: (socket, bytes) => this.receive(socket, bytes),
-        drain: (socket) => this.connections.get(socket)?.queue.drain(),
-        end: (socket) => this.disconnect(socket, 'peer closed', 'peer'),
-        close: (socket) => this.disconnect(socket, 'peer closed', 'peer'),
-        error: (socket, error) => this.socketError(socket, error),
-      },
-    });
+    try {
+      this.listener = Bun.listen({
+        hostname: this.settings.hostname,
+        port: this.settings.port,
+        exclusive: true,
+        socket: {
+          open: (socket) => this.open(socket),
+          data: (socket, bytes) => this.receive(socket, bytes),
+          drain: (socket) => this.connections.get(socket)?.queue.drain(),
+          end: (socket) => this.disconnect(socket, 'peer closed', 'peer'),
+          close: (socket) => this.disconnect(socket, 'peer closed', 'peer'),
+          error: (socket, error) => this.socketError(socket, error),
+        },
+      });
+    } catch (error) {
+      this.status = 'bind-failed';
+      throw error;
+    }
     this.handlers = handlers;
     this.status = 'started';
   }
 
   async stop(): Promise<void> {
+    // ConnectionLayer also calls stop after a failed start. No listener was acquired.
+    if (this.status === 'bind-failed') return;
     if (this.status !== 'started')
       throw new Error(`transport cannot stop while ${this.status}`);
+    // Async descendants may outlive their handler. Only a still-pending
+    // callback would wait on itself; independent callers must drain them all.
+    const current = this.currentHandler.getStore();
+    if (current !== undefined && this.pending.has(current)) {
+      throw new Error('transport cannot stop from a transport handler');
+    }
     this.status = 'stopped';
     const listener = this.listener;
     this.listener = undefined;
@@ -261,11 +275,11 @@ export class TelnetTransport implements Transport {
   ): Promise<void> {
     const handlers = this.handlers;
     if (handlers === undefined) return;
-    // Register before calling user code: even a reentrant stop must await this handler.
+    // Register first so even a synchronous stop can identify its own callback.
     const { promise, resolve } = Promise.withResolvers<void>();
     this.pending.add(promise);
     try {
-      const result = call(handlers);
+      const result = this.currentHandler.run(promise, call, handlers);
       if (result !== undefined) await result;
     } catch (error) {
       state.logger?.error(

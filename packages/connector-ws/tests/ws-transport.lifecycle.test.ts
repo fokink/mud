@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 
+import { ConnectionLayer } from '@fokink/mud-core';
 import {
   openClient,
+  recordingLogger,
   rejectionOf,
   throwingLogger,
 } from '@fokink/mud-test-support';
@@ -149,6 +151,15 @@ describe('WsTransport lifecycle', () => {
     }
   });
 
+  test('a stopped transport releases its handler owner', async () => {
+    const transport = new WsTransport();
+    const { handlers } = recorder();
+    await transport.start(handlers);
+    await transport.stop();
+    // Check the reference directly rather than depending on garbage collection.
+    expect(transport).not.toHaveProperty('handlers', handlers);
+  });
+
   test('refuses to stop before start or start twice', async () => {
     const transport = new WsTransport();
 
@@ -161,6 +172,60 @@ describe('WsTransport lifecycle', () => {
         transport.start(recorder().handlers),
       );
       expect(startError.message).toMatch(/cannot start/);
+    } finally {
+      await safeStop(transport);
+    }
+  });
+
+  test('a real bind failure survives layer cleanup and permits retry', async () => {
+    const { transport: owner } = await startTransport();
+    const port = owner.port;
+    const transport = new WsTransport({ port });
+    const { logger, lines } = recordingLogger();
+    const layer = new ConnectionLayer({
+      transport,
+      logger,
+      executor: {
+        start: () => Promise.resolve(),
+        close: () => Promise.resolve(),
+        execute: async () => ({ ok: true, result: null }),
+        cancel: () => Promise.resolve(),
+        health: () => ({ state: 'ready', ready: true }),
+      },
+    });
+    try {
+      expect(await rejectionOf(layer.start())).toMatchObject({
+        code: 'EADDRINUSE',
+      });
+      await layer.stop();
+      expect(lines.map((line) => line.message)).not.toContain(
+        'transport stop failed',
+      );
+      await transport.stop();
+    } finally {
+      await owner.stop();
+    }
+    await transport.start(recorder().handlers);
+    try {
+      expect(transport.port).toBe(port);
+    } finally {
+      await transport.stop();
+    }
+  });
+
+  test.each([
+    ['/游戏', '/游戏'],
+    ['/lobby/../game room', '/game%20room?mode=play'],
+    ['/%E6%B8%B8%E6%88%8F', '/游戏'],
+    ['//channel/a%2Fb', '//channel/a%2Fb'],
+  ])('upgrades normalized path %s for %s', async (path, request) => {
+    const { transport, recorded } = await startTransport({ path });
+    try {
+      const client = await openClient(
+        `ws://127.0.0.1:${transport.port}${request}`,
+      );
+      client.close();
+      expect(recorded.connected).toHaveLength(1);
     } finally {
       await safeStop(transport);
     }

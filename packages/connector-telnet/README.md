@@ -78,9 +78,11 @@ try {
 
 同连接允许并发 `send()`。行帧和协商回复共用一个 FIFO 队列，短写后等 `drain` 再续写剩余字节。部分写出的帧仍按整帧占用容量：行帧按原始 payload 字节计，不含 IAC 转义和 CRLF；每条协商回复占一帧、3 字节。若希望允许协商回复，`maxQueuedBytes` 至少设为 3。队列溢出或发送超时会使所有排队写失败并终止该连接。已写出的字节不保证撤回，`send()` 成功不代表对端已收到。
 
-`start(handlers)` 成功后从 `transport.port` 取得监听端口，启动前和停止后为 `undefined`。绑定失败可重试，停止后不可重启。`transport.sendTimeoutMs` 返回实际配置。`stop()` 关闭监听和现有连接，使未结算的写入失败，等待在途回调结束，不为停服触发 `onDisconnect`。
+`start(handlers)` 成功后从 `transport.port` 取得监听端口，启动前和停止后为 `undefined`。绑定失败可重试，也可重复调用 `stop()` 清理，不影响重试。首次启动前调用 `stop()` 仍会被拒绝；成功启动并停止后不可重启。`transport.sendTimeoutMs` 返回实际配置。`stop()` 关闭监听和现有连接，使未结算的写入失败，等待在途回调结束，不为停服触发 `onDisconnect`。
 
-停服时请在回调外执行 `await transport.stop()`。不要在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()`：`stop()` 也要等当前回调结束，会形成循环等待。
+请在回调外执行 `await transport.stop()`。`stop()` 要等待所有在途回调；在 `onConnect`、`onMessage` 或 `onDisconnect` 内等待或直接返回它会形成循环等待。传输检测到在尚未结束的回调及其异步上下文中调用自身 `stop()` 时，会立即拒绝该调用，不启动停服。若需由回调触发停服，请通知外部调用方并让回调返回。
+
+如果 `await transport.stop()` 或 `return transport.stop()` 使拒绝传出回调，传输会按回调失败处理。`void transport.stop()` 只丢弃 Promise，不处理拒绝；传输不会将其记为回调失败，运行时可能触发 `unhandledRejection`。
 
 `connection.close(reason)` 仅接受 `connection-limit`、`event-backlog`、`refusal-backlog`，断开回调原样上报，不向客户端写入原因行。其他断开原因包括 `peer closed`、`idle timeout`、`message too large`、`send queue full`、`send timeout`、`handler failed` 和 `socket error`。
 
