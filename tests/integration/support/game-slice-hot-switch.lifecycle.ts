@@ -187,6 +187,19 @@ export function portOpen(port: number): Promise<boolean> {
   });
 }
 
+export function finishUnspawned(directory: string, failure: unknown): never {
+  try {
+    rmSync(directory, { recursive: true, force: true });
+  } catch (cleanupError) {
+    throw new AggregateError(
+      [failure, cleanupError],
+      `lifecycle cleanup failed; preserved ${directory}`,
+      { cause: cleanupError },
+    );
+  }
+  throw failure;
+}
+
 export async function finishChild(
   child: Bun.Subprocess,
   output: AbortController,

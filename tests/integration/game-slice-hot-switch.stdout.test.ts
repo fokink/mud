@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,6 +18,7 @@ import {
   expectNoLifecycleLeftovers,
   expectPortalListeners,
   finishChild,
+  finishUnspawned,
   logAfterStartup,
   DRILL,
   LOG_TRIGGER_TIMEOUT_MS,
@@ -160,30 +167,44 @@ const failureTimeout = realProcessTestTimeout({
 });
 
 async function publicationFailure(
-  mode: 'control' | 'ws' | 'timeout' | 'noise' | 'alive' | 'signal',
+  mode: 'control' | 'ws' | 'timeout' | 'noise' | 'alive' | 'signal' | 'spawn',
+  temporaryRoot = tmpdir(),
 ) {
-  const directory = mkdtempSync(join(tmpdir(), 'publication-eof-'));
+  const directory = mkdtempSync(join(temporaryRoot, 'publication-eof-'));
   const tag = `publication-${mode}-${process.pid}-${Date.now()}`;
   const deadline = Date.now() + PROCESS_DEADLINE_MS;
-  const child = Bun.spawn({
-    cmd: [
-      process.execPath,
-      '--no-env-file',
-      join(import.meta.dir, 'fixtures', 'game-slice-publication-failure.ts'),
-      mode,
-    ],
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-    env: {
-      ...process.env,
-      [TAG_NAME]: tag,
-      PORTAL_PORT: '0',
-      GAME_SLICE_CONTROL: '1',
-      GAME_SLICE_DATA_DIR: directory,
-      ...gatedServer(directory),
-    },
-  });
+  let child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+  try {
+    child = Bun.spawn({
+      cmd:
+        mode === 'spawn'
+          ? ['/definitely-missing-bun-binary-for-publication-test']
+          : [
+              process.execPath,
+              '--no-env-file',
+              join(
+                import.meta.dir,
+                'fixtures',
+                'game-slice-publication-failure.ts',
+              ),
+              mode,
+            ],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {
+        ...process.env,
+        [TAG_NAME]: tag,
+        TMPDIR: temporaryRoot,
+        PORTAL_PORT: '0',
+        GAME_SLICE_CONTROL: '1',
+        GAME_SLICE_DATA_DIR: directory,
+        ...gatedServer(directory),
+      },
+    });
+  } catch (error) {
+    finishUnspawned(directory, error);
+  }
   let stdout = '';
   const failure = await rejectionOf(
     withPublishedAddresses(
@@ -202,12 +223,27 @@ async function publicationFailure(
       },
     ),
   );
+  expect(existsSync(directory)).toBe(false);
   expect(failure).not.toBeInstanceOf(AggregateError);
   expect(taggedProcesses(tag)).toEqual([]);
   return { message: failure.message, stdout, child };
 }
 
 describe('EOF before address publication', () => {
+  test('removes the gated directory when spawn synchronously fails with ENOENT', async () => {
+    const temporaryRoot = mkdtempSync(join(tmpdir(), 'publication-eof-root-'));
+    try {
+      const failure = await rejectionOf(
+        publicationFailure('spawn', temporaryRoot),
+      );
+      expect(failure).not.toBeInstanceOf(AggregateError);
+      expect(failure).toHaveProperty('code', 'ENOENT');
+      expect(readdirSync(temporaryRoot)).toEqual([]);
+    } finally {
+      rmSync(temporaryRoot, { recursive: true, force: true });
+    }
+  });
+
   test.each(['control', 'ws'] as const)(
     'reports a failed %s bind and releases the gated Server',
     async (mode) => {
