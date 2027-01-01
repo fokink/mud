@@ -101,11 +101,20 @@
       }
     },
     {
-      "files": [
-        "packages/*/src/**/*.ts",
-        "examples/**/*.ts",
-        "benchmarks/**/*.ts"
-      ],
+      "files": ["examples/**", "benchmarks/**"],
+      "excludeFiles": ["examples/*/tests/**", "benchmarks/tests/**"],
+      "rules": {
+        "eslint/no-restricted-globals": ["error", "require"],
+        "eslint/no-restricted-properties": [
+          "error",
+          { "property": "require" },
+          { "property": "createRequire" }
+        ],
+        "fokink-restrictions/no-dynamic-test-support": "error"
+      }
+    },
+    {
+      "files": ["packages/*/src/**/*.ts", "examples/**", "benchmarks/**"],
       "excludeFiles": ["examples/*/tests/**", "benchmarks/tests/**"],
       "rules": {
         "eslint/no-restricted-imports": [
@@ -137,9 +146,6 @@
         "benchmarks/game/switch/support.ts"
       ],
       "rules": {
-        "eslint/no-restricted-globals": ["error", "require"],
-        "eslint/no-restricted-properties": ["error", { "property": "require" }],
-        "fokink-restrictions/no-dynamic-test-support": "error",
         "eslint/no-restricted-imports": [
           "error",
           {
