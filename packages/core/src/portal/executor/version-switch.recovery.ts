@@ -1,3 +1,4 @@
+import { isPromise } from 'node:util/types';
 import { SWITCH_STDERR_GRACE_MS } from '../../shared/budget.ts';
 import { settleWithin } from '../../shared/timeout.ts';
 import { messageOf, toError } from '../../shared/validation.ts';
@@ -154,35 +155,35 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         },
         'server switch failed; the previous server keeps serving',
       );
-      // The exit record can beat its async handler; do not flush a generation
-      // that is already dead while the slot still says it is switching. The
-      // accessor belongs to the spawn and may synchronously re-enter close(),
-      // so snapshot its advisory result before checking the live slot again.
-      let exitObserved = false;
-      if (
-        previous !== undefined &&
-        this.deps.slot.status === 'switching' &&
-        this.deps.slot.server === previous &&
-        !previous.exited
-      ) {
-        try {
-          exitObserved = previous.lastExit()?.observed === true;
-        } catch {
-          // Diagnostics must not strand a switch. An unreadable exit record is
-          // equivalent to an unobserved one until the live-state check below.
-        }
+      if (previous === undefined || !this.canResume(previous)) return;
+      try {
+        // A recorded exit can precede settlement while stderr drains.
+        if (previous.lastExit()?.observed === true) return;
+      } catch {
+        // A broken diagnostic alone must not strand a live server.
       }
-      if (
-        previous !== undefined &&
-        this.deps.slot.status === 'switching' &&
-        this.deps.slot.server === previous &&
-        !previous.exited &&
-        !exitObserved
-      ) {
+      // The spawn's accessor can close the executor or settle the exit, even
+      // when it throws. Recheck after the last call into user code.
+      if (this.canResume(previous)) {
         this.deps.slot.resumeServing();
         this.deps.pump();
       }
     }
+  }
+
+  private canResume(previous: ServerState): boolean {
+    // A settled exit belongs to attachServer's loss handler, even before its
+    // continuation updates `exited`. Bun reports non-promises as fulfilled.
+    const { slot } = this.deps;
+    return (
+      slot.status === 'switching' &&
+      slot.switching === undefined &&
+      slot.server === previous &&
+      !previous.closed &&
+      !previous.exited &&
+      (!isPromise(previous.exitPromise) ||
+        Bun.peek.status(previous.exitPromise) === 'pending')
+    );
   }
 
   /**

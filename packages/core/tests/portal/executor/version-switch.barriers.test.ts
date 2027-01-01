@@ -15,6 +15,7 @@ import {
   readyMessage,
   request,
   requestIds,
+  requestMessages,
   serverAt,
   started,
   successMessage,
@@ -301,6 +302,69 @@ describe('executor handshake and switch barriers', () => {
     });
     await h.executor.close();
   });
+
+  test.each(['zero', 'default'])(
+    'a throwing lastExit cannot mask a settled exit with %s replay budget',
+    async (budget) => {
+      const h = harness({
+        readyOnActivate: true,
+        maxReplays: budget === 'zero' ? 0 : undefined,
+      });
+      const old = await started(h);
+      using lastExit = vi.spyOn(old.handle, 'lastExit');
+      lastExit.mockImplementationOnce(() => {
+        old.crash();
+        throw new Error('exit record unavailable');
+      });
+
+      const switching = h.executor.switchTo({
+        spawn: () => {
+          throw new Error('factory unavailable');
+        },
+      });
+      const duringRecovery = h.executor.execute(
+        request({ requestId: 'during-recovery' }),
+      );
+      // Await directly: rejectionOf adds a hop that can hide transient readiness.
+      let failure: unknown;
+      try {
+        await switching;
+      } catch (error) {
+        failure = error;
+      }
+      const readyOnRejection = h.executor.health().ready;
+      const onRejection = h.executor.execute(
+        request({ requestId: 'on-rejection' }),
+      );
+      const spawn = vi.fn(() => {
+        throw new Error('unexpected overlapping switch');
+      });
+      const overlap = await rejectionOf(h.executor.switchTo({ spawn }));
+      expect(failure).toMatchObject({
+        message: expect.stringContaining('factory unavailable'),
+      });
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readyOnRejection).toBe(false);
+      expect(overlap.message).toMatch(
+        /cannot switch while (switching|starting)/,
+      );
+      expect(requestIds(old)).toEqual([]);
+
+      await advanceTimersByTime(1);
+      const recovered = serverAt(h, 1);
+      expect(requestMessages(recovered)).toMatchObject([
+        { requestId: 'during-recovery', replayCount: 0 },
+        { requestId: 'on-rejection', replayCount: 0 },
+      ]);
+      recovered.send(successMessage('during-recovery', 1, 'first'));
+      recovered.send(successMessage('on-rejection', 2, 'second'));
+      expect(await Promise.all([duringRecovery, onRejection])).toEqual([
+        { ok: true, result: 'first' },
+        { ok: true, result: 'second' },
+      ]);
+      await h.executor.close();
+    },
+  );
 
   // An `observed: false` record is not proof of death. Keep the old server
   // serving; this is the existing defensive boundary for an unconfirmed exit.
