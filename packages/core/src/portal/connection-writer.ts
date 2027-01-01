@@ -48,13 +48,14 @@ function looksBuiltin(
 // Promise tag itself; a subclass only inherits it until detached.
 function isRealmPromisePrototype(owner: object, ctor: Function): boolean {
   try {
-    // `bind` reads the target's prototype, length and name. All three are
-    // data properties on the already-validated, non-proxy constructor.
+    // `bind` reads the target's `length` and `name`; the bound function's
+    // [[Prototype]] comes from the target's [[GetPrototypeOf]] (the foreign
+    // Function.prototype), not from the target's own `prototype` property.
     const bound: unknown = Function.prototype.bind.call(ctor, null);
     if (typeof bound !== 'function') return false;
-    // Do not let the candidate's prototype participate in GetPrototypeFrom-
-    // Constructor: a bound function otherwise inherits the target's prototype
-    // and could make a forged holder appear to be the realm intrinsic.
+    // GetPrototypeFromConstructor reads the bound function's `prototype`,
+    // which would otherwise walk that inherited chain. Keep the candidate's
+    // prototype out of the private allocation.
     const descriptor = { __proto__: null, value: null };
     Object.defineProperty(bound, 'prototype', descriptor);
     // The executor is trusted, does not retain its capabilities, and the

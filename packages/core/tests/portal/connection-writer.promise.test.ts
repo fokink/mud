@@ -598,7 +598,7 @@ describe('connection writer promise status', () => {
     }
   }
 
-  test('identity probing does not read constructor name, length or bind accessors', () => {
+  test('identity probing does not read constructor name or length accessors', () => {
     const context = vm.createContext({});
     const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
     const owner = vm.runInContext('Promise.prototype', context) as object;
@@ -606,7 +606,7 @@ describe('connection writer promise status', () => {
     if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
     const originals = new Map<PropertyKey, PropertyDescriptor | undefined>();
     let reads = 0;
-    for (const key of ['name', 'length', 'bind'] as const) {
+    for (const key of ['name', 'length'] as const) {
       const original = Object.getOwnPropertyDescriptor(ctor, key);
       originals.set(key, original);
       Object.defineProperty(ctor, key, {
@@ -628,18 +628,50 @@ describe('connection writer promise status', () => {
     }
   });
 
-  test('identity probing ignores an inherited prototype getter on its private binding', () => {
+  test('identity probing uses trusted bind without reading its own accessor', () => {
+    const context = vm.createContext({});
+    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
+    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+    if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
+    const originalBind = Object.getOwnPropertyDescriptor(ctor, 'bind');
+    let reads = 0;
+    Object.defineProperty(ctor, 'bind', {
+      configurable: true,
+      get() {
+        reads += 1;
+        throw new Error('read bind');
+      },
+    });
+    try {
+      expect(sendStatus(send)).toBe('fulfilled');
+      expect(reads).toBe(0);
+    } finally {
+      if (originalBind === undefined) Reflect.deleteProperty(ctor, 'bind');
+      else Object.defineProperty(ctor, 'bind', originalBind);
+    }
+  });
+
+  test('identity probing ignores an inherited prototype getter on the foreign binding', () => {
     const probe = `
       const vm = process.getBuiltinModule('node:vm');
       const context = vm.createContext({});
       const send = vm.runInContext('Promise.resolve()', context);
+      const foreignFunctionPrototype = vm.runInContext('Function.prototype', context);
+      const foreignBound = vm.runInContext('Promise.bind(null)', context);
+      const localFunctionPrototype = Function.prototype;
       let reads = 0;
-      Object.defineProperty(Function.prototype, 'prototype', {
+      Object.defineProperty(foreignFunctionPrototype, 'prototype', {
         configurable: true,
         get() { reads += 1; throw new Error('prototype getter'); },
       });
       const { sendStatus } = require('../../src/portal/connection-writer.ts');
-      console.log(sendStatus(send), reads);
+      console.log(
+        Object.getPrototypeOf(foreignBound) === foreignFunctionPrototype,
+        Object.getPrototypeOf(foreignBound) === localFunctionPrototype,
+        sendStatus(send),
+        reads,
+      );
     `;
     const result = Bun.spawnSync({
       cmd: [process.execPath, '-e', probe],
@@ -647,28 +679,226 @@ describe('connection writer promise status', () => {
     });
     expect(result.stderr.toString()).toBe('');
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.toString().trim()).toBe('fulfilled 0');
+    expect(result.stdout.toString().trim()).toBe('true false fulfilled 0');
   });
 
-  test('a foreign intrinsic remains accepted after its then is restored', () => {
+  test('rechecks a foreign intrinsic across getter and bound-then replacements', () => {
     const context = vm.createContext({});
     const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
     const owner = vm.runInContext('Promise.prototype', context) as object;
     const original = Object.getOwnPropertyDescriptor(owner, 'then');
-    if (original === undefined) throw new Error('missing foreign then');
+    if (original === undefined || !Object.hasOwn(original, 'value')) {
+      throw new Error('missing foreign then');
+    }
+    const gate = Promise.withResolvers<void>();
     let reads = 0;
-    // oxlint-disable-next-line unicorn/no-thenable -- replace the foreign intrinsic for the isolation check
-    Object.defineProperty(owner, 'then', {
+    Reflect.defineProperty(gate.promise, 'constructor', {
       get() {
         reads += 1;
-        throw new Error('unexpected then getter');
+        return Promise;
       },
     });
-    expect(sendStatus(send)).toBe('pending');
+    const replacement = Object.defineProperty(
+      (original.value as Function).bind(gate.promise),
+      'name',
+      { value: 'then' },
+    );
+    const states: string[] = [sendStatus(send)];
+    try {
+      // oxlint-disable-next-line unicorn/no-thenable -- replace the foreign intrinsic with a getter
+      Object.defineProperty(owner, 'then', {
+        configurable: true,
+        get() {
+          reads += 1;
+          throw new Error('unexpected then getter');
+        },
+      });
+      states.push(sendStatus(send));
+      // oxlint-disable-next-line unicorn/no-thenable -- restore the foreign intrinsic after getter isolation
+      Object.defineProperty(owner, 'then', original);
+      states.push(sendStatus(send));
+
+      // oxlint-disable-next-line unicorn/no-thenable -- replace the foreign intrinsic with a bound method
+      Object.defineProperty(owner, 'then', {
+        ...original,
+        value: replacement,
+      });
+      states.push(sendStatus(send));
+      Object.defineProperty(replacement, 'length', { value: 0 });
+      states.push(sendStatus(send));
+      Object.defineProperty(replacement, 'length', { value: 2 });
+      states.push(sendStatus(send));
+      // oxlint-disable-next-line unicorn/no-thenable -- restore the foreign intrinsic after bound-method isolation
+      Object.defineProperty(owner, 'then', original);
+      states.push(sendStatus(send));
+    } finally {
+      // oxlint-disable-next-line unicorn/no-thenable -- restore the foreign intrinsic during cleanup
+      Object.defineProperty(owner, 'then', original);
+      gate.resolve();
+    }
+    expect(states).toEqual([
+      'fulfilled',
+      'pending',
+      'fulfilled',
+      'fulfilled',
+      'pending',
+      'fulfilled',
+      'fulfilled',
+    ]);
     expect(reads).toBe(0);
-    // oxlint-disable-next-line unicorn/no-thenable -- restore the foreign intrinsic after the isolation check
-    Object.defineProperty(owner, 'then', original);
-    expect(sendStatus(send)).toBe('fulfilled');
+  });
+
+  test('does not cache identity after replacing a foreign constructor', () => {
+    const context = vm.createContext({});
+    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
+    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const original = Object.getOwnPropertyDescriptor(owner, 'constructor');
+    if (original === undefined || typeof original.value !== 'function') {
+      throw new Error('missing foreign Promise constructor');
+    }
+    const replacement = Promise.bind(null);
+    Object.defineProperty(replacement, 'name', {
+      configurable: true,
+      value: 'Promise',
+    });
+    Object.defineProperty(replacement, 'prototype', {
+      configurable: false,
+      enumerable: false,
+      writable: false,
+      value: owner,
+    });
+    let reads = 0;
+    const states: string[] = [sendStatus(send)];
+    try {
+      Object.defineProperty(owner, 'constructor', {
+        configurable: true,
+        enumerable: false,
+        get() {
+          reads += 1;
+          throw new Error('unexpected constructor getter');
+        },
+      });
+      states.push(sendStatus(send));
+      Object.defineProperty(owner, 'constructor', {
+        ...original,
+        value: replacement,
+      });
+      states.push(sendStatus(send));
+      Object.defineProperty(owner, 'constructor', original);
+      states.push(sendStatus(send));
+    } finally {
+      Object.defineProperty(owner, 'constructor', original);
+    }
+    expect(states).toEqual(['fulfilled', 'pending', 'pending', 'fulfilled']);
     expect(reads).toBe(0);
+  });
+
+  test.each(['direct', 'indirect', 'revoked'] as const)(
+    'rejects a %s constructor proxy without invoking its traps',
+    (kind) => {
+      const context = vm.createContext({});
+      const send = vm.runInContext(
+        'Promise.resolve()',
+        context,
+      ) as Promise<void>;
+      const owner = vm.runInContext('Promise.prototype', context) as object;
+      const original = Object.getOwnPropertyDescriptor(owner, 'constructor');
+      const ctor = original?.value;
+      if (original === undefined || typeof ctor !== 'function') {
+        throw new Error('missing foreign Promise constructor');
+      }
+      let traps = 0;
+      const trap = () => {
+        traps += 1;
+        throw new Error('unexpected constructor proxy trap');
+      };
+      const handler: ProxyHandler<Function> = {
+        apply: trap,
+        construct: trap,
+        get: trap,
+        getOwnPropertyDescriptor: trap,
+        getPrototypeOf: trap,
+      };
+      let revoke: (() => void) | undefined;
+      let candidate: Function;
+      if (kind === 'direct') {
+        candidate = new Proxy(ctor, handler);
+      } else if (kind === 'indirect') {
+        candidate = new Proxy(new Proxy(ctor, handler), handler);
+      } else {
+        const revocable = Proxy.revocable(ctor, handler);
+        candidate = revocable.proxy;
+        revoke = revocable.revoke;
+        revoke();
+      }
+      Object.defineProperty(owner, 'constructor', {
+        ...original,
+        value: candidate,
+      });
+      try {
+        expect(sendStatus(send)).toBe('pending');
+        expect(traps).toBe(0);
+      } finally {
+        Object.defineProperty(owner, 'constructor', original);
+        revoke?.();
+      }
+    },
+  );
+
+  test('returns pending for a non-constructible native-looking constructor', () => {
+    const context = vm.createContext({});
+    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
+    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const original = Object.getOwnPropertyDescriptor(owner, 'constructor');
+    if (original === undefined) throw new Error('missing foreign constructor');
+    const arrow = vm.runInContext('(() => {})', context) as Function;
+    Object.defineProperty(arrow, 'name', {
+      configurable: true,
+      value: 'Promise',
+    });
+    const candidate = Function.prototype.bind.call(arrow, null);
+    Object.defineProperties(candidate, {
+      name: { configurable: true, value: 'Promise' },
+      length: { configurable: true, value: 1 },
+      prototype: {
+        configurable: false,
+        enumerable: false,
+        writable: false,
+        value: owner,
+      },
+    });
+    Object.defineProperty(owner, 'constructor', {
+      ...original,
+      value: candidate,
+    });
+    try {
+      expect(sendStatus(send)).toBe('pending');
+    } finally {
+      Object.defineProperty(owner, 'constructor', original);
+    }
+  });
+
+  test('does not invoke a throwing constructor bind accessor', () => {
+    const context = vm.createContext({});
+    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
+    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+    if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
+    const originalBind = Object.getOwnPropertyDescriptor(ctor, 'bind');
+    let reads = 0;
+    Object.defineProperty(ctor, 'bind', {
+      configurable: true,
+      get() {
+        reads += 1;
+        throw new Error('unexpected bind access');
+      },
+    });
+    try {
+      expect(sendStatus(send)).toBe('fulfilled');
+      expect(reads).toBe(0);
+    } finally {
+      if (originalBind === undefined) Reflect.deleteProperty(ctor, 'bind');
+      else Object.defineProperty(ctor, 'bind', originalBind);
+    }
   });
 });
