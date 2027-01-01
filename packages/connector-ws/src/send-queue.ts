@@ -142,7 +142,9 @@ export class SendQueue {
       return Promise.reject(closed);
     }
     const size = bytes ?? payloadBytes(payload);
-    if (size === 0 && typeof payload !== 'string') {
+    const actualViewBytes =
+      typeof payload === 'string' ? undefined : viewByteLength(payload);
+    if (typeof payload !== 'string' && (size === 0 || actualViewBytes === 0)) {
       // Invalid views also report zero bytes. Creating the iterator validates
       // the view without reading any bytes or mistaking it for an empty frame.
       try {
@@ -446,12 +448,45 @@ export class SendQueue {
   }
 }
 
+/**
+ * `byteLength` lives on the shared `%TypedArray%` prototype, not on
+ * `Uint8Array.prototype`; retain that prototype so a subclass cannot spoof the
+ * size used for queue capacity or invalid-view detection.
+ */
+function getTypedArrayPrototype(): object {
+  const prototype = Reflect.getPrototypeOf(Uint8Array.prototype);
+  if (prototype === null) {
+    throw new TypeError('TypedArray prototype is unavailable');
+  }
+  return prototype;
+}
+
+const typedArrayPrototype = getTypedArrayPrototype();
+
+function viewByteLength(payload: Uint8Array): number {
+  try {
+    const value = Reflect.get(
+      typedArrayPrototype,
+      'byteLength',
+      payload,
+    ) as unknown;
+    if (typeof value !== 'number') {
+      throw new TypeError('TypedArray byteLength accessor is unavailable');
+    }
+    return value;
+  } catch {
+    // Detached and out-of-bounds views have no usable bytes. `send` performs a
+    // second intrinsic validation below to turn this into its normal rejection.
+    return 0;
+  }
+}
+
 export function payloadBytes(payload: string | Uint8Array): number {
   // UTF-8 size for strings: WebSocket text frames are UTF-8 on the wire, so a
   // byte cap must not count UTF-16 code units.
   return typeof payload === 'string'
     ? Buffer.byteLength(payload)
-    : payload.byteLength;
+    : viewByteLength(payload);
 }
 
 export function assertPositiveInteger(value: unknown, name: string): void {

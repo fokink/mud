@@ -206,6 +206,43 @@ describe('SendQueue', () => {
     },
   );
 
+  test.each([false, true])(
+    'ignores an overridden byteLength for valid and invalid views (queued: %p)',
+    async (queued) => {
+      class MisreportingView extends Uint8Array {
+        override get byteLength(): number {
+          return 1;
+        }
+      }
+      const { sink, written } = fakeSink([queued ? -1 : 1]);
+      const queue = new SendQueue('c1', 1000, limits(), sink);
+      const head = queue.send('a');
+      const buffer = new ArrayBuffer(2, { maxByteLength: 4 });
+      const view = new MisreportingView(buffer, 0, 2);
+      buffer.resize(0);
+      const outOfBounds = tracked(queue.send(view, payloadBytes(view)));
+      buffer.transfer();
+      const detached = tracked(queue.send(view, payloadBytes(view)));
+      await Promise.resolve();
+
+      for (const sent of [outOfBounds, detached]) {
+        expect(sent.error()).toBeInstanceOf(TypeError);
+        expect(sent.error()?.message).toContain('detached or out-of-bounds');
+      }
+      expect(written).toEqual(['a']);
+
+      const valid = new MisreportingView([7, 8]);
+      const bytes = payloadBytes(valid);
+      expect(bytes).toBe(2);
+      const sent = queue.send(valid, bytes);
+      expect(queue.queuedBytes).toBe(queued ? 3 : 0);
+      queue.drain();
+      await Promise.all([head, sent]);
+      expect(written).toEqual(['a', new Uint8Array([7, 8])]);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
+
   test.each([true, false])(
     'writes only the measured range of a growing shared view (queued: %p)',
     async (queued) => {
