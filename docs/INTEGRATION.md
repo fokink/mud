@@ -37,7 +37,10 @@
 
 Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/README.md) 或 [TelnetTransport](../packages/connector-telnet/README.md)。两者都实现 `@fokink/mud-core` 的 `Transport` 接口，默认监听 `hostname: '127.0.0.1'`、`port: 0`（系统分配端口），可传入 `logger`。仅 WebSocket 使用 `path` 筛选 Upgrade 请求。空闲、背压和发送选项见[等待超时与底层发送](#等待超时与底层发送)。
 
-直接管理这两种传输时，请在回调外执行 `await transport.stop()`。在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()` 会形成循环等待，因为 `stop()` 要等当前回调结束。由连接层管理时，使用 [`layer.stop()`](#停止与故障)。
+直接管理传输时，请在 `onConnect`、`onMessage` 和 `onDisconnect` 回调外执行 `await transport.stop()`。若要从回调触发停服，请通知外部调用方后返回。由连接层管理时，使用 [`layer.stop()`](#停止与故障)。
+
+- **WebSocket**：`stop()` 要等待在途回调结束。在回调中等待或直接返回 `transport.stop()` 会形成循环等待。
+- **Telnet**：在带有回调重入保护的版本中，从尚未结束的回调或其异步上下文调用同一传输的 `stop()`，返回的 Promise 会立即被拒绝，不会启动停服。`0.1.0` 没有这项保护，回调内等待或直接返回 `transport.stop()` 也会形成循环等待。
 
 `@fokink/mud-connector-telnet` 在 TCP 上按行收发。默认 JSON 编解码器可直接使用；自定义 `Codec` 也须保证一帧一行。
 

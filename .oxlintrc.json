@@ -12,6 +12,7 @@
     "import",
     "node"
   ],
+  "jsPlugins": ["./tests/architecture/restrict-test-support-imports.ts"],
   "rules": {
     "prefer-array-find": "error",
     "typescript/no-deprecated": "error",
@@ -136,6 +137,9 @@
         "benchmarks/game/switch/support.ts"
       ],
       "rules": {
+        "eslint/no-restricted-globals": ["error", "require"],
+        "eslint/no-restricted-properties": ["error", { "property": "require" }],
+        "fokink-restrictions/no-dynamic-test-support": "error",
         "eslint/no-restricted-imports": [
           "error",
           {

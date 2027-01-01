@@ -612,7 +612,7 @@ test('documents stable-only npm publishing and passive prerelease sync', async (
 type Call = {
   argv: string[];
   stdout: string | Uint8Array;
-  stderr?: string;
+  stderr?: string | Uint8Array;
   exit?: number;
 };
 
@@ -650,7 +650,7 @@ async function runStep(
       'mktemp',
       'rm',
       'mkdir',
-      'iconv',
+      'node',
       'grep',
       'sort',
     ]) {
@@ -902,15 +902,26 @@ test.each([
   expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
 });
 
-test('does not pack when npm returns invalid UTF-8 in an E404 detail', async () => {
-  const stdout = Buffer.concat([
+test.each([
+  ['invalid UTF-8 byte', [0xff]],
+  ['invalid UTF-8 code point', [0xf4, 0x90, 0x80, 0x80]],
+])('does not pack when npm returns %s in an E404 detail', async (_, bytes) => {
+  const invalidResult = Buffer.concat([
     Buffer.from('{"error":{"code":"E404","detail":"'),
-    Buffer.from([0xff]),
+    Buffer.from(bytes),
     Buffer.from('"}}'),
   ]);
-  const run = await runPublish(coreTag, { stdout, exit: 1 });
-  expect(run.exit).not.toBe(0);
-  expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
+  for (const stream of ['stdout', 'stderr']) {
+    // The exact call tape must end at npm view, before pack or publish.
+    const run = await runPublish(coreTag, {
+      stdout: '',
+      [stream]: invalidResult,
+      exit: 1,
+    });
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
+    expect(run.stdout).not.toContain('Skip');
+  }
 });
 
 test('npm view must return only the exact version to skip', async () => {
@@ -919,6 +930,18 @@ test('npm view must return only the exact version to skip', async () => {
     expect(run.exit).not.toBe(0);
     expect(run.stdout).not.toContain('Skip');
   }
+});
+
+test('an exact version with stderr fails instead of skipping', async () => {
+  const run = await runPublish(coreTag, {
+    stdout: '"0.2.0"\n',
+    stderr: 'unexpected warning\n',
+  });
+  expect(run.exit).not.toBe(0);
+  expect(run.stderr).toContain(
+    `npm view ${coreTag} did not return the exact version 0.2.0`,
+  );
+  expect(run.stdout).not.toContain('Skip');
 });
 
 async function expectPublishSkip(tag: string, version: string) {

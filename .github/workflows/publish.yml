@@ -146,10 +146,15 @@ jobs:
             exit 0
           else
             npm_status=$?
-            # Require one stream and valid UTF-8: jq can join fragments and replace bad bytes.
+            # Require one stream and validate raw UTF-8 before jq can replace bad bytes.
             # Round-trip the events so a duplicate key cannot hide an error.
             if [[ -s "$view_stdout" && -s "$view_stderr" ]] ||
-              ! iconv -f UTF-8 -t UTF-8 "$view_stdout" "$view_stderr" | jq --stream -se '
+              ! cat "$view_stdout" "$view_stderr" | node -e '
+                const { isUtf8 } = require("node:buffer");
+                const bytes = require("node:fs").readFileSync(0);
+                if (isUtf8(bytes)) process.stdout.write(bytes);
+                else process.exitCode = 1;
+              ' | jq --stream -se '
                 [fromstream(.[])] as $docs |
                 ($docs | length) == 1 and . == [$docs[0] | tostream] and
                 ($docs[0] | keys == ["error"] and .error.code == "E404" and
