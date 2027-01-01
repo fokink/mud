@@ -67,6 +67,22 @@ describe('game slice Portal lifecycle checks', () => {
     }
   });
 
+  test('a synchronous spawn failure still releases the supplied data', async () => {
+    const database = tempDatabase({ prefix: 'mud-game-slice-spawn-' });
+    try {
+      const error = await rejectionOf(
+        startPortal(database.directory, {
+          command: [],
+          remove: () => database.remove(),
+        }),
+      );
+      expect(error).toBeInstanceOf(TypeError);
+      expect(existsSync(database.directory)).toBe(false);
+    } finally {
+      database.remove();
+    }
+  });
+
   test(
     'startup failure removes data only after cleanup confirms exit',
     async () => {

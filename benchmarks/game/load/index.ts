@@ -1,13 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';
 import { environmentLine } from '../../environment.ts';
-import { shouldRemoveDataDir } from '../cleanup.ts';
-import type { PortalStopSummary } from '../cleanup.ts';
+import { portalData, stopAndReport } from '../cleanup.ts';
 import { integerText, write, writeError } from '../support.ts';
-import type { PortalHandle } from '../support.ts';
+import type { PortalData, PortalHandle } from '../support.ts';
 import { healthProbe, startBacklogSampling } from './backlog.ts';
 import {
   collectResults,
@@ -17,10 +16,9 @@ import {
   spawnGenerator,
   startLoadPortal,
   stopGenerators,
-  stopPortal,
   waitForReady,
 } from './orchestrator.ts';
-import type { GeneratorHandle } from './orchestrator.ts';
+import type { GeneratorHandle, LoadPortalOptions } from './orchestrator.ts';
 import {
   aggregateResults,
   buildSummary,
@@ -96,45 +94,6 @@ function prepareDirectories(config: MainConfig): Directories {
   return { scratchDir, dataDir, resultsDir, userDataDir: false };
 }
 
-function cleanupDirectories(
-  dirs: Directories,
-  stop: PortalStopSummary,
-  keep: boolean,
-): void {
-  if (dirs.userDataDir && dirs.dataDir !== undefined) {
-    write(
-      `cleanup: kept data dir ${dirs.dataDir} (LOAD_DATA_DIR is user-owned)`,
-    );
-  }
-  // Results and the scratch data directory stay together: removing them while
-  // a Portal or Server may still be alive hides the failure scene and can
-  // unlink a SQLite file a live writer still has open.
-  if (
-    !shouldRemoveDataDir({
-      stopFailed: stop.stopFailed,
-      survivors: stop.survivors,
-      keep,
-    })
-  ) {
-    const why = keep
-      ? 'LOAD_KEEP=1'
-      : stop.stopFailed
-        ? 'Portal stop was not graceful or not confirmed'
-        : `Server pid(s) still alive: ${stop.survivors.join(', ')}`;
-    write(`cleanup: kept ${dirs.scratchDir} (${why})`);
-    return;
-  }
-  try {
-    rmSync(dirs.scratchDir, { recursive: true, force: true });
-    write(`cleanup: removed ${dirs.scratchDir}`);
-  } catch (error) {
-    writeError(
-      `load benchmark cleanup failed: could not remove ${dirs.scratchDir}: ${messageOf(error)}`,
-    );
-    process.exitCode = 1;
-  }
-}
-
 async function main(): Promise<void> {
   const config = readMainConfig();
   const thinkMs = effectiveThinkMs(config.shared);
@@ -151,7 +110,7 @@ async function main(): Promise<void> {
   );
 
   let portal: PortalHandle | undefined;
-  let dirs: Directories | undefined;
+  let unclaimed: PortalData | undefined;
   let sampler: ResourceSampler | undefined;
   let finishBacklog: ReturnType<typeof startBacklogSampling> | undefined;
   let serverStatsFile: string | undefined;
@@ -159,7 +118,19 @@ async function main(): Promise<void> {
   const generators: GeneratorHandle[] = [];
   let summary: string | undefined;
   try {
-    dirs = prepareDirectories(config);
+    const dirs = prepareDirectories(config);
+    unclaimed = portalData(dirs.dataDir ?? dirs.scratchDir, {
+      scratchDirectory: dirs.scratchDir,
+      keepReason: () => (config.keep ? 'LOAD_KEEP=1' : undefined),
+      afterStop() {
+        if (dirs.userDataDir)
+          write(
+            `cleanup: kept data dir ${dirs.dataDir} (LOAD_DATA_DIR is user-owned)`,
+          );
+        if (serverStatsFile !== undefined)
+          serverStats = readServerStatsFile(serverStatsFile);
+      },
+    });
     const plans = planGenerators(config, dirs.resultsDir);
     write(
       `data dir: ${dirs.dataDir ?? 'not used (external Portal)'}${dirs.userDataDir ? ' (LOAD_DATA_DIR; never removed)' : ''}`,
@@ -173,23 +144,16 @@ async function main(): Promise<void> {
         `portal: reusing ${url}; spawn, Server pid sampling, Server stats and cleanup are skipped`,
       );
     } else {
-      if (dirs.dataDir === undefined) {
-        throw new Error('internal: spawn path has no data directory');
-      }
+      let options: LoadPortalOptions = { serverStats: false };
       if (config.serverStats) {
         serverStatsFile = join(dirs.resultsDir, 'server-stats.json');
         const senderSessionsFile = join(dirs.resultsDir, 'sender-sessions.txt');
         writeFileSync(senderSessionsFile, senderSessionIds(plans).join('\n'));
-        portal = await startLoadPortal(dirs.dataDir, config.shared, {
-          serverStats: true,
-          serverStatsFile,
-          senderSessionsFile,
-        });
-      } else {
-        portal = await startLoadPortal(dirs.dataDir, config.shared, {
-          serverStats: false,
-        });
+        options = { serverStats: true, serverStatsFile, senderSessionsFile };
       }
+      const data = unclaimed;
+      unclaimed = undefined;
+      portal = await startLoadPortal(data, config.shared, options);
       url = portal.url;
       write(`portal: spawned pid ${portal.pid}, listening on ${url}`);
     }
@@ -235,17 +199,11 @@ async function main(): Promise<void> {
     const resources = sampler?.stop();
     await stopGenerators(generators);
     const backlog = await finishBacklog?.();
-    const portalStop = await stopPortal(
-      portal,
-      config.shared.externalUrl !== undefined,
-    );
-    // The Server writes its counters as it shuts down, so read them after the
-    // Portal stop and before cleanup removes the result directory.
-    if (serverStatsFile !== undefined) {
-      serverStats = readServerStatsFile(serverStatsFile);
-    }
-    if (dirs !== undefined) {
-      cleanupDirectories(dirs, portalStop, config.keep);
+    if (portal !== undefined) {
+      await stopAndReport(portal, 'load');
+    } else if (unclaimed !== undefined) {
+      // An external Portal or a setup error before spawn has no local writer.
+      write(`cleanup: ${unclaimed.cleanup('not spawned')}`);
     }
     if (backlog !== undefined || config.shared.externalUrl !== undefined) {
       printBacklog(backlog);

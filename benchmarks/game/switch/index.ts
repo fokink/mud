@@ -10,12 +10,12 @@ import {
 } from '../../../examples/game-slice/src/client-lib.ts';
 import type { GameEvent } from '../../../examples/game-slice/src/client-lib.ts';
 import { environmentLine } from '../../environment.ts';
+import { portalData, stopAndReport } from '../cleanup.ts';
 import { roomSay } from '../say.ts';
 import { integerText, write, writeError } from '../support.ts';
 import {
   BASELINE_MS,
   WINDOW_MARGIN_MS,
-  cleanupSwitchRun,
   phaseAt,
   phaseLine,
   phaseText,
@@ -483,10 +483,9 @@ async function main(): Promise<void> {
     `config: clients=${config.clients} interval=${config.intervalMs}ms duration=${config.durationSec}s warmup=${config.warmupSec}s events=${config.events ? 'on' : 'off'} request-timeout=${config.requestTimeoutMs}ms`,
   );
 
-  const userDataDirectory = config.dataDirectory !== undefined;
-  let dataDirectory: string | undefined;
   let portal: SwitchPortal | undefined;
-  let runFailed = false;
+  // A failed switch run keeps its scene, including failures before readiness.
+  let failed = true;
   try {
     let url: string;
     let controlUrl: string;
@@ -500,21 +499,23 @@ async function main(): Promise<void> {
         `portal: reusing ${url}; control ${controlUrl}; spawn and cleanup skipped`,
       );
     } else {
-      dataDirectory =
+      const dataDirectory =
         config.dataDirectory ??
         mkdtempSync(join(tmpdir(), 'mud-bench-switch-'));
-      const kept =
+      const keep =
         config.dataDirectory !== undefined
-          ? ' (SWITCH_DATA_DIR; never removed by the benchmark)'
+          ? 'SWITCH_DATA_DIR'
           : config.keep
-            ? ' (kept: SWITCH_KEEP=1)'
-            : '';
-      write(`data dir: ${dataDirectory}${kept}`);
+            ? 'SWITCH_KEEP=1'
+            : undefined;
       portal = await startSwitchPortal({
         entry: PORTAL_ENTRY,
-        dataDirectory,
+        data: portalData(dataDirectory, {
+          keepReason: () => keep ?? (failed ? 'the run failed' : undefined),
+        }),
         requestTimeoutMs: config.requestTimeoutMs,
       });
+      write(`data dir: ${dataDirectory}${keep ? ` (kept: ${keep})` : ''}`);
       url = portal.url;
       controlUrl = portal.controlUrl;
       write(
@@ -527,19 +528,9 @@ async function main(): Promise<void> {
 
     const result = await runScenario(url, controlUrl, config);
     report(result, config, portal);
-  } catch (error) {
-    runFailed = true;
-    throw error;
+    failed = process.exitCode !== undefined && process.exitCode !== 0;
   } finally {
-    const failed =
-      runFailed || (process.exitCode !== undefined && process.exitCode !== 0);
-    await cleanupSwitchRun({
-      portal,
-      dataDirectory,
-      userDataDirectory,
-      keep: config.keep,
-      failed,
-    });
+    if (portal !== undefined) await stopAndReport(portal, 'switch');
   }
 }
 

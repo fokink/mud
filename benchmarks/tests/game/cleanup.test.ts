@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
 
-import { sleep, withDeadline } from '@fokink/mud-test-support';
+import { sleep, tempDatabase, withDeadline } from '@fokink/mud-test-support';
 
-import { portalStopFailed, shouldRemoveDataDir } from '../../game/cleanup.ts';
+import { portalData, portalStopFailed } from '../../game/cleanup.ts';
 import { createPortalStop, serverReadyFromLine } from '../../game/support.ts';
 
 describe('Server pids tracked for cleanup', () => {
@@ -35,45 +36,32 @@ describe('Server pids tracked for cleanup', () => {
 });
 
 describe('benchmark data directory cleanup', () => {
-  test('removes only after a confirmed clean stop with no survivors', () => {
-    expect(
-      shouldRemoveDataDir({
-        stopFailed: false,
-        survivors: [],
-        keep: false,
-      }),
-    ).toBe(true);
-  });
-
-  test('keeps the directory when the stop was not confirmed', () => {
-    expect(
-      shouldRemoveDataDir({
-        stopFailed: true,
-        survivors: [],
-        keep: false,
-      }),
-    ).toBe(false);
-  });
-
-  test('keeps the directory while any child pid survives', () => {
-    expect(
-      shouldRemoveDataDir({
-        stopFailed: false,
-        survivors: [1234],
-        keep: false,
-      }),
-    ).toBe(false);
-  });
-
-  test('keeps the directory when the user asked to keep it', () => {
-    expect(
-      shouldRemoveDataDir({
-        stopFailed: false,
-        survivors: [],
-        keep: true,
-      }),
-    ).toBe(false);
-  });
+  const clean = { exitCode: 0, forced: false, survivors: [], keep: undefined };
+  test.each([
+    { ...clean, removed: true },
+    { ...clean, exitCode: undefined, removed: false },
+    { ...clean, exitCode: null, removed: false },
+    { ...clean, exitCode: 1, removed: false },
+    { ...clean, forced: true, removed: false },
+    { ...clean, survivors: [1234], removed: false },
+    { ...clean, keep: 'BENCH_KEEP=1', removed: false },
+  ])(
+    'classifies the stop before touching data: %j',
+    ({ keep, removed, ...stop }) => {
+      const database = tempDatabase();
+      try {
+        const data = portalData(database.directory, { keepReason: () => keep });
+        const disposition = data.cleanup(stop);
+        expect(disposition).toContain(
+          `${removed ? 'removed' : 'kept'} data dir ${database.directory}`,
+        );
+        expect(existsSync(database.directory)).toBe(!removed);
+        if (keep !== undefined) expect(disposition).toContain(keep);
+      } finally {
+        database.remove();
+      }
+    },
+  );
 });
 
 describe('benchmark Portal stop classification', () => {
@@ -102,9 +90,6 @@ describe('benchmark Portal stop classification', () => {
       survivors: [],
     });
     expect(stopFailed).toBe(true);
-    expect(
-      shouldRemoveDataDir({ stopFailed, survivors: [], keep: false }),
-    ).toBe(false);
   });
 
   test('a forced stop is non-graceful even when nothing survived', () => {
@@ -120,12 +105,34 @@ describe('benchmark Portal stop classification', () => {
   });
 });
 
+test('a failed stdout drain keeps the scene even with a zero exit, once', async () => {
+  const database = tempDatabase();
+  try {
+    const stop = createPortalStop(
+      { kill: () => undefined, exited: Promise.resolve(0) },
+      new Set(),
+      Promise.reject(new Error('stdout failed')),
+      portalData(database.directory),
+    );
+    const stopping = stop();
+    expect(stop()).toBe(stopping);
+    const result = await stopping;
+    expect(result).toMatchObject({ exitCode: 0, forced: true, survivors: [] });
+    expect(result.dataCleanup).toContain(`kept data dir ${database.directory}`);
+    expect(result.dataCleanup).toContain('stdout drain');
+    expect(existsSync(database.directory)).toBe(true);
+  } finally {
+    database.remove();
+  }
+});
+
 test('the final PID from stdout is reaped before survivors are classified', async () => {
   const orphan = Bun.spawn([
     process.execPath,
     '-e',
     'setInterval(() => {}, 1000)',
   ]);
+  const database = tempDatabase();
   const seen = new Set<number>();
   const stdout = sleep(20).then(() => {
     seen.add(orphan.pid);
@@ -136,16 +143,19 @@ test('the final PID from stdout is reaped before survivors are classified', asyn
       { kill: () => undefined, exited: Promise.resolve(0) },
       seen,
       stdout,
+      portalData(database.directory),
     );
     expect(await stop()).toEqual({
       exitCode: 0,
       forced: true,
       serverPids: [orphan.pid],
+      dataCleanup: `kept data dir ${database.directory} (forced stop or incomplete stdout drain)`,
       survivors: [],
     });
   } finally {
     if (orphan.exitCode === null) orphan.kill('SIGKILL');
     await orphan.exited;
+    database.remove();
   }
 });
 
@@ -155,7 +165,11 @@ test('an immediate stop cancels the pending 2s drain timeout, allowing process e
     '-e',
     `
     import {createPortalStop} from './benchmarks/game/support.ts';
-    const stop = createPortalStop({kill(){}, exited:Promise.resolve(0)}, new Set(), Promise.resolve());
+    import {portalData} from './benchmarks/game/cleanup.ts';
+    const stop = createPortalStop(
+      {kill(){}, exited:Promise.resolve(0)}, new Set(), Promise.resolve(),
+      portalData('fixture-data', {keepReason: () => 'test'}),
+    );
     await stop();
   `,
   ]);

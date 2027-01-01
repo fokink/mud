@@ -175,21 +175,34 @@ type PortalProcess = Pick<
   'exited' | 'kill'
 >;
 
+export interface PortalStopOutcome {
+  /** From the child exit event; undefined means the bounded wait saw no exit. */
+  readonly exitCode: number | null | undefined;
+  /** SIGKILL, an orphaned Server or an incomplete stdout drain. */
+  readonly forced: boolean;
+  /** Child pids still alive after the bounded stop wait. */
+  readonly survivors: readonly number[];
+}
+
+export interface PortalData {
+  readonly directory: string;
+  /** Only a synchronous spawn failure or an external run has no child to stop. */
+  cleanup(stop: PortalStopOutcome | 'not spawned'): string;
+}
+
 export interface PortalHandle {
   readonly url: string;
   readonly controlUrl?: string;
   readonly pid: number;
   /** The newest authorised Server pid from the Portal's log, while it is still alive. */
   liveServerPid(): number | undefined;
+  serverPids(): readonly number[];
   stop(): Promise<PortalStopResult>;
 }
 
-export interface PortalStopResult {
-  readonly exitCode: number | null | undefined;
-  /** A SIGKILL fallback or a leftover Server: cleanup degraded, not silent. */
-  readonly forced: boolean;
+export interface PortalStopResult extends PortalStopOutcome {
   readonly serverPids: readonly number[];
-  readonly survivors: readonly number[];
+  readonly dataCleanup: string;
 }
 
 /** Server activation is evidence for cleanup, not proof of a grant. */
@@ -216,28 +229,44 @@ export function serverReadyFromLine(
   }
 }
 
-export async function startPortal(options: {
+interface PortalOptions {
   readonly entry: string;
-  readonly dataDirectory: string;
+  readonly data: PortalData;
   readonly requestTimeoutMs: number;
   readonly readyTimeoutMs: number;
   /** Extra environment for the Portal and the Server it spawns. */
   readonly extraEnv?: Readonly<Record<string, string>>;
-}): Promise<PortalHandle> {
-  const child = Bun.spawn({
-    cmd: [process.execPath, 'run', options.entry],
-    stdin: 'ignore',
-    stdout: 'pipe',
-    // Inherited so Server and Portal diagnostics stay visible without a pump.
-    stderr: 'inherit',
-    env: {
-      ...process.env,
-      PORTAL_PORT: '0',
-      GAME_SLICE_DATA_DIR: options.dataDirectory,
-      REQUEST_TIMEOUT_MS: String(options.requestTimeoutMs),
-      ...options.extraEnv,
-    },
-  });
+  /** Switch-specific budgets and counters share the PID pump. */
+  readonly onLine?: (line: string) => void;
+}
+
+export function startPortal(
+  options: PortalOptions & { extraEnv: { GAME_SLICE_CONTROL: '1' | 'health' } },
+): Promise<PortalHandle & { controlUrl: string }>;
+export function startPortal(options: PortalOptions): Promise<PortalHandle>;
+export async function startPortal(
+  options: PortalOptions,
+): Promise<PortalHandle> {
+  const { data } = options;
+  let child: Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
+  try {
+    child = Bun.spawn({
+      cmd: [process.execPath, 'run', options.entry],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      // Inherited so Server and Portal diagnostics stay visible without a pump.
+      stderr: 'inherit',
+      env: {
+        ...process.env,
+        PORTAL_PORT: '0',
+        REQUEST_TIMEOUT_MS: String(options.requestTimeoutMs),
+        ...options.extraEnv,
+        GAME_SLICE_DATA_DIR: data.directory,
+      },
+    });
+  } catch (error) {
+    return failStart(error, data);
+  }
 
   const serverPids = new Set<number>();
   let newestServerPid: number | undefined;
@@ -255,6 +284,7 @@ export async function startPortal(options: {
       serverPids.add(ready.pid);
       if (ready.authorized) newestServerPid = ready.pid;
     }
+    options.onLine?.(line);
     if (!line.startsWith('portal:')) return;
     const address = parsePortalLine(line);
     if (address?.kind === 'listening') {
@@ -263,11 +293,16 @@ export async function startPortal(options: {
       control?.resolve(address.url);
     }
   });
-  void stdoutPump.catch((error: unknown) => {
+  const stop = createPortalStop(child, serverPids, stdoutPump, data);
+  const rejectReady = (error: unknown) => {
     const cause = error instanceof Error ? error : new Error(String(error));
     listening.reject(cause);
     control?.reject(cause);
-  });
+  };
+  void stdoutPump.then(
+    () => rejectReady(new Error('Portal stdout closed before readiness')),
+    rejectReady,
+  );
 
   let url: string;
   let controlUrl: string | undefined;
@@ -278,8 +313,7 @@ export async function startPortal(options: {
       control ? 'portal listening and control lines' : 'portal listening line',
     );
   } catch (error) {
-    await abortPortalStart(child, serverPids);
-    throw new Error(messageOf(error), { cause: error });
+    return failStart(error, data, stop);
   }
 
   // The Server logs its pid just after the listening line can win the race; the
@@ -294,19 +328,30 @@ export async function startPortal(options: {
     controlUrl,
     pid: child.pid,
     liveServerPid,
-    stop: createPortalStop(child, serverPids, stdoutPump),
+    serverPids: () => [...serverPids],
+    stop,
   };
 }
 
-export function abortPortalStart(
-  child: PortalProcess,
-  serverPids: ReadonlySet<number>,
-): Promise<number | null | undefined> {
-  child.kill('SIGKILL');
-  for (const pid of serverPids) {
-    killQuietly(pid);
+async function failStart(
+  cause: unknown,
+  data: PortalData,
+  stop?: PortalHandle['stop'],
+): Promise<never> {
+  let disposition: string;
+  try {
+    disposition =
+      stop === undefined
+        ? data.cleanup('not spawned')
+        : (await stop()).dataCleanup;
+  } catch (error) {
+    throw new AggregateError(
+      [cause, error],
+      `${messageOf(cause)}; cleanup failed, kept data dir ${data.directory}: ${messageOf(error)}`,
+      { cause: error },
+    );
   }
-  return waitForExit(child, FORCE_EXIT_TIMEOUT_MS);
+  throw new Error(`${messageOf(cause)}; ${disposition}`, { cause });
 }
 
 /** Keep the live PID set, not a snapshot: the pump also sees replacements. */
@@ -314,17 +359,26 @@ export function createPortalStop(
   child: PortalProcess,
   serverPids: ReadonlySet<number>,
   stdoutPump: Promise<void>,
+  data: PortalData,
 ): PortalHandle['stop'] {
   let stopped: Promise<PortalStopResult> | undefined;
   return () => {
     stopped ??= (async () => {
-      child.kill('SIGTERM');
-      let exitCode = await waitForExit(child, portalStopBudgetMs());
-      let forced = false;
-      if (exitCode === undefined) {
-        forced = true;
-        child.kill('SIGKILL');
-        exitCode = await waitForExit(child, FORCE_EXIT_TIMEOUT_MS);
+      let exitCode: PortalStopOutcome['exitCode'];
+      try {
+        child.kill('SIGTERM');
+        exitCode = await waitForExit(child, portalStopBudgetMs());
+      } catch {
+        // A failed signal or exit observation must not skip the Server reap.
+      }
+      let forced = exitCode === undefined;
+      if (forced) {
+        try {
+          child.kill('SIGKILL');
+          exitCode = await waitForExit(child, FORCE_EXIT_TIMEOUT_MS);
+        } catch {
+          // The exit remains unconfirmed; retain the scene even without PIDs.
+        }
       }
       // Child exit may beat the final log chunk. A Server sharing the pipe
       // can also keep it open; bound the drain and retain an uncertain scene.
@@ -348,7 +402,13 @@ export function createPortalStop(
         await sleep(POLL_INTERVAL_MS);
       }
       const survivors = [...serverPids].filter((pid) => isProcessAlive(pid));
-      return { exitCode, forced, serverPids: [...serverPids], survivors };
+      const outcome = {
+        exitCode,
+        forced,
+        serverPids: [...serverPids],
+        survivors,
+      };
+      return { ...outcome, dataCleanup: data.cleanup(outcome) };
     })();
     return stopped;
   };

@@ -4,10 +4,8 @@ import { join } from 'node:path';
 import { withDeadline } from '@fokink/mud-test-support';
 
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';
-import { stopAndReport } from '../cleanup.ts';
-import type { PortalStopSummary } from '../cleanup.ts';
 import { pumpLines, startPortal, write, writeError } from '../support.ts';
-import type { PortalHandle } from '../support.ts';
+import type { PortalData, PortalHandle } from '../support.ts';
 import {
   clientSessionId,
   generatorAllocation,
@@ -79,13 +77,13 @@ export function loadPortalExtraEnv(
 }
 
 export async function startLoadPortal(
-  dataDirectory: string,
+  data: PortalData,
   shared: SharedLoadConfig,
   options: LoadPortalOptions,
 ): Promise<PortalHandle> {
   return startPortal({
     entry: PORTAL_ENTRY,
-    dataDirectory,
+    data,
     requestTimeoutMs: shared.requestTimeoutMs,
     readyTimeoutMs: READY_TIMEOUT_MS,
     extraEnv: loadPortalExtraEnv(options),
@@ -377,18 +375,4 @@ export async function stopGenerators(
   write(
     `cleanup: generators ${generators.length === 0 ? 'none' : `${exited}/${generators.length} exited`}`,
   );
-}
-
-export async function stopPortal(
-  portal: PortalHandle | undefined,
-  externalUrl: boolean,
-): Promise<PortalStopSummary> {
-  if (portal === undefined) {
-    write(
-      `cleanup: portal not spawned${externalUrl ? ' (LOAD_URL reuses an external Portal)' : ''}`,
-    );
-    // A spawn path that never produced a Portal cannot confirm any exit.
-    return { stopFailed: !externalUrl, survivors: [] };
-  }
-  return stopAndReport(portal, 'load');
 }

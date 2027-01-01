@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -7,7 +7,7 @@ import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
 import { GameClient } from '../../examples/game-slice/src/client-lib.ts';
 import { messageOf } from '../../packages/core/src/shared/validation.ts';
 import { environmentLine } from '../environment.ts';
-import { shouldRemoveDataDir, stopAndReport } from './cleanup.ts';
+import { portalData, stopAndReport } from './cleanup.ts';
 import {
   measureRestart,
   restartProbe,
@@ -361,45 +361,6 @@ async function runRestart(
   );
 }
 
-async function cleanup(
-  portal: PortalHandle | undefined,
-  dataDirectory: string | undefined,
-  config: Config,
-): Promise<void> {
-  // A spawn path that never produced a Portal cannot confirm any exit; an
-  // external URL has no `dataDirectory` and never reaches the removal below.
-  const { stopFailed, survivors } =
-    portal === undefined
-      ? { stopFailed: dataDirectory !== undefined, survivors: [] }
-      : await stopAndReport(portal, 'game');
-
-  if (dataDirectory === undefined) {
-    return;
-  }
-  const keep = config.dataDirectory !== undefined || config.keep;
-  if (!shouldRemoveDataDir({ stopFailed, survivors, keep })) {
-    const why =
-      config.dataDirectory !== undefined
-        ? 'BENCH_DATA_DIR'
-        : config.keep
-          ? 'BENCH_KEEP=1'
-          : stopFailed
-            ? 'Portal stop was not graceful or not confirmed'
-            : `Server pid(s) still alive: ${survivors.join(', ')}`;
-    write(`cleanup: kept data dir ${dataDirectory} (${why})`);
-    return;
-  }
-  try {
-    rmSync(dataDirectory, { recursive: true, force: true });
-    write(`cleanup: removed data dir ${dataDirectory}`);
-  } catch (error) {
-    writeError(
-      `game benchmark cleanup failed: could not remove ${dataDirectory}: ${messageOf(error)}`,
-    );
-    process.exitCode = 1;
-  }
-}
-
 async function main(): Promise<void> {
   const config = readConfig();
 
@@ -409,7 +370,6 @@ async function main(): Promise<void> {
     `config: requests=${integerText(config.requests)} warmup=${config.warmup} clients=${config.clients.join(',')} per-client=${config.perClient} request-timeout=${config.requestTimeoutMs}ms`,
   );
 
-  let dataDirectory: string | undefined;
   let portal: PortalHandle | undefined;
   let summary: string | undefined;
   let restartFailure: string | undefined;
@@ -422,21 +382,21 @@ async function main(): Promise<void> {
         `portal: reusing ${url}; spawn, Server kill and restart recovery are skipped`,
       );
     } else {
-      dataDirectory =
+      const dataDirectory =
         config.dataDirectory ?? mkdtempSync(join(tmpdir(), 'mud-bench-game-'));
-      const kept =
+      const keep =
         config.dataDirectory !== undefined
-          ? ' (BENCH_DATA_DIR; never removed by the benchmark)'
+          ? 'BENCH_DATA_DIR'
           : config.keep
-            ? ' (kept: BENCH_KEEP=1)'
-            : '';
-      write(`data dir: ${dataDirectory}${kept}`);
+            ? 'BENCH_KEEP=1'
+            : undefined;
       portal = await startPortal({
         entry: PORTAL_ENTRY,
-        dataDirectory,
+        data: portalData(dataDirectory, { keepReason: () => keep }),
         requestTimeoutMs: config.requestTimeoutMs,
         readyTimeoutMs: READY_TIMEOUT_MS,
       });
+      write(`data dir: ${dataDirectory}${keep ? ` (kept: ${keep})` : ''}`);
       url = portal.url;
       write(`portal: spawned pid ${portal.pid}, listening on ${url}`);
     }
@@ -478,7 +438,7 @@ async function main(): Promise<void> {
     ];
     summary = `summary: ${parts.join('; ')}; numbers are observations, not assertions`;
   } finally {
-    await cleanup(portal, dataDirectory, config);
+    if (portal !== undefined) await stopAndReport(portal, 'game');
   }
 
   if (summary !== undefined) {
