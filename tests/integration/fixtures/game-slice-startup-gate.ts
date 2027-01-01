@@ -47,6 +47,9 @@ if (process.argv[2] === 'wait-for-release') {
         process.stdout.write('server: late startup stdout\n');
       }
     });
+    // IPC keeps a running Server alive. If startup fails before publication,
+    // the parent never releases stdout; don't hold up an orderly Server exit.
+    watcher.unref();
     watcher.on('error', (error: Error) => {
       watcher.close();
       process.stderr.write(`server stdout release failed: ${error.message}\n`);

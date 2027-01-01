@@ -23,6 +23,7 @@
 每例创建自己的实例、连接、子进程和观察器。不要让前一个用例负责准备数据，也不要假设另一个文件还没开始运行。
 
 - **普通回环监听**：绑定 `127.0.0.1:0`，把监听器返回的实际端口传给客户端。不要先找空闲端口再绑定，以免被别的用例抢占。
+- **高密度网络测试**：`port: 0` 避免了先找空闲端口再绑定的竞争，但同一网络命名空间内，`TIME_WAIT` 和 `LISTEN` 仍可能占满同一地址的临时端口区间。重复批次优先按作业隔离网络命名空间，或避免在同一宿主、同一区间叠跑。CI 可记录端口区间、占用的不同端口数和连接状态；不要用固定端口、重试、吞错或 `reusePort` 掩盖耗尽。
 - **重绑同一端口**：验证 [`EADDRINUSE` 后重试](../packages/connector-telnet/tests/telnet-transport.lifecycle.test.ts)等场景时，各次绑定都用 [`rebindHostname()`](../packages/test-support/src/process.ts) 返回的同一地址。它依赖 Linux 的 `127/8` 回环路由，按 PID 生成独立地址，避免并行测试进程抢占刚释放的端口。
 - **文件和数据**：用 `mkdtemp` 为每例创建临时目录。SQLite 可直接用 [tempDatabase](../packages/test-support/src/temp-db.ts)，关库后调用 `remove()`。不要共享数据库表或结果目录。
 - **全局状态**：不要共享可变的模块变量、`process.env`、工作目录（`cwd`）、spy 或 mock。优先给子进程单独传 `env` 和 `cwd`。必须改全局状态时，保持串行并恢复原值；`beforeEach`、`afterEach` 只是钩子，不会隔离全局状态。

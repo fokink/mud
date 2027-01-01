@@ -109,17 +109,26 @@ export function tempDirs(directory: string): Set<string> {
   );
 }
 
+function parseDrillLine(line: string) {
+  const ws = /^portal: (ws:\/\/127\.0\.0\.1:(\d+)\/)$/.exec(line);
+  if (ws !== null) {
+    return { kind: 'listening' as const, url: ws[1], port: Number(ws[2]) };
+  }
+  const control =
+    /^portal: control (http:\/\/127\.0\.0\.1:(\d+)\/switch)$/.exec(line);
+  if (control === null) return undefined;
+  return {
+    kind: 'control' as const,
+    url: control[1],
+    port: Number(control[2]),
+  };
+}
+
 export function listeningPorts(output: string): number[] {
   const ports = new Set<number>();
-  for (const match of output.matchAll(
-    /^portal: ws:\/\/127\.0\.0\.1:(\d+)\/$/gm,
-  )) {
-    ports.add(Number(match[1]));
-  }
-  for (const match of output.matchAll(
-    /^portal: control http:\/\/127\.0\.0\.1:(\d+)\/switch$/gm,
-  )) {
-    ports.add(Number(match[1]));
+  for (const line of output.split('\n')) {
+    const parsed = parseDrillLine(line);
+    if (parsed !== undefined) ports.add(parsed.port);
   }
   return [...ports];
 }
@@ -272,22 +281,33 @@ export interface PortalAddresses {
   readonly controlUrl: string;
 }
 
-/** Both addresses from the Portal's own stdout, once both lines are complete. */
-export function portalAddresses(output: string): PortalAddresses | undefined {
+export function addressReader(source: 'Portal' | 'drill') {
+  const parse = source === 'Portal' ? parsePortalLine : parseDrillLine;
+  let pending = '';
   let url: string | undefined;
   let controlUrl: string | undefined;
-  // The last piece may be a partial line whose URL is still cut short.
-  for (const line of output.split('\n').slice(0, -1)) {
-    const parsed = parsePortalLine(line);
-    if (parsed?.kind === 'listening') {
-      url = parsed.url;
-    } else if (parsed?.kind === 'control') {
-      controlUrl = parsed.url;
-    }
-  }
-  return url === undefined || controlUrl === undefined
-    ? undefined
-    : { url, controlUrl };
+  let serverReady = false;
+  return {
+    push(text: string): PortalAddresses | undefined {
+      const lines = (pending + text).split('\n');
+      // A URL can look valid even when it was cut short in the middle of a port.
+      pending = lines.pop() ?? '';
+      for (const line of lines) {
+        const parsed = parse(line);
+        if (parsed?.kind === 'listening') url = parsed.url;
+        if (parsed?.kind === 'control') controlUrl = parsed.url;
+        if (parsed?.kind === 'server-pid' && parsed.granted) serverReady = true;
+      }
+      return url === undefined || controlUrl === undefined
+        ? undefined
+        : { url, controlUrl };
+    },
+    summary(): string {
+      // A failed control bind and a failed WS bind have identical stderr. Only
+      // the Portal exposes the intervening Server grant; the drill hides it.
+      return `ws=${url !== undefined} control=${controlUrl !== undefined} serverReady=${source === 'Portal' ? serverReady : 'not-forwarded'}`;
+    },
+  };
 }
 
 /**
