@@ -1,153 +1,90 @@
 # 测试指南
 
-本文说明仓库测试的入口、目录、隔离约定、并发边界、耗时来源和调试方式。命令均从仓库根目录执行。核对基线：`main` `0ee8688`，Bun `1.4.5`；测试耗时会随机器、负载和测试库配置变化，文中的耗时仅作当前基线的参考。
+先用一句话写出用例名，说明**触发条件、操作和预期结果**。例如「没有收到 `close` 事件时，`client.close()` 应等到超时才完成」。只检查最终完成，会漏掉提前返回的错误，所以还要[在到期前做一次断言](#用假时钟验证超时边界)。
 
-## 测试入口
+写回归测试时，先在旧代码上复现问题，确认失败的是目标断言，再用同一用例验证修复。
 
-仓库使用 Bun 的文件级并行，而不是把所有用例默认改成文件内并发。入口定义在 [`package.json`](../package.json)，CI 通过 [`scripts/ci.sh`](../scripts/ci.sh) 使用同一入口：
+## 选择测试文件
 
-| 目的           | 命令                       | 说明                                                                              |
-| -------------- | -------------------------- | --------------------------------------------------------------------------------- |
-| 全量测试       | `bun run test`             | 等价于 `bun test --parallel`，与 CI 一致；当前基线全量约 5.7 秒。                 |
-| 单元与架构测试 | `bun run test:unit`        | 测试 `packages`、`tests/architecture`、`examples` 和 `benchmarks`，并行执行文件。 |
-| 集成测试       | `bun run test:integration` | 测试 `tests/integration`，并行执行文件；需要满足集成环境要求。                    |
+- 测一个包，在 `packages/<包>/tests/` 下按 `src/` 的模块层级放置用例。core 测试用[内存后端](../packages/core/tests/fixtures/memory-backend.ts)等替身，不依赖真实网络和数据库；要验证真实实现，就把测试放到对应的传输包或存储包。
+- 测跨包协作或完整进程链路，放在 [tests/integration/](../tests/integration/)；检查依赖边界、目录或发布规则，放在 [tests/architecture/](../tests/architecture/)。
+- 测示例，放在 `examples/<示例>/tests/`；测基准工具，放在 [benchmarks/tests/](../benchmarks/tests/)。
 
-单独跑包、目录或文件时也显式加 `--parallel`，例如：
+运行时行为写在 `*.test.ts`，从 `bun:test` 导入 `test` 和 `expect`。只验证类型约束时用 `*.typecheck.ts`，由 TypeScript 检查，Bun 不执行。可参考[存储类型用例](../packages/core/tests/storage/types.typecheck.ts)，同时写出合法调用和预期编译失败的调用。
 
-```sh
-bun test ./packages/core/tests --parallel
-bun test ./tests/architecture --parallel
-bun test ./tests/integration/minimal-client.test.ts --parallel
+在包内，把复用的装配逻辑和辅助函数放在 [tests/support/](../packages/core/tests/support/)，把替身、数据和子进程入口放在 [tests/fixtures/](../packages/core/tests/fixtures/)。集成套件有自己的 [support/](../tests/integration/support/) 和 [fixtures/](../tests/integration/fixtures/)。显式启动的夹具不要命名为 `*.test.ts`，否则 Bun 会自动执行它。
+
+跨包复用的辅助函数放在 [`@fokink/mud-test-support`](../packages/test-support/src/index.ts)，只以 `workspace:*` 声明在 `devDependencies` 中。生产代码和示例的非测试代码不得依赖测试目录、`bun:test` 或共享测试包。基准的非测试代码中，只有 [lint 规则](../.oxlintrc.json)列出的文件可按名静态导入指定工具。
+
+## 让每个用例都能单独运行
+
+每例创建自己的实例、连接、子进程和观察器。不要让前一个用例负责准备数据，也不要假设另一个文件还没开始运行。
+
+- **端口**：真实回环监听绑定 `127.0.0.1:0`，把监听器返回的实际端口传给客户端。不要先找一个空闲端口再重新绑定，期间别的用例可能抢先占用。
+- **文件和数据**：用 `mkdtemp` 为每例创建临时目录。SQLite 可直接用 [tempDatabase](../packages/test-support/src/temp-db.ts)，关库后调用 `remove()`。不要共享数据库表或结果目录。
+- **全局状态**：不要共享可变的模块变量、`process.env`、工作目录（`cwd`）、spy 或 mock。优先给子进程单独传 `env` 和 `cwd`。必须改全局状态时，保持串行并恢复原值；`beforeEach`、`afterEach` 只是钩子，不会隔离全局状态。
+
+取得资源后立即进入 `try`，在 `finally` 中移除监听器、清除定时器、关闭连接和进程，等清理完成再删除临时文件。成功、断言失败和等待超时都要走这条路径。为异步等待设定比测试本身更短的期限，给清理留出时间；[withDeadline](../packages/test-support/src/assertions.ts) 只限制等待，不会取消底层操作。
+
+## 控制异步操作的先后
+
+先注册监听器，再触发动作，最后 `await` 结果并断言。比如[等待 WebSocket 关闭](../packages/test-support/tests/ws-client.test.ts)时，先监听 `close` 再调用 `socket.close()`，否则可能错过事件。没有事件可等时，在期限内[检查具体条件](../packages/connector-ws/tests/support/ws-transport.ts)，不要靠固定的 `sleep` 猜测操作已经完成。
+
+### 用假时钟验证超时边界
+
+从 `@fokink/mud-test-support` 导入[时钟工具](../packages/test-support/src/timing.ts)。先启动操作，推进时间后再等它完成；如果一开始就 `await client.close()`，测试会卡在尚未触发的定时器上。
+
+下面复用[游戏客户端测试](../examples/game-slice/tests/client-lib.test.ts)中的导入和 `withClient` 夹具。让模拟的 WebSocket 不发出 `close` 事件，检查真实客户端在到期前一毫秒和到期时的状态：
+
+```ts
+test('close waits until its deadline without a close event', async () => {
+  await withFakeTimers(async () => {
+    await withClient(async (client) => {
+      const closing = client.close();
+      await advanceTimersByTime(CLOSE_WAIT_MS - 1);
+      expect(Bun.peek.status(closing)).toBe('pending');
+
+      await advanceTimersByTime(1);
+      expect(Bun.peek.status(closing)).toBe('fulfilled');
+      await closing;
+    });
+  });
+});
 ```
 
-不要把裸 `bun test` 当作 `bun run test` 的缩写：它不会调用仓库的 `test` 脚本。Bun `1.4.5` 在未指定并行选项时默认串行执行测试文件，全量通常约 30 秒或更久；`test.concurrent` 只影响同一文件中的异步用例。`--parallel` 才会并行调度测试文件，并隐含文件级隔离；不要为追求速度添加 `--no-isolate`。
+`advanceTimersByTime` 会给异步代码机会注册定时器并处理回调；只想让出一轮、不推进时间时用 `await nextTurn()`。
 
-### 文件内并发选项
+假时钟是进程级共享状态。`withFakeTimers` 在退出时清理定时器并恢复真实时钟，互斥检查会拒绝重复接管。不要嵌套使用，也不要把假时钟用例标为并发。
 
-- `--concurrent` 把文件中的普通测试都按 `test.concurrent` 调度；仓库默认不启用，也不应作为全局提速开关。
-- `test.concurrent` 和 `test.concurrent.each` 只适合明确满足[并发规则](#并发规则)的用例。
-- `--max-concurrency` 控制一个测试文件内同时运行的异步用例数，默认是 `20`。它不是跨 worker 的全局资源信号量；试点先使用 `--max-concurrency=2`。
-- `--parallel` 控制文件 worker 数，默认按 CPU 核数决定。它与 `--max-concurrency` 是两层不同的并发度，不能用后者代替前者。
+### 保留真实时间窗口
 
-## 测试布局与文件约定
+如果测的就是[默认握手超时](../tests/integration/minimal-client.test.ts)或真实负载的测量与排空窗口，不要用假时钟代替，也不要为了提速缩短窗口或生产默认超时。优先让[彼此独立的场景](#判断能否并发)重叠运行。把默认值检查拆成配置断言和短超时用例前，先确认谁来验证真实调用链确实使用了这个默认值。
 
-- `packages/<包>/tests/`：包级测试，按实现模块的层级组织；`packages/<包>/src/` 只放生产实现。
-- `tests/support/`：仓库级测试辅助；按具体套件划分的辅助目前位于 `tests/integration/support/`。
-- `tests/fixtures/`：仓库级测试替身和夹具；架构与集成套件的专用夹具分别位于 `tests/architecture/fixtures/` 和 `tests/integration/fixtures/`。
-- `tests/architecture/`：仓库结构、发布脚本和边界规则的架构测试。
-- `tests/integration/`：跨包、真实进程、传输和数据库等集成测试。
-- `benchmarks/tests/`：基准工具及其协议、负载和统计测试；基准运行入口在 `benchmarks/`。
-- `examples/*/tests/`：示例的测试，示例的非测试代码仍不得依赖测试目录或共享测试包。
+## 测试真实进程和数据库
 
-`*.test.ts` 是 Bun 测试运行器发现并执行的用例文件；`*.typecheck.ts` 只由 TypeScript 类型检查验证，不是 Bun 测试。需要显式启动的夹具不要使用 `*.test.ts` 后缀，避免被测试运行器自动执行。
+### 子进程与信号
 
-跨包的测试辅助集中在 [`@fokink/mud-test-support`](../packages/test-support/src/index.ts)，它只作为 workspace `devDependencies` 使用，不发布为生产依赖。生产代码不得反向依赖测试目录、`bun:test` 或 `@fokink/mud-test-support`；测试辅助也不能被生产入口导入。相关静态边界由架构测试和 lint 规则检查。
+- 子进程启动后就同时排空管道中的 stdout、stderr 并等待 `child.exited`，避免管道写满导致双方互等。可参考[最小客户端的 `runClient`](../tests/integration/minimal-client.test.ts)。失败或超时时，在 `finally` 中终止仍在运行的进程并确认退出；发出信号不等于进程已经退出。
+- 在 TTY 下，Bun 并行运行测试时可能设置 `FORCE_COLOR=1`。不要匹配 `console.log` 的彩色输出。用 [`process.stdout.write`](../packages/core/tests/ipc/bun-child.test.ts) 写出原始值，或在[子进程环境](../packages/storage-sqlite/tests/storage-contract.test.ts)中显式关闭颜色。
+- Linux 上验证进程回收时，复用[退出观察器](../tests/integration/support/process-exit.ts)。需要可读的 `/proc`，以及 `libc.so.6` 和内核支持的 `pidfd_open`。无法确认回收时应报错。[无房间表决](../examples/vote/README.md)等信号用例还需要 `SIGUSR2`；只向本例启动的目标进程发信号。
 
-## 写测试时的隔离规则
+### PostgreSQL 测试库
 
-并行 worker 只隔离测试文件的全局对象和模块注册表，不能隔离操作系统端口、文件系统、CPU、文件描述符、PostgreSQL 连接或同一文件内的共享状态。因此每个测试必须自行拥有并清理资源：
+将 `MUD_TEST_POSTGRES_URL` 设为专用 PostgreSQL 14+ 测试库地址，也可写进仓库根目录的 `.env.test`。会话默认隔离级别须为 `READ COMMITTED`，测试账号须能建表、删表和终止自身连接。不要使用业务库、提交真实配置或开启 `sh -x`、`set -x`。
 
-- 网络监听使用 `127.0.0.1:0`（或等价的动态端口），从监听器取得实际端口；不要在测试之间约定固定端口。
-- 文件和数据库目录使用 `mkdtemp` 创建独立临时目录；用例结束后删除目录和临时表。
-- 每个用例创建自己的实例、连接、进程和观察器。无论成功、断言失败还是超时，都要在 `finally` 中关闭连接、停止子进程、清理定时器并等待退出完成。
-- 不要依赖共享模块状态、全局 `process.env`、全局 `cwd`、全局 spy/mock 或共享数据库表。需要改动这些全局对象时，应把用例保持串行并完整恢复；仅使用 `beforeEach`/`afterEach` 不等于获得每例独立的全局环境。
+参考[后端测试的 `withTable`](../packages/storage-postgres/tests/postgres-backend.test.ts)：为每例生成唯一表名，在 `finally` 中删表，即使删表失败也要关闭连接池。本地未配置测试库时，跳过的用例不算通过；[CI 必跑这些用例](CONTRIBUTING.md#本地门禁)。
 
-### 假时钟
+## 判断能否并发
 
-使用 [`packages/test-support/src/timing.ts`](../packages/test-support/src/timing.ts) 提供的 `withFakeTimers`、`advanceTimersByTime` 和 `nextTurn`，不要在各测试中复制时钟接管和恢复逻辑。`withFakeTimers` 会在失败路径清理并恢复真实时钟；`sleep` 会跟随当前活动的时钟。
+默认写普通 `test`，不要全局启用 `--concurrent`。判断同一文件中的两例能否重叠时，先看它们在等什么、会改动什么：
 
-假时钟是进程级共享状态，`withFakeTimers` 带有互斥检查；同一测试文件中的假时钟用例不要使用 `test.concurrent`。`nextTurn` 用于让异步工作先挂起或让计时器回调完成，推进时钟后按需再次让出一轮。需要验证真实时间窗口时不要用假时钟替代目标行为，也不要因并发而删除资源清理。
+- **可以试并发（A 类）**：每例独占资源，主要等待独立 I/O，不共享可变状态或夹具，也不改全局时钟和环境。比如[独立负载场景](../benchmarks/tests/game/load/generator.test.ts)各用自己的端口、子进程和结果目录，测量窗口可以重叠。先选一小组改为 `test.concurrent` 或 `test.concurrent.each`，加 `--max-concurrency=2` 试跑，确认资源够用、失败能定位、退出能清理且确实省时。
+- **保持串行（C 类）**：只要用例使用假时钟、全局 spy/mock、进程级观察器或信号，修改环境或工作目录，或与其他用例共用夹具、数据库，就保留普通 `test`。对执行顺序、时序边界敏感的用例，以及测量窗口会受其他负载干扰的用例，也要串行。快照匹配器不支持并发测试。
 
-### 输出、子进程与系统能力
+并发用例要 `await` 或返回所有异步断言。脱离测试 Promise 的拒绝可能只记为全局 `error`。成组并发时 JUnit 的逐例断言数也可能为 `0`，要同时核对控制台输出、退出码和失败项。
 
-- Bun 并行 worker 在 TTY 下会强制 `FORCE_COLOR=1`。不要用 `console.log` 的 ANSI 颜色或带颜色的日志做断言；断言原始 stdout/stderr，或在子进程环境中显式设置颜色策略。
-- 需要验证子进程时，保留 stdout/stderr 的排空和退出确认；不要只发送终止信号就结束测试。涉及 Linux 进程回收的用例需要 `pidfd_open`、`/proc` 等系统能力，测试应明确报告无法确认退出的情况。
-- [投票示例](../examples/vote/README.md)和相关集成用例需要 `SIGUSR2`。在不支持该信号语义的环境中不要把跳过当成通过。
-- 集成测试需要 Linux。PostgreSQL 后端测试需要 PostgreSQL 14+ 测试库，会话使用 `READ COMMITTED`，测试账号需要创建、删除测试表并终止自身连接的权限；不得使用业务库。
-- 通过 `MUD_TEST_POSTGRES_URL` 指定测试库，或把它写入仓库根目录的 `.env.test` 供 Bun 自动加载。不要提交真实地址、凭据，也不要使用 `sh -x` 或 `set -x`。CI 会启动 PostgreSQL 并运行这部分测试，不能因为本地未配置而把 CI 必跑的测试从门禁中移除。
+## 提交前验证
 
-## 并发规则
+在仓库根目录先跑改动的文件，例如 `bun test ./examples/game-slice/tests/client-lib.test.ts --parallel`。全量用 `bun run test` 按文件并行；裸 `bun test` 默认串行执行文件。
 
-### 适合并发的用例
-
-只有同时满足以下条件的 A 类用例，才考虑 `test.concurrent` 或 `test.concurrent.each`：每例拥有独立资源，主要等待独立 I/O，且不会修改进程级共享对象、全局时钟、全局环境或共享夹具。先在一个明确的文件或分组中试点，并以 `--max-concurrency=2` 运行；确认资源余量、失败归属、退出清理和墙钟收益后再扩大范围。
-
-```sh
-bun test ./path/to/isolated.test.ts --parallel --max-concurrency=2
-```
-
-已有独立端口、临时目录、子进程和结果目录的负载场景可以重叠独立窗口；PR #52 已将 generator 的独立场景改为文件内并发。并发改动仍需按正常门禁验证，不要把一次成功运行当成资源容量证明。
-
-### 保持串行的用例
-
-以下 C 类用例保持普通 `test` 串行：使用假时钟或共享模块状态，修改全局环境/cwd/spy/mock，依赖注册或执行顺序，断言时序边界或测量窗口，复用共享夹具或数据库，或验证进程级信号/错误观察器。把用例放进不同 `describe` 或依赖 hooks 不能隔离这些状态；需要并发时先重构为每例独立资源，再单独试点。
-
-不要启用全局 `--concurrent`。共享状态文件可先按隔离边界拆分、将独立的 A 类用例改造并验证，再评估剩余部分；不要为并发删除顺序断言、缩短真实窗口或放宽清理。
-
-### 并发结果的判读
-
-Bun `1.4.5` 的 JUnit reporter 对成组并发用例可能把逐例断言数记录为 `0`，即使控制台已执行断言并且用例通过。此时以控制台断言、退出码、失败项和用例名称为准，并保留 JUnit 的时长和失败信息。脱离测试 Promise 的拒绝会作为全局 `error`，不一定归属于发起它的用例；必须查看进程输出，不能只看 JUnit 的 failure 数。
-
-Bun 的快照匹配器不支持并发测试。使用快照或依赖全局快照状态的文件保持串行；不要仅因 `--max-concurrency=1` 暂时通过就把并发标记视为安全。
-
-## 慢测试与时间窗口
-
-串行全量基线中，11 个耗时超过 1 秒的用例约占全部用例的 0.44%，却占测试时间约 65.5%。主要原因是有意保留的行为窗口：
-
-- `benchmarks/tests/game/load/generator.test.ts` 的 9 个场景包含约 1 秒测量窗口和 2 秒事件排空；排空用于接收在途尾帧、晚到帧和重复帧。
-- `tests/integration/minimal-client.test.ts` 包含一次无响应握手的真实 5 秒超时断言；这验证生产默认超时，不是无效的等待。
-- `benchmarks/tests/game/switch/probe.test.ts` 包含约 2 秒运行窗口和 1 秒排空，用于核对乱序、重复和缺失尾帧。
-
-不要缩短真实测量窗口、生产基准时长或用于验证默认值的超时来追求本地速度。优先让拥有独立资源的窗口重叠；PR #52 已完成 generator 场景的并发化。若要把默认值断言拆成短夹具，先评估其是否仍覆盖真实默认配置和端到端行为，再决定是否保留一个真实窗口测试。
-
-## 门禁与调试
-
-### 提交前门禁
-
-首次或依赖变更后使用锁文件安装：
-
-```sh
-bun install --frozen-lockfile
-```
-
-提交前运行与 CI 相同的门禁：
-
-```sh
-sh scripts/ci.sh --skip-install
-```
-
-脚本依次运行 `bun run fmt:check`、`bun run lint`、`bun run typecheck` 和 `bun run test`。`.githooks/pre-commit` 也会调用这组门禁；PR checks 必须通过，CI 同时执行 PostgreSQL 测试。只跑 `bun run test` 不能代替完整门禁。
-
-PR/提交标题可用以下命令预先检查：
-
-```sh
-bun .github/scripts/check-title.ts 'docs: 更新测试指南'
-```
-
-### 单例复现与报告
-
-先用路径和名称缩小范围，再恢复同一文件的完整组合确认是否由交错引起：
-
-```sh
-bun test tests/integration/minimal-client.test.ts --parallel -t 'handshake'
-bun test packages/core/tests/portal/connection-layer.events.test.ts --parallel --rerun-each=3
-```
-
-`--rerun-each=3` 会重复运行每个选中的测试文件，适合发现偶发失败；它不是替代隔离分析的修复。查看慢文件和调度顺序时可写入每文件计时：
-
-```sh
-mkdir -p .tmp
-bun test ./tests/architecture --parallel --timings=.tmp/test-timings.json
-```
-
-需要机器可读的 JUnit 报告时：
-
-```sh
-mkdir -p .tmp
-bun test ./tests/architecture --parallel \
-  --reporter=junit --reporter-outfile=.tmp/architecture.xml
-```
-
-并发用例的 JUnit 断言计数可能为零，按[并发结果的判读](#并发结果的判读)同时核对控制台和退出码。调试期间可使用 `--timeout=<毫秒>` 或 `--bail=<数量>` 缩小反馈范围，但不要用更短的 runner 超时替换生产行为窗口；最终仍应运行完整门禁。
-
-更多开发环境、钩子和提交约定见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+提交前运行 `sh scripts/ci.sh --skip-install`。环境准备、门禁和提交约定见[贡献指南](CONTRIBUTING.md)。

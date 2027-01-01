@@ -35,7 +35,7 @@ bun run examples/minimal/src/client.ts    # 终端二：登录、查询、登出
 - [INVARIANTS](docs/INVARIANTS.md)：产品承诺与查证入口。
 - [RESPONSIBILITY](docs/RESPONSIBILITY.md)：框架、消费方与部署方的责任边界。
 - [ADR](docs/adr)：架构决策与取舍。
-- [CONTRIBUTING](docs/CONTRIBUTING.md)：开发、[本地门禁与通过条件](docs/CONTRIBUTING.md#本地门禁)；[测试指南](docs/TESTING.md)：测试入口、隔离、并发和调试。
+- [CONTRIBUTING](docs/CONTRIBUTING.md)：开发、[本地门禁与通过条件](docs/CONTRIBUTING.md#本地门禁)；[测试指南](docs/TESTING.md)：编写用例、隔离资源、验证时序和判断能否并发。
 - [TRIAGE](docs/TRIAGE.md)：issue 分诊。
 - [游戏切片](examples/game-slice/README.md)与[无房间表决](examples/vote/README.md)：两套玩法，见[类型中立验证](docs/INTEGRATION.md#类型中立验证)。
 - [基准](benchmarks/README.md)、[安全政策](SECURITY.md)。
