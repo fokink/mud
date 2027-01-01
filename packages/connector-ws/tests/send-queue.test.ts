@@ -7,6 +7,7 @@ import {
   spyOn,
   test,
 } from 'bun:test';
+import { Buffer } from 'node:buffer';
 
 import { advanceTimersByTime } from '@fokink/mud-test-support';
 
@@ -136,6 +137,40 @@ describe('SendQueue', () => {
     expect(written).toEqual(['a', 'b']);
     expect(first.state()).toBe('resolved');
     expect(second.state()).toBe('resolved');
+  });
+
+  test('snapshots queued binary frames before reuse, resize or transfer', async () => {
+    const { sink, written } = fakeSink([-1]);
+    const queue = new SendQueue(
+      'c1',
+      1000,
+      limits({ maxQueuedBytes: 7 }),
+      sink,
+    );
+    const reused = Buffer.from([0, 1, 2]).subarray(1);
+    const resized = new Uint8Array(new ArrayBuffer(2, { maxByteLength: 8 }));
+    resized.set([3, 4]);
+    const transferred = new Uint8Array([5, 6]);
+    const sent = Promise.all([
+      queue.send('a'),
+      queue.send(reused),
+      queue.send(resized),
+      queue.send(transferred),
+    ]);
+    reused[0] = 9;
+    resized.buffer.resize(8);
+    transferred.buffer.transfer();
+    expect(queue.queuedBytes).toBe(7);
+
+    queue.drain();
+    await sent;
+    expect(written).toEqual([
+      'a',
+      new Uint8Array([1, 2]),
+      new Uint8Array([3, 4]),
+      new Uint8Array([5, 6]),
+    ]);
+    expect(queue.queuedBytes).toBe(0);
   });
 
   test('keeps FIFO order across a blocked window', async () => {
@@ -571,6 +606,28 @@ describe('SendQueue', () => {
     // A `-1` from a failing sink must not leave an orphan entry behind.
     expect(queue.depth).toBe(0);
     expect(queue.queuedBytes).toBe(0);
+  });
+
+  test('rejects pending writes when drain throws an unprintable value', async () => {
+    const { proxy, revoke } = Proxy.revocable(new Error(), {});
+    revoke();
+    const { sink } = fakeSink([]);
+    const queue = new SendQueue('c1', 1000, limits(), {
+      ...sink,
+      write: (payload) => {
+        if (payload === 'head') return -1;
+        throw proxy;
+      },
+    });
+    const head = queue.send('head');
+    const failed = tracked(queue.send('queued'));
+    const later = tracked(queue.send('later'));
+    queue.drain();
+    await head;
+    expect(failed.error()?.message).toBe('Unknown error');
+    expect(failed.error()?.cause).toBe(proxy);
+    expect(later.error()).toBe(failed.error());
+    expect(queue.depth).toBe(0);
   });
 
   test('rejects queued frames when a later write throws', async () => {

@@ -26,6 +26,12 @@ await new Promise<void>((resolve) => {
 await transport.stop();
 ```
 
+`path` 默认 `/`，必须以 `/` 开头且不能含查询串或片段（字面 `?`、`#` 请写成 `%3F`、`%23`）。配置与 Upgrade 请求按 `URL.pathname` 规范化后精确匹配：`/游戏` 和 `/%E6%B8%B8%E6%88%8F` 等价，空格会编码，点段会消解；不额外解码 `%2F`，请求的查询参数不参与匹配。
+
+`idleTimeoutSeconds` 默认 30，接受 0–960 的整数。Bun 将 1–7 秒上调到 8 秒，0 关闭超时和自动 Ping。该选项检测 WebSocket 连接是否存活：Bun 默认主动发送 Ping，客户端只要应答，即使没有应用消息也能保持连接。若需限制玩家无操作的时长，请在应用层单独计时。
+
+端口绑定失败后可重试 `start()`，也可重复调用 `stop()` 清理，不影响重试。首次启动前调用 `stop()` 仍会被拒绝；成功启动并停止后不可重启。
+
 停服时请在回调外执行 `await transport.stop()`。不要在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()`：`stop()` 也要等当前回调结束，会形成循环等待。
 
 示例只演示传输层。将 `WsTransport` 交给 Portal 管理时，见[双进程装配](https://github.com/fokink/mud/blob/main/docs/INTEGRATION.md#进程装配)和[发送等待与背压](https://github.com/fokink/mud/blob/main/docs/INTEGRATION.md#等待超时与底层发送)。

@@ -11,15 +11,15 @@ export interface WsTransportOptions {
   /** Must be a non-empty string. */
   hostname?: string;
   /**
-   * Only upgrade requests for this path are accepted. Must be a non-empty
-   * string starting with `/`.
+   * Match the normalized URL pathname of an upgrade request. Must start
+   * with `/` and contain neither a query nor a fragment.
    */
   path?: string;
   /** Per-message ceiling for both directions. Must be a positive integer. */
   maxMessageBytes?: number;
   /**
-   * Forwarded to Bun's WebSocket `idleTimeout`, in seconds. Must be a
-   * non-negative integer; `0` disables the timeout.
+   * Bun WebSocket heartbeat timeout, not application inactivity. Integer
+   * seconds from 0 to 960; 0 disables it and Bun rounds 1–7 up to 8.
    */
   idleTimeoutSeconds?: number;
   /**
@@ -85,7 +85,7 @@ export function resolveWsTransportSettings(
   assertPositiveInteger(maxMessageBytes, 'maxMessageBytes');
   const idleTimeoutSeconds =
     options.idleTimeoutSeconds ?? DEFAULT_IDLE_TIMEOUT_SECONDS;
-  assertNonNegativeInteger(idleTimeoutSeconds, 'idleTimeoutSeconds');
+  assertIntegerBetween(idleTimeoutSeconds, 'idleTimeoutSeconds', 0, 960);
   const sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
   assertSendTimeout(sendTimeoutMs, 'sendTimeoutMs');
   const maxQueuedFrames = options.maxQueuedFrames ?? DEFAULT_MAX_QUEUED_FRAMES;
@@ -103,8 +103,7 @@ export function resolveWsTransportSettings(
   }
   const hostname = options.hostname ?? '127.0.0.1';
   assertNonEmptyString(hostname, 'hostname');
-  const path = options.path ?? '/';
-  assertPath(path);
+  const path = normalizePath(options.path ?? '/');
   return {
     port,
     hostname,
@@ -144,13 +143,20 @@ function assertNonEmptyString(value: unknown, name: string): string {
   return value;
 }
 
-function assertPath(value: unknown): void {
+function normalizePath(value: unknown): string {
   const path = assertNonEmptyString(value, 'path');
   if (!path.startsWith('/')) {
     throw new RangeError(
       `path must start with "/", got ${JSON.stringify(path)}`,
     );
   }
+  if (path.includes('?') || path.includes('#')) {
+    throw new RangeError('path must not include a query or fragment');
+  }
+  // Set pathname rather than resolving a relative URL: `//` is still path data.
+  const url = new URL('http://localhost');
+  url.pathname = path;
+  return url.pathname;
 }
 
 /**
@@ -171,18 +177,5 @@ function assertSendTimeout(value: unknown, name: string): void {
     (Number.isFinite(value) && value > 0 && value <= SEND_TIMEOUT_CEILING_MS);
   if (!valid) {
     throw new RangeError(`${name} must be ${expected}, got ${String(value)}`);
-  }
-}
-
-function assertNonNegativeInteger(value: unknown, name: string): void {
-  if (typeof value !== 'number') {
-    throw new TypeError(
-      `${name} must be a non-negative integer, got ${String(value)}`,
-    );
-  }
-  if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(
-      `${name} must be a non-negative integer, got ${String(value)}`,
-    );
   }
 }

@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer';
 
+import { toError } from './errors.ts';
+
 /**
  * Bun's `send`: `> 0` accepted, `< 0` accepted but full; `0` also accepts empty
  * frames on an open socket, so the sink must reject a closed socket's write.
@@ -152,9 +154,11 @@ export class SendQueue {
     if (this.entries.length === 0 && !this.blocked && !this.flushing) {
       return this.writeIdle(payload, size);
     }
+    // Snapshot the measured bytes before returning control: drain must write
+    // exactly what was charged, even for Buffers (whose slice aliases storage).
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     this.enqueue({
-      payload,
+      payload: typeof payload === 'string' ? payload : new Uint8Array(payload),
       bytes: size,
       resolve,
       reject,
@@ -440,8 +444,4 @@ export function assertPositiveInteger(value: unknown, name: string): void {
       `${name} must be a positive integer, got ${String(value)}`,
     );
   }
-}
-
-function toError(value: unknown): Error {
-  return value instanceof Error ? value : new Error(String(value));
 }
