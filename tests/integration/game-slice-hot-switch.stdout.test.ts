@@ -232,6 +232,7 @@ describe('EOF before address publication', () => {
       const { message } = await publicationFailure('timeout');
       expect(message).toContain('drill EOF before published addresses');
       expect(message).toContain('ws=false control=false');
+      expect(message).toContain('serverReady=not-forwarded');
       expect(message).toContain('exit=1 signal=null');
       expect(message).toContain('Module not found <redacted>');
       expect(message).toContain('server did not become ready within 10000ms');
@@ -258,6 +259,7 @@ describe('EOF before address publication', () => {
       const { message, child } = await publicationFailure('alive');
       expect(child.signalCode).toBe('SIGKILL');
       expect(message).toContain('ws=false control=true');
+      expect(message).not.toContain('http://127.0.0.1:1234/switch');
       expect(message).toContain('signal=unknown');
       expect(message).not.toContain('SIGKILL');
       expect(message).toContain('stderr=<empty>');
@@ -270,6 +272,8 @@ describe('EOF before address publication', () => {
     async () => {
       const { message } = await publicationFailure('signal');
       expect(message).toContain('ws=true control=false');
+      expect(message).toContain('serverReady=not-forwarded');
+      expect(message).not.toContain('ws://127.0.0.1:1234/');
       expect(message).toContain('signal=SIGTERM');
       expect(message).toContain('ENOENT');
       expect(message).not.toContain('EADDRINUSE');
