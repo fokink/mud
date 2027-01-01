@@ -1,13 +1,13 @@
 #!/bin/sh
 # Update one or more public package versions, then refresh bun.lock.
-# Usage: sh scripts/bump-version.sh <mud-package|@fokink/mud-package> <patch|minor|major|X.Y.Z> [...]
+# Usage: sh scripts/bump-version.sh <package|mud-package|@fokink/mud-package> <patch|minor|major|X.Y.Z> [...]
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
 if [ "$#" -lt 2 ] || [ "$(( $# % 2 ))" -ne 0 ]; then
-  echo "Usage: $0 <mud-package|@fokink/mud-package> <patch|minor|major|X.Y.Z> [...]" >&2
+  echo "Usage: $0 <package|mud-package|@fokink/mud-package> <patch|minor|major|X.Y.Z> [...]" >&2
   exit 2
 fi
 
@@ -83,6 +83,7 @@ bump_version() {
 }
 
 # Validate every pair and calculate all target versions before changing any file.
+package_count=$(( $# / 2 ))
 while [ "$#" -gt 0 ]; do
   requested_package=$1
   operation=$2
@@ -116,6 +117,8 @@ done <"$plan"
 
 bun install
 
+echo "Suggested commit: chore(release): 更新 $package_count 个公开包的版本"
+echo
 echo "Updated package versions:"
 while IFS="$(printf '\t')" read -r package_dir package_name current target; do
   [ -n "$package_dir" ] || continue
@@ -123,7 +126,6 @@ while IFS="$(printf '\t')" read -r package_dir package_name current target; do
 done <"$plan"
 
 echo
-echo "Suggested commit: chore(release): $(awk -F '\t' '{printf "%s%s@%s", (NR == 1 ? "" : ", "), $2, $4}' "$plan")"
 echo "Suggested tags (push in dependency order):"
 for package_dir in core connector-ws connector-telnet storage-sqlite storage-postgres; do
   while IFS="$(printf '\t')" read -r planned_dir package_name current target; do

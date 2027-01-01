@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 // Package tags, manifest validation and dependency changes
 
-const packages = new Map([
+export const packageDirectories: ReadonlyMap<string, string> = new Map([
   ['@fokink/mud-core', 'core'],
   ['@fokink/mud-connector-ws', 'connector-ws'],
   ['@fokink/mud-connector-telnet', 'connector-telnet'],
@@ -51,7 +51,7 @@ export function parseTag(tag: string) {
   const separator = tag.lastIndexOf('@');
   const name = tag.slice(0, separator);
   const version = tag.slice(separator + 1);
-  const directory = packages.get(name);
+  const directory = packageDirectories.get(name);
   if (!directory || !semver.test(version))
     throw new Error('Invalid public package tag');
   return { tag, name, version, directory };
@@ -397,8 +397,8 @@ function collectChanges(target: Release, base?: Release): Change[] {
   const netFields = new Set(publicFields(previous, manifestAt(directory, sha)));
   const changes: Change[] = [];
   for (const line of commits) {
-    const [commit, , merge] = line.split(' ');
-    if (merge) throw new Error(`Unexpected merge commit: ${commit}`);
+    const [commit, firstParent] = line.split(' ');
+    // Attribute a merge's net effect to the merge, not to each side commit.
     const paths = git(
       'diff-tree',
       '--root',
@@ -407,6 +407,7 @@ function collectChanges(target: Release, base?: Release): Change[] {
       '-z',
       '--no-renames',
       '--name-only',
+      ...(firstParent ? [firstParent] : []),
       commit,
       '--',
       root,
