@@ -5,19 +5,22 @@ import type { ServerExitStatus } from '../../src/ipc/spawn-port.ts';
 const observed = { code: 4, signal: null, observed: true };
 const unobserved = { code: null, signal: null, observed: false };
 
-test('an exit source publishes once, replays synchronously and waits for drain', async () => {
+test('one exit owner publishes once and waits for drain', async () => {
   const exit = createServerExit();
   const { observation } = exit;
   const reports: ServerExitStatus[] = [];
   expect(() => exit.finish()).toThrow(/before recording/);
   expect(observation.lastExit()).toBeUndefined();
-  observation.onExitRecorded(() => {
-    throw new Error('observer failed');
-  });
-  observation.onExitRecorded((): unknown =>
-    Promise.reject(new Error('async observer failed')),
+  let reentered: boolean | undefined;
+  const owner = (status: ServerExitStatus) => {
+    reports.push(status);
+    reentered = observation.onExitRecorded(() => {});
+  };
+  expect(observation.onExitRecorded(owner)).toBe(true);
+  expect(observation.onExitRecorded(owner)).toBe(false);
+  expect(observation.onExitRecorded(() => reports.push(unobserved))).toBe(
+    false,
   );
-  observation.onExitRecorded((status) => reports.push(status));
   let settled = false;
   void observation.exited.then(() => {
     settled = true;
@@ -29,13 +32,42 @@ test('an exit source publishes once, replays synchronously and waits for drain',
   expect(Object.isFrozen(observation.lastExit())).toBe(true);
   expect(observation.lastExit()).toEqual(observed);
   expect(exit.record(unobserved)).toBe(false);
+  expect(reentered).toBe(false);
+  expect(observation.onExitRecorded(owner)).toBe(false);
   expect(reports).toEqual([observed]);
-  observation.onExitRecorded((late) => reports.push(late));
-  expect(reports).toEqual([observed, observed]);
   await Promise.resolve();
   expect(settled).toBe(false);
   exit.finish();
   expect(await observation.exited).toEqual(observed);
+  expect(observation.onExitRecorded(owner)).toBe(false);
+});
+
+test('only the first owner can claim a pre-recorded exit, even during synchronous replay', async () => {
+  const exit = createServerExit();
+  exit.record(observed);
+  const reports: ServerExitStatus[] = [];
+  let reentered: boolean | undefined;
+  expect(
+    exit.observation.onExitRecorded((status) => {
+      reports.push(status);
+      reentered = exit.observation.onExitRecorded((late) => reports.push(late));
+      throw new Error('owner failed');
+    }),
+  ).toBe(true);
+  expect(reentered).toBe(false);
+  expect(reports).toEqual([observed]);
+  exit.finish();
+  expect(await exit.observation.exited).toEqual(observed);
+});
+
+test('a rejected owner callback cannot interrupt exit settlement', async () => {
+  const exit = createServerExit();
+  exit.observation.onExitRecorded((): unknown =>
+    Promise.reject(new Error('async owner failed')),
+  );
+  expect(exit.record(observed)).toBe(true);
+  exit.finish();
+  expect(await exit.observation.exited).toEqual(observed);
 });
 
 test('a reentrant record cannot overwrite the published exit or lift the writer barrier', async () => {

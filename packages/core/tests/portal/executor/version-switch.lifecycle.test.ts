@@ -179,10 +179,103 @@ describe('failed switch lifecycle ownership', () => {
     );
   }
 
+  for (const maxReplays of [0, undefined]) {
+    for (const order of [
+      'record then close',
+      'close then record',
+      'exit then close',
+    ]) {
+      test.each(['before', 'after'])(
+        `exit observer %s attach cannot deliver or switch (${order}, replays=${maxReplays ?? 'default'})`,
+        async (when) => {
+          const before = when === 'before';
+          const spawn = vi.fn(() => h.makeServer());
+          let observed: boolean | undefined;
+          let ready: boolean | undefined;
+          let queued: ReturnType<IpcExecutor['execute']> | undefined;
+          let rejected: Promise<Error> | undefined;
+          const probe = () => {
+            observed = old.handle.lastExit()?.observed;
+            ready = h.executor.health().ready;
+            queued = h.executor.execute(request({ requestId: 'probe' }));
+            rejected = rejectionOf(h.executor.switchTo({ spawn }));
+          };
+          const observer = vi.fn(probe);
+          let registered: boolean | undefined;
+          const h: Harness = lifecycleHarness(
+            (handle) => {
+              if (before) registered = handle.onExitRecorded(observer);
+            },
+            {
+              killExits: false,
+              closeChannelOnExit: order === 'record then close',
+              stderrDrainMs: DRAIN_MS,
+              // A rejected observer cannot run. Re-enter instead at the first
+              // adapter callback after the owner returns, before close/drain.
+              afterExitRecord: before ? undefined : probe,
+            },
+            maxReplays,
+          );
+          const start = h.executor.start(h.receive);
+          const old = serverAt(h, 0);
+          if (!before) {
+            await start;
+            registered = old.handle.onExitRecorded(observer);
+            expect(
+              await rejectionOf(h.executor.switchTo(factoryFailure)),
+            ).toMatchObject({
+              details: { previousServing: true },
+            });
+            expect(h.executor.health().ready).toBe(true);
+          }
+          if (order === 'close then record') {
+            old.closeChannel();
+            await advanceTimersByTime(1);
+            expect(h.servers).toHaveLength(1);
+          }
+          using send = vi.spyOn(old.handle.channel, 'send');
+          old.crash();
+          expect(observed).toBe(true);
+          expect(ready).toBe(false);
+          expect(observer).toHaveBeenCalledTimes(before ? 1 : 0);
+          expect(registered).toBe(before);
+          if (before) {
+            expect(messagesTo(old)).toEqual([]);
+            expect(old.killCount).toBe(1);
+          }
+          expect(requestIds(old)).toEqual([]);
+          expect(spawn).not.toHaveBeenCalled();
+          expect((await rejected)?.message).toMatch(/cannot switch/);
+          await advanceTimersByTime(DRAIN_MS - 1);
+          expect(h.servers).toHaveLength(1);
+          await advanceTimersByTime(1);
+          await advanceTimersByTime(1);
+          await start;
+          if (order === 'exit then close') old.closeChannel();
+          expect(h.servers).toHaveLength(2);
+          const recovered = serverAt(h, 1);
+          expect(h.executor.health().ready).toBe(true);
+          expect(send).not.toHaveBeenCalled();
+          expect(requestIds(old)).toEqual([]);
+          expect(requestMessages(recovered)).toMatchObject([
+            { requestId: 'probe', replayCount: 0 },
+          ]);
+          recovered.send(successMessage('probe', 1, 'new'));
+          expect(await queued).toEqual({ ok: true, result: 'new' });
+          await h.executor.close();
+        },
+      );
+    }
+  }
+
+  const channelModes = [
+    ['true', true],
+    ['false', false],
+  ] as const;
   for (const readNumber of [1, 2]) {
-    test.each([true, false])(
+    test.each(channelModes)(
       `lastExit close takes over on read ${readNumber} (closeChannelOnExit=%s)`,
-      async (closeChannelOnExit) => {
+      async (_, closeChannelOnExit) => {
         const h = lifecycleHarness(
           (handle) => {
             if (readNumber === 2)
@@ -523,9 +616,12 @@ describe('failed switch lifecycle ownership', () => {
     },
   );
 
-  test.each([0, undefined])(
+  test.each([
+    ['0', 0],
+    ['default', undefined],
+  ] as const)(
     'close takes over a pending forwarded exit after a diagnostic fault (replays=%s)',
-    async (maxReplays) => {
+    async (_, maxReplays) => {
       const release = Promise.withResolvers<void>();
       const h = lifecycleHarness(
         (handle) => {
@@ -560,9 +656,9 @@ describe('failed switch lifecycle ownership', () => {
     },
   );
 
-  test.each([true, false])(
+  test.each(channelModes)(
     'an unobserved exit notification revokes service before drain (closeChannelOnExit=%s)',
-    async (closeChannelOnExit) => {
+    async (_, closeChannelOnExit) => {
       const h = lifecycleHarness(
         () => {},
         {
@@ -592,34 +688,45 @@ describe('failed switch lifecycle ownership', () => {
     },
   );
 
-  test('an invalid staged subscription cannot handshake or retire the serving writer', async () => {
-    const h = harness({ readyOnActivate: true });
-    await h.executor.start(h.receive);
-    const old = serverAt(h, 0);
-    const failure = rejectionOf(
-      h.executor.switchTo({
-        spawn() {
-          const staged = h.makeServer();
-          Reflect.deleteProperty(staged, 'onExitRecorded');
-          return staged;
+  test.each(['missing', 'already claimed'])(
+    'an invalid staged subscription (%s) cannot handshake or retire the serving writer',
+    async (fault) => {
+      const h = harness({ readyOnActivate: true });
+      await h.executor.start(h.receive);
+      const old = serverAt(h, 0);
+      const failure = rejectionOf(
+        h.executor.switchTo({
+          spawn() {
+            const staged = h.makeServer();
+            if (fault === 'missing')
+              Reflect.deleteProperty(staged, 'onExitRecorded');
+            else staged.onExitRecorded(() => {});
+            return staged;
+          },
+        }),
+      );
+      const queued = h.executor.execute(request());
+      const staged = serverAt(h, 1);
+      // Rejection must trigger a kill without waiting for the exit it causes.
+      expect(staged.killCount).toBe(1);
+      expect(await failure).toMatchObject({
+        details: {
+          stage: 'preparing',
+          previousServing: true,
+          rolledBack: false,
         },
-      }),
-    );
-    const queued = h.executor.execute(request());
-    expect(await failure).toMatchObject({
-      details: { stage: 'preparing', previousServing: true, rolledBack: false },
-    });
-    const staged = serverAt(h, 1);
-    expect(messagesTo(staged)).toEqual([]);
-    expect(staged.killCount).toBe(1);
-    expect(messagesTo(old)).not.toContain('shutdown');
-    expect(requestMessages(old)).toMatchObject([
-      { requestId: 'req-1', replayCount: 0 },
-    ]);
-    old.send(successMessage('req-1', 1, 'old'));
-    expect(await queued).toEqual({ ok: true, result: 'old' });
-    await h.executor.close();
-  });
+      });
+      expect(messagesTo(staged)).toEqual([]);
+      expect(staged.killCount).toBe(1);
+      expect(messagesTo(old)).not.toContain('shutdown');
+      expect(requestMessages(old)).toMatchObject([
+        { requestId: 'req-1', replayCount: 0 },
+      ]);
+      old.send(successMessage('req-1', 1, 'old'));
+      expect(await queued).toEqual({ ok: true, result: 'old' });
+      await h.executor.close();
+    },
+  );
 
   test('a send throwing during resumed delivery stops the flush and preserves later first attempts', async () => {
     const h = harness({ readyOnActivate: true });

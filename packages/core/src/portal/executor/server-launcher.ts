@@ -158,8 +158,10 @@ export class ServerLifecycle {
         this.record = snapshotExit(status) ?? UNOBSERVED_EXIT;
         this.report(this.record);
       });
+      // A prior claimant can re-enter before us. Never handshake without
+      // exclusive ownership, even if the adapter has no exit to report yet.
       this.subscribed = registered === true;
-      if (!this.subscribed) {
+      if (typeof registered !== 'boolean') {
         // Consume a broken async registration without waiting for it.
         void Promise.resolve(registered).catch(() => undefined);
       }

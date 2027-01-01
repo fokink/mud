@@ -28,6 +28,8 @@ export interface FakeServerOptions {
    * channel close wins the race against the promise continuation.
    */
   closeChannelOnExit?: boolean;
+  /** Adapter side effect immediately after record, before close or drain. */
+  afterExitRecord?: () => void;
   /** Ignore `hello`: models a spawn that never reaches `prepared`. */
   silentOnHello?: boolean;
   /** Answer `activate` with `ready` (after `prepared`). Default false. */
@@ -75,6 +77,7 @@ export class FakeServerProcess {
   private readonly crashOnActivate: boolean;
   private readonly killExits: boolean;
   private readonly closeChannelOnExit: boolean;
+  private readonly afterExitRecord?: () => void;
   private readonly silentOnHello: boolean;
   private readonly readyOnActivate: boolean;
   private readonly pid: number;
@@ -97,6 +100,7 @@ export class FakeServerProcess {
     this.crashOnActivate = options.crashOnActivate ?? false;
     this.killExits = options.killExits ?? true;
     this.closeChannelOnExit = options.closeChannelOnExit ?? false;
+    this.afterExitRecord = options.afterExitRecord;
     this.silentOnHello = options.silentOnHello ?? false;
     this.readyOnActivate = options.readyOnActivate ?? false;
     this.pid = options.pid ?? 4242;
@@ -227,6 +231,7 @@ export class FakeServerProcess {
 
   private recordExit(status: ServerExitStatus): void {
     if (!this.exit.record(status)) return;
+    this.afterExitRecord?.();
     this.mark('exit');
     if (this.closeChannelOnExit) {
       // Mirrors `spawnBunServer`: `markClosed` runs before `exit.finish`, so

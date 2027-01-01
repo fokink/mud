@@ -202,8 +202,10 @@ describe('spawnBunServer', () => {
       });
       expect(server.lastExit()).toEqual(exit);
       expect(records).toEqual([exit]);
-      server.onExitRecorded((status) => records.push(status));
-      expect(records).toEqual([exit, exit]);
+      expect(server.onExitRecorded((status) => records.push(status))).toBe(
+        false,
+      );
+      expect(records).toEqual([exit]);
       expect(closes).toEqual([DISCONNECT_REASON]);
 
       // The failed log does not turn killing an already ended process into a

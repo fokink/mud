@@ -65,14 +65,17 @@ export interface SpawnedServer {
    */
   exited: Promise<ServerExitStatus>;
   /**
-   * Register synchronously, replay any existing record and return true.
-   * Notify once when recording the exit (including an unobservable one),
-   * before any exit-driven channel close, stderr drain or `exited` settlement.
-   * Independent disconnects may come first. A record revokes service, not
-   * the writer gate. Missing, throwing or asynchronous registration fails
-   * before hello. See createServerExit.
+   * Exclusive Portal owner, not a multicast event. The first registration
+   * synchronously replays any existing record and returns true. Reject all
+   * later claims with false, even during replay or after `exited`. Wrappers
+   * must forward this method untouched; observe `exited` for diagnostics.
+   *
+   * Notify the owner synchronously once, including for an unobservable exit,
+   * before any other exit observer, exit-driven close, drain or settlement.
+   * Independent disconnects may come first. A record revokes service, not the
+   * writer gate. Portal rejects an unavailable owner slot before hello.
    */
-  onExitRecorded(notify: (status: ServerExitStatus) => void): true;
+  onExitRecorded(notify: (status: ServerExitStatus) => void): boolean;
   /**
    * Pure, non-throwing log snapshot. `undefined` means no record yet. Neither
    * the presence nor the absence of a diagnostic proves the process is safe
@@ -100,20 +103,22 @@ export interface SpawnedServer {
  */
 export function createServerExit() {
   const exit = Promise.withResolvers<ServerExitStatus>();
-  const listeners = new Set<(status: ServerExitStatus) => void>();
+  // Release the callback after notification, but never reopen its slot.
+  let claimed = false;
+  let owner: ((status: ServerExitStatus) => void) | undefined;
   let recorded: ServerExitStatus | undefined;
 
-  function notify(
-    listener: (status: ServerExitStatus) => void,
-    status: ServerExitStatus,
-  ): void {
+  function notify(status: ServerExitStatus): void {
+    const listener = owner;
+    if (!listener) return;
+    owner = undefined;
     try {
       const result: unknown = listener(status);
       // A listener typed void can still be async. Never wait for it.
       if (result !== undefined)
         void Promise.resolve(result).catch(() => undefined);
     } catch {
-      // An observer cannot suppress other listeners or leave `exited` pending.
+      // A failed callback must not interrupt drain or leave `exited` pending.
     }
   }
 
@@ -124,8 +129,10 @@ export function createServerExit() {
     exited: exit.promise,
     lastExit: () => recorded,
     onExitRecorded(listener) {
-      if (recorded) notify(listener, recorded);
-      else listeners.add(listener);
+      if (claimed) return false;
+      claimed = true;
+      owner = listener;
+      if (recorded) notify(recorded);
       return true;
     },
   };
@@ -136,9 +143,10 @@ export function createServerExit() {
       const status = snapshotExit(info) ?? UNOBSERVED_EXIT;
       // The caller's status getters may have published an earlier record.
       if (recorded) return false;
+      // No external code may run between publishing the snapshot and entering
+      // the sole owner. A pre-claimed handle can never pass Portal's handshake.
       recorded = status;
-      for (const listener of listeners) notify(listener, recorded);
-      listeners.clear();
+      notify(status);
       return true;
     },
     finish(): void {
