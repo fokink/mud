@@ -148,6 +148,14 @@ export class SendQueue {
     if (this.unsettledBytes + size > this.maxQueuedBytes) {
       return this.overflow('maxQueuedBytes', size);
     }
+    // Another worker can grow a length-tracking view after measurement. Pin
+    // the checked range for both the immediate write and the queued copy.
+    if (typeof payload !== 'string') {
+      const { buffer } = payload;
+      if ('growable' in buffer && buffer.growable) {
+        payload = new Uint8Array(buffer, payload.byteOffset, size);
+      }
+    }
     // With nothing queued and no flush in progress, this frame is the only
     // work a flush pass would have: write it here and settle it in place. The
     // entry/promise machinery below only exists to settle later.

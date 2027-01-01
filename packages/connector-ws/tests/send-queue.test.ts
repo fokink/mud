@@ -11,7 +11,7 @@ import { Buffer } from 'node:buffer';
 
 import { advanceTimersByTime } from '@fokink/mud-test-support';
 
-import { SendQueue } from '../src/send-queue.ts';
+import { payloadBytes, SendQueue } from '../src/send-queue.ts';
 import type {
   SendQueueLimits,
   SendQueueOverflow,
@@ -172,6 +172,37 @@ describe('SendQueue', () => {
     ]);
     expect(queue.queuedBytes).toBe(0);
   });
+
+  test.each([true, false])(
+    'writes only the measured range of a growing shared view (queued: %p)',
+    async (queued) => {
+      const { sink, written } = fakeSink([queued ? -1 : 1]);
+      const queue = new SendQueue(
+        'c1',
+        1000,
+        limits({ maxQueuedBytes: 2 }),
+        sink,
+      );
+      const head = queue.send('a');
+      const buffer = new SharedArrayBuffer(2, { maxByteLength: 3 });
+      const payload = new Uint8Array(buffer, 1);
+      payload[0] = 7;
+      const bytes = payloadBytes(payload);
+      // Pin a worker's grow between the transport's size check and queue.send.
+      buffer.grow(3);
+      payload[1] = 8;
+      const sent = queue.send(payload, bytes);
+      if (queued) {
+        expect(queue.queuedBytes).toBe(2);
+        payload[0] = 9;
+      }
+
+      queue.drain();
+      await Promise.all([head, sent]);
+      expect(written).toEqual(['a', new Uint8Array([7])]);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
 
   test('keeps FIFO order across a blocked window', async () => {
     const { sink, written } = fakeSink([-1, 1, 1, 1, 1]);

@@ -80,7 +80,9 @@ try {
 
 `start(handlers)` 成功后从 `transport.port` 取得监听端口，启动前和停止后为 `undefined`。绑定失败可重试，也可重复调用 `stop()` 清理，不影响重试。首次启动前调用 `stop()` 仍会被拒绝；成功启动并停止后不可重启。`transport.sendTimeoutMs` 返回实际配置。`stop()` 关闭监听和现有连接，使未结算的写入失败，等待在途回调结束，不为停服触发 `onDisconnect`。
 
-请在回调外执行 `await transport.stop()`。`stop()` 要等待所有在途回调；在 `onConnect`、`onMessage` 或 `onDisconnect` 内等待或直接返回它会形成循环等待。传输检测到在尚未结束的回调及其异步上下文中调用自身 `stop()` 时，会立即拒绝该调用，不启动停服。未捕获的拒绝按回调失败处理。若需由回调触发停服，请通知外部调用方并让回调返回。
+请在回调外执行 `await transport.stop()`。`stop()` 要等待所有在途回调；在 `onConnect`、`onMessage` 或 `onDisconnect` 内等待或直接返回它会形成循环等待。传输检测到在尚未结束的回调及其异步上下文中调用自身 `stop()` 时，会立即拒绝该调用，不启动停服。若需由回调触发停服，请通知外部调用方并让回调返回。
+
+如果 `await transport.stop()` 或 `return transport.stop()` 使拒绝传出回调，传输会按回调失败处理。`void transport.stop()` 只丢弃 Promise，不处理拒绝；传输不会将其记为回调失败，运行时可能触发 `unhandledRejection`。
 
 `connection.close(reason)` 仅接受 `connection-limit`、`event-backlog`、`refusal-backlog`，断开回调原样上报，不向客户端写入原因行。其他断开原因包括 `peer closed`、`idle timeout`、`message too large`、`send queue full`、`send timeout`、`handler failed` 和 `socket error`。
 
