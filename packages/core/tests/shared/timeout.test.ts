@@ -68,6 +68,67 @@ describe('settleWithin', () => {
     expect(result).toEqual({ status: 'rejected', error: failure });
   });
 
+  test('a throwing then getter reports the original failure and leaves no timer', async () => {
+    vi.useFakeTimers();
+    try {
+      const failure = new Error('cannot observe the send');
+      const pending = Promise.withResolvers<void>().promise;
+      // oxlint-disable-next-line unicorn/no-thenable -- model a synchronous failure while subscribing
+      Reflect.defineProperty(pending, 'then', {
+        get() {
+          throw failure;
+        },
+      });
+      const result = await settleWithin(pending, 1000);
+      expect(result).toEqual({ status: 'rejected', error: failure });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('does not call onSettled at timeout, then calls it for a late settlement', async () => {
+    vi.useFakeTimers();
+    try {
+      let settled = 0;
+      const late = Promise.withResolvers<void>();
+      const pending = settleWithin(late.promise, 10, () => {
+        settled += 1;
+      });
+
+      vi.advanceTimersByTime(10);
+      expect(await pending).toEqual({ status: 'timeout' });
+      expect(settled).toBe(0);
+
+      late.resolve();
+      await nextTurn();
+      expect(settled).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('keeps a settlement between timeout and recovery observable', async () => {
+    vi.useFakeTimers();
+    try {
+      let settled = 0;
+      const late = Promise.withResolvers<void>();
+      const pending = settleWithin(late.promise, 10, () => {
+        settled += 1;
+      });
+
+      // The timer has already won, but the original write settles before the
+      // caller's timeout continuation gets a chance to start recovery.
+      vi.advanceTimersByTime(10);
+      late.resolve();
+      expect(await pending).toEqual({ status: 'timeout' });
+      await nextTurn();
+      expect(settled).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('reports a timeout when the promise outlives the budget', async () => {
     vi.useFakeTimers();
     try {

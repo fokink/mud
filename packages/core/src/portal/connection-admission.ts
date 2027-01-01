@@ -427,14 +427,10 @@ async function writeRefusal(
     writes.inFlight -= 1;
   };
   const sending = reply(host, connection, response, logger, undefined, release);
-  const unfinished = sending === undefined ? undefined : await sending;
-  // The caller is done, not the transport. Even a close request or disconnect
-  // report does not guarantee that this send cannot still write. The direct
-  // reply already registered `release` on the raw send, so retain the counter
-  // until that outcome without holding up shutdown.
-  if (unfinished === undefined) {
-    release();
-  }
+  // Only a synchronous reply has no settlement observer. For every pending
+  // send that observer owns the slot, even after the diagnostic wait times out.
+  if (sending === undefined) release();
+  else await sending;
 }
 
 /**

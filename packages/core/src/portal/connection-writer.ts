@@ -158,7 +158,14 @@ export class ConnectionWriter {
     Exclude<BoundedSendResult, { status: 'timeout' }> | UnfinishedWrite
   > {
     if (this.unfinished !== undefined) {
-      throw new Error('a previous write has not settled');
+      // A late raw send can resolve the fence before its cleanup reaction runs.
+      // Reuse that synchronous state transition, but never let the old cleanup
+      // erase a successor fence installed below.
+      if (Bun.peek.status(this.unfinished.settled) === 'fulfilled') {
+        this.unfinished = undefined;
+      } else {
+        throw new Error('a previous write has not settled');
+      }
     }
     const pending = connection.send(frame);
     if (sendStatus(pending) === 'fulfilled') {
@@ -173,13 +180,15 @@ export class ConnectionWriter {
     const recovery = Promise.withResolvers<void>();
     const timer = setTimeout(recovery.resolve, timeoutMs);
     timer.unref();
-    const release = (): void => {
+    const unfinished = { ...written, grace: recovery.promise };
+    void written.settled.then(() => {
       clearTimeout(timer);
-      this.unfinished = undefined;
-    };
-    const settled = pending.then(release, release);
-    void settled.then(recovery.resolve);
-    this.unfinished = { status: 'timeout', settled, grace: recovery.promise };
+      if (this.unfinished === unfinished) {
+        this.unfinished = undefined;
+      }
+      return recovery.resolve();
+    });
+    this.unfinished = unfinished;
     return this.unfinished;
   }
 

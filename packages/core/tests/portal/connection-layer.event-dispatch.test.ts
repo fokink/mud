@@ -343,6 +343,78 @@ describe('ConnectionLayer event dispatch under load', () => {
     ).toEqual(['e:0', 'e:1', 'e:2']);
   });
 
+  test('a timed-out event keeps its charge without reading then again', async () => {
+    const h = sessionHarness({ eventSendTimeoutMs: 10 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const gate = Promise.withResolvers<void>();
+    const then = gate.promise.then.bind(gate.promise);
+    let reads = 0;
+    // oxlint-disable-next-line unicorn/no-thenable -- expose a second subscription to the original send
+    Reflect.defineProperty(gate.promise, 'then', {
+      get() {
+        if (++reads > 1) throw new Error('then read twice');
+        return then;
+      },
+    });
+    connection.send = () => gate.promise;
+    h.deliver(roomEvent('e:0'));
+    await nextTurn();
+    vi.advanceTimersByTime(10);
+    await nextTurn();
+    expect(reads).toBe(1);
+    expect(h.layer.health().eventBacklog.frames).toBe(1);
+    expect(sendFailures(h.logs())).toMatchObject([
+      { reason: 'the transport did not settle the write within 10ms' },
+    ]);
+
+    gate.reject(new Error('late failure'));
+    await nextTurn();
+    expect(reads).toBe(1);
+    expect(sendFailures(h.logs())).toHaveLength(1);
+    expect(h.layer.health().eventBacklog).toEqual(EMPTY_BACKLOG);
+    await h.layer.stop();
+  });
+
+  test.each([
+    { outcome: 'success', sameStack: true },
+    { outcome: 'success', sameStack: false },
+    { outcome: 'failure', sameStack: true },
+    { outcome: 'failure', sameStack: false },
+  ] as const)(
+    'a late $outcome after recovery $sameStack lets the next frame through',
+    async ({ outcome, sameStack }) => {
+      const h = sessionHarness({ eventSendTimeoutMs: 10 });
+      await h.layer.start();
+      h.transport.connect('c1');
+      const held = h.transport.holdSends('c1');
+      h.deliver(roomEvent('e:0'));
+      await held.entered;
+
+      // Let the original bound and the separate recovery window both expire,
+      // leaving the writer idle while the transport still owns e:0's promise.
+      vi.advanceTimersByTime(10);
+      await nextTurn();
+      vi.advanceTimersByTime(10);
+      await nextTurn();
+      expect(sendFailures(h.logs())).toHaveLength(1);
+
+      if (outcome === 'failure') held.fail(new Error('late socket death'));
+      else held.release();
+      if (!sameStack) await nextTurn();
+      h.deliver(roomEvent('e:1'));
+      await nextTurn();
+
+      // A successor is written once, even when it is queued in the same stack
+      // that settles the old transport promise.
+      expect(
+        eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
+      ).toEqual(['e:0', 'e:1']);
+      expect(sendFailures(h.logs())).toHaveLength(1);
+      await h.layer.stop();
+    },
+  );
+
   test('a late send settle after the verdict is consumed, not reported twice', async () => {
     const h = sessionHarness({ eventSendTimeoutMs: 20 });
     await h.layer.start();
