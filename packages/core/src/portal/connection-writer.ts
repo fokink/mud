@@ -11,27 +11,63 @@ import type {
   UnfinishedWrite,
 } from './event-write.ts';
 
-const nativePromiseThenSource = Function.prototype.toString.call(
-  Object.getOwnPropertyDescriptor(Promise.prototype, 'then')!.value,
-);
+// Never use whatever was installed at import time as the native reference.
+// Reject unknown Bun representations, accessors and proxies without calling them.
+function looksBuiltin(value: unknown, name: 'Promise' | 'then'): boolean {
+  return (
+    typeof value === 'function' &&
+    !isProxy(value) &&
+    Object.getOwnPropertyDescriptor(value, 'name')?.value === name &&
+    Function.prototype.toString.call(value) ===
+      `function ${name}() { [native code] }`
+  );
+}
 
-/**
- * Identifies a realm's intrinsic Promise.prototype without reading `then`.
- * The prototype itself is realm-local, but the intrinsic function source is
- * stable across realms. An own accessor or user function remains custom.
- */
-function isNativePromisePrototype(value: object): boolean {
+// Only the realm's Promise.prototype may supply `then`. An instance or a
+// subclass can shadow it even with a native-looking, renamed bound function.
+function isPromisePrototype(owner: object): boolean {
+  if (owner === Promise.prototype) return true;
+  const ctor: unknown = Object.getOwnPropertyDescriptor(
+    owner,
+    'constructor',
+  )?.value;
+  return (
+    looksBuiltin(ctor, 'Promise') &&
+    Object.getOwnPropertyDescriptor(ctor, 'prototype')?.value === owner
+  );
+}
+
+// Bun prints the same native source for `then` and `then.bind(other)`, and
+// even a bound function can be renamed. A genuine then creates its result
+// from the receiver's species; a bound one ignores our private receiver.
+// Probe only native candidates on Promise.prototype, once per function.
+const checkedThen = new WeakMap<object, boolean>();
+
+function usesPromiseReceiver(then: unknown): boolean {
+  if (typeof then !== 'function') return false;
+  const known = checkedThen.get(then);
+  if (known !== undefined) return known;
+  if (!looksBuiltin(then, 'then')) return false;
+
+  // Stay conservative on re-entry. An unsettled probe schedules no reactions
+  // and neither it nor its child escapes the check.
+  checkedThen.set(then, false);
   try {
-    const descriptor = Object.getOwnPropertyDescriptor(value, 'then');
-    return (
-      descriptor !== undefined &&
-      'value' in descriptor &&
-      typeof descriptor.value === 'function' &&
-      Function.prototype.toString.call(descriptor.value) ===
-        nativePromiseThenSource
-    );
+    class Probe extends Promise<void> {}
+    const receiver = new Probe(() => undefined);
+    const result: unknown = Reflect.apply(then, receiver, [
+      undefined,
+      () => undefined,
+    ]);
+    if (
+      !isPromise(result) ||
+      Reflect.getPrototypeOf(result) !== Probe.prototype
+    ) {
+      return false;
+    }
+    checkedThen.set(then, true);
+    return true;
   } catch {
-    // A revoked proxy is not an intrinsic Promise prototype.
     return false;
   }
 }
@@ -45,13 +81,15 @@ export function sendStatus(
   const status = Bun.peek.status(pending);
   if (status === 'pending') return status;
   // Don't read a custom `then` getter before the bound observes the send.
-  let current: object | null = pending;
+  if (Object.hasOwn(pending, 'then')) return 'pending';
+  let current = Reflect.getPrototypeOf(pending);
   while (current !== null) {
-    if (isProxy(current)) {
-      return 'pending';
-    }
-    if (Object.hasOwn(current, 'then')) {
-      return isNativePromisePrototype(current) ? status : 'pending';
+    if (isProxy(current)) return 'pending';
+    const then = Object.getOwnPropertyDescriptor(current, 'then');
+    if (then !== undefined) {
+      return isPromisePrototype(current) && usesPromiseReceiver(then.value)
+        ? status
+        : 'pending';
     }
     current = Reflect.getPrototypeOf(current);
   }
