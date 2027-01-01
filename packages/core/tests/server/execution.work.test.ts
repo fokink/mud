@@ -346,6 +346,34 @@ describe('Server internal work', () => {
     expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
   });
 
+  test('a signal getter that starts throwing after setup fails work without waiting for timeout', async () => {
+    await withFakeTimers(async () => {
+      const { execution } = harness({ maxPendingWork: 1 });
+      const { signal } = new AbortController();
+      let reads = 0;
+      Object.defineProperty(signal, 'aborted', {
+        get() {
+          reads += 1;
+          if (reads === 1) return false;
+          throw new Error('signal unavailable');
+        },
+      });
+      const work = execution.runWork('clock', () => undefined, { signal });
+      // Let Bun report unhandled rejections without advancing the deadline.
+      await nextTurn();
+      expect(Bun.peek.status(work)).toBe('fulfilled');
+      expect(await work).toEqual({
+        workId: expect.any(String),
+        ok: false,
+        code: 'WORK_FAILED',
+        reason: 'signal unavailable',
+      });
+      expect(reads).toBe(2);
+      expect(execution.pending.pendingWork).toBe(0);
+      expect((await execution.runWork('clock', () => undefined)).ok).toBe(true);
+    });
+  });
+
   test('a stopped abort event cannot hide cancellation before commit', async () => {
     const cancel = new AbortController();
     cancel.signal.addEventListener('abort', (event) =>
