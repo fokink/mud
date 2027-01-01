@@ -108,10 +108,13 @@ describe('process exit observation', () => {
   test.each([
     ['proc', 'readable /proc'],
     ['proc after startup', 'readable /proc'],
+    ['environ read', 'readable /proc and /proc/<pid>/environ'],
+    ['environ read after startup', 'readable /proc and /proc/<pid>/environ'],
+    ['environ EOF', 'readable /proc and /proc/<pid>/environ'],
     ['libc', 'libc.so.6'],
     ['kernel', 'pidfd_open'],
   ])(
-    'missing %s support cannot confirm an empty PID set',
+    'reports %s failure instead of confirming an empty PID set',
     (fault, expected) => {
       // Keep faults in built-in modules isolated from real process cleanup.
       const probe = Bun.spawnSync({
@@ -124,16 +127,39 @@ describe('process exit observation', () => {
             import fs from 'node:fs';
             import * as ffi from 'bun:ffi';
             const fault = process.argv[1];
+            const afterStartup = fault.endsWith('after startup');
             let started = false;
+            let environFd;
             if (fault.startsWith('proc')) {
               const list = fs.readdirSync;
               mock.module('node:fs', () => ({
                 ...fs,
                 readdirSync(path, ...args) {
-                  if (path === '/proc' && (fault === 'proc' || started)) {
+                  if (path === '/proc' && (!afterStartup || started)) {
                     throw new Error('injected');
                   }
                   return list(path, ...args);
+                },
+              }));
+            } else if (fault.startsWith('environ')) {
+              const { openSync, readSync, closeSync } = fs;
+              mock.module('node:fs', () => ({
+                ...fs,
+                openSync(path, ...args) {
+                  const fd = openSync(path, ...args);
+                  if (path === '/proc/self/environ') environFd = fd;
+                  return fd;
+                },
+                readSync(fd, ...args) {
+                  if (fd === environFd && (!afterStartup || started)) {
+                    if (fault === 'environ EOF') return 0;
+                    throw Object.assign(new Error('injected'), { code: 'EIO' });
+                  }
+                  return readSync(fd, ...args);
+                },
+                closeSync(fd) {
+                  closeSync(fd);
+                  if (fd === environFd) environFd = undefined;
                 },
               }));
             } else {
@@ -150,6 +176,8 @@ describe('process exit observation', () => {
               started = true;
               await waitForProcessExits([], 100, 'test exit');
             } catch (error) {
+              if (started !== afterStartup) throw error;
+              if (environFd !== undefined) throw new Error('unclosed environ fd');
               console.log(error.message);
             }
           `,

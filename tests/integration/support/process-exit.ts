@@ -1,5 +1,5 @@
 import { dlopen, ptr } from 'bun:ffi';
-import { closeSync, openSync, readdirSync } from 'node:fs';
+import { closeSync, openSync, readdirSync, readSync } from 'node:fs';
 
 import { isProcessAlive } from '@fokink/mud-test-support';
 
@@ -12,7 +12,15 @@ function requireProc(): void {
     if (!readdirSync('/proc').includes(String(process.pid))) {
       throw new Error('current process is missing from /proc');
     }
-    closeSync(openSync('/proc/self/environ', 'r'));
+    // Opening procfs can succeed even when reading process tags fails.
+    const fd = openSync('/proc/self/environ', 'r');
+    try {
+      if (readSync(fd, new Uint8Array(1)) !== 1) {
+        throw new Error('empty /proc/self/environ');
+      }
+    } finally {
+      closeSync(fd);
+    }
   } catch (cause) {
     throw new Error(
       'process tracking requires readable /proc and /proc/<pid>/environ',
