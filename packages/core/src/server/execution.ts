@@ -340,9 +340,9 @@ export class ServerExecution {
         );
       }
     };
-    const expired = (): boolean => {
+    const expired = (observed = signal): boolean => {
       // An earlier abort listener can re-enter the context before ours runs.
-      if (signal?.aborted) externalCancel();
+      if (observed?.aborted) interrupt(false, observed.reason);
       else if (performance.now() >= deadline) interrupt(true, 'timeout');
       return controller.signal.aborted;
     };
@@ -411,7 +411,9 @@ export class ServerExecution {
         }
       } catch (error) {
         if (controller.signal.aborted) return;
-        if (expired()) {
+        // The caller's signal getter may be what threw. Only consult our
+        // dependent signal and the deadline while settling the failure.
+        if (expired(cancellation)) {
           logger.debug(
             { reason: messageOf(error) },
             `transaction failed but the ${source} ended as a timeout or cancel`,
