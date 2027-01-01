@@ -218,7 +218,7 @@ export async function startPortal(
     command?: string[];
     exitTimeoutMs?: number;
     readyTimeoutMs?: number;
-    /** Observe consumed stdout, not just writes queued by the child. */
+    /** Observe consumed lines through listening. A throw fails startup, not the PID pump. */
     onStartupLine?: (line: string) => void;
     /** Keep the caller's disposer on every path, including a failed startup. */
     remove: () => void;
@@ -251,7 +251,9 @@ export async function startPortal(
   const stderrLines: string[] = [];
   const stderrPump = pumpLines(child.stderr, (line) => stderrLines.push(line));
   const listening = Promise.withResolvers<string>();
+  const failed = Promise.withResolvers<never>();
   let listeningSeen = false;
+  let observerFailed = false;
   // One reader owns stdout through shutdown: a timeout must not abandon a
   // pending read that could consume the final Server PID during SIGTERM.
   const stdoutPump = pumpLines(child.stdout, (line) => {
@@ -261,15 +263,21 @@ export async function startPortal(
       if (!serverPids.includes(parsed.pid)) serverPids.push(parsed.pid);
       serverReady.resolve();
     }
-    if (!listeningSeen) {
-      options.onStartupLine?.(line);
-      if (parsed?.kind === 'listening') {
-        listeningSeen = true;
-        listening.resolve(parsed.url);
+    if (listeningSeen) return;
+    if (!observerFailed) {
+      try {
+        options.onStartupLine?.(line);
+      } catch (error) {
+        // Fail startup, not the reader that cleanup needs for late PIDs.
+        observerFailed = true;
+        failed.reject(error);
       }
     }
+    if (parsed?.kind === 'listening') {
+      listeningSeen = true;
+      listening.resolve(parsed.url);
+    }
   });
-  const failed = Promise.withResolvers<never>();
   void stdoutPump.then(() => {
     const missing = listeningSeen ? 'a Server PID' : 'the listening line';
     return failed.reject(
