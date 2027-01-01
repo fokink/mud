@@ -11,8 +11,11 @@ import {
   flushUntil,
   harness,
   preparedMessage,
+  request,
+  requestIds,
   serverAt,
   started,
+  successMessage,
 } from '../../support/ipc-executor.ts';
 import { messagesTo } from '../../support/version-switch.ts';
 
@@ -101,6 +104,47 @@ describe('executor handshake and switch barriers', () => {
     await h.executor.switchTo({
       spawn: () => h.makeServer({ readyOnActivate: true }),
     });
+    await h.executor.close();
+  });
+
+  test('a spawn getter failure reads the message once and keeps serving after a timed-out retry', async () => {
+    const h = harness({ closeChannelOnExit: true, startTimeoutMs: 50 });
+    const old = await started(h);
+    let messageReads = 0;
+    const failure = Object.defineProperty(new Error(), 'message', {
+      get() {
+        messageReads += 1;
+        if (messageReads === 2) old.crash();
+        return 'factory unavailable';
+      },
+    });
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        get spawn(): never {
+          throw failure;
+        },
+      }),
+    );
+    // Retry before any scheduled crash recovery can run.
+    const retry = rejectionOf(
+      h.executor.switchTo({
+        spawn: () => h.makeServer({ silentOnHello: true }),
+      }),
+    );
+    await advanceTimersByTime(50);
+    const timeout = await retry;
+    expect(timeout.message).toMatch(/did not prepare/);
+    expect(timeout).toMatchObject({
+      details: { stage: 'preparing', previousServing: true },
+    });
+    expect(error.message).toContain('factory unavailable');
+    expect(messageReads).toBe(1);
+    expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+
+    const outcome = h.executor.execute(request({ requestId: 'after' }));
+    expect(requestIds(old)).toEqual(['after']);
+    old.send(successMessage('after', 1, 'still-old'));
+    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
     await h.executor.close();
   });
 

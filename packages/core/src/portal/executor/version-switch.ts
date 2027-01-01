@@ -1,6 +1,6 @@
 import type { SpawnedServer } from '../../ipc/spawn-port.ts';
 import { settleWithin } from '../../shared/timeout.ts';
-import { toError } from '../../shared/validation.ts';
+import { messageOf, toError } from '../../shared/validation.ts';
 import { closeChannelQuietly, killQuietly } from './server-launcher.ts';
 import type { ServerState } from './server-slot.ts';
 import { VersionSwitchRecovery } from './version-switch.recovery.ts';
@@ -93,7 +93,9 @@ export class VersionSwitch extends VersionSwitchRecovery {
     try {
       spawn = options.spawn;
     } catch (error) {
-      op.failure = toError(error);
+      // Snapshot while the switch owns the slot: logging after release must
+      // not re-enter a caller's message getter during recovery.
+      op.failure = new Error(messageOf(error));
     }
     if (op.abortError !== undefined || op.failure !== undefined) {
       void this.completeSwitch(op);
