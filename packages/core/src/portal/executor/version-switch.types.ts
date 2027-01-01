@@ -36,23 +36,11 @@ export interface SwitchOperation {
   /** The process being promoted; not the current Server until `ready`. */
   staged: ServerState | undefined;
   /** The Server being replaced; only retired after its exit is confirmed. */
-  previous: ServerState | undefined;
-  /** True once the previous process can no longer serve. */
-  previousGone: boolean;
-  /** True when the previous process died on its own before it was retired. */
-  previousLost: boolean;
-  /**
-   * Processes this switch killed or abandoned without observing their exit.
-   * They may still hold storage, so no restart may begin until each is
-   * confirmed gone — the same gate the crash path applies.
-   */
-  exitsPending: ServerState[];
+  readonly previous: ServerState;
   /** True once the replacement was promoted to the current Server. */
   promoted: boolean;
   /** True when the promoted replacement was lost before the switch settled. */
   promotedLost: boolean;
-  /** True once `activate` was sent, so the staged process may hold storage. */
-  activated: boolean;
   stagedLost: Error | undefined;
   readonly prepared: SwitchBarrier;
   readonly ready: SwitchBarrier;
@@ -86,12 +74,15 @@ export interface SwitchDeps {
   lose(server: ServerState, reason: string): void;
   /** Delivers the buffered requests to the current generation. */
   pump(announce?: () => void): void;
-  /** Wakes the `closed` wait a `close()` may be parked on, for that Server only. */
-  resolveClosed(server: ServerState): void;
   clearRestartTimer(): void;
   startStableTimer(): void;
   clearStableTimer(): void;
   adoptCeiling(declaredMaxDurationMs: number): void;
+  reportFallback(
+    server: ServerState,
+    phase: SwitchFailureStage,
+    reason: string,
+  ): void;
   /** Shares the crash path's bounded exit wait and late-exit recovery gate. */
   recoverAfterExits(): void;
 }

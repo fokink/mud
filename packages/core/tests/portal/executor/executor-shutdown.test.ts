@@ -1,11 +1,13 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test, vi } from 'bun:test';
 
 import type { IpcChannel } from '../../../src/ipc/channel.ts';
 import type { IpcMessage } from '../../../src/ipc/protocol.ts';
+import { createServerExit } from '../../../src/ipc/spawn-port.ts';
 import type { ServerExitStatus } from '../../../src/ipc/spawn-port.ts';
 import { createJsonLogger } from '../../../src/logging/json-logger.ts';
 import type { ShutdownHost } from '../../../src/portal/executor/executor-shutdown.ts';
 import { doClose } from '../../../src/portal/executor/executor-shutdown.ts';
+import { buildServer } from '../../../src/portal/executor/server-launcher.ts';
 import { ServerSlot } from '../../../src/portal/executor/server-slot.ts';
 import type { ServerState } from '../../../src/portal/executor/server-slot.ts';
 import type { SwitchOperation } from '../../../src/portal/executor/version-switch.ts';
@@ -29,30 +31,30 @@ function recordingChannel(sent: IpcMessage[]): IpcChannel {
   };
 }
 
-/**
- * A `ServerState` with every field present, so a test names only the ones it
- * depends on. The real `doClose` reads `ready`, `closed`, `shutdownSent`,
- * `shutdownAcknowledged`, `exited` and `exitPromise`.
- */
-function serverState(overrides: Partial<ServerState> = {}): ServerState {
-  return {
-    generation: 1,
-    channel: recordingChannel([]),
-    kill: () => {},
-    exitPromise: Promise.resolve(OBSERVED_EXIT),
-    lastExit: () => OBSERVED_EXIT,
-    handshakePhase: 'ready',
-    ready: true,
-    closed: false,
-    exited: false,
-    shutdownAcknowledged: false,
-    pid: 1001,
-    retiring: false,
-    declaredMaxDurationMs: undefined,
-    shutdownSent: false,
-    closedSignal: Promise.withResolvers<void>(),
-    ...overrides,
-  };
+function serverState({
+  channel = recordingChannel([]),
+  pid = 1001,
+  exit,
+}: {
+  channel?: IpcChannel;
+  pid?: number;
+  exit: ReturnType<typeof createServerExit>;
+}): ServerState {
+  const server = buildServer(
+    { channel, kill: () => {}, ...exit.observation },
+    1,
+  );
+  server.lifecycle.attach({
+    onMessage() {},
+    onLost() {
+      server.lifecycle.close();
+    },
+    onExit() {},
+  });
+  server.handshakePhase = 'ready';
+  server.ready = true;
+  server.pid = pid;
+  return server;
 }
 
 describe('executor shutdown', () => {
@@ -69,7 +71,7 @@ describe('executor shutdown', () => {
     const slot = new ServerSlot<SwitchOperation>();
     slot.beginStart();
 
-    const currentExit = Promise.withResolvers<ServerExitStatus>();
+    const currentExit = createServerExit();
     let current: ServerState;
     const currentSent: IpcMessage[] = [];
     const currentChannel: IpcChannel = {
@@ -79,10 +81,9 @@ describe('executor shutdown', () => {
           order.push('current:shutdown');
           // Model a cooperative Server: it acknowledges and exits at once, so
           // `shutdownServer` does not spend its grace or its kill.
-          current.closed = true;
-          current.shutdownAcknowledged = true;
-          current.closedSignal.resolve();
-          currentExit.resolve(OBSERVED_EXIT);
+          current.lifecycle.close();
+          currentExit.record(OBSERVED_EXIT);
+          currentExit.finish();
         }
       },
       onMessage: () => {},
@@ -91,18 +92,18 @@ describe('executor shutdown', () => {
     };
     current = serverState({
       channel: currentChannel,
-      exitPromise: currentExit.promise,
+      exit: currentExit,
       pid: 1001,
     });
     slot.trackSpawning(current);
 
-    const abandonedExit = Promise.withResolvers<ServerExitStatus>();
+    const abandonedExit = createServerExit();
     const abandoned = serverState({
-      exitPromise: abandonedExit.promise,
+      exit: abandonedExit,
       pid: 2002,
     });
     slot.track(abandoned);
-    void abandonedExit.promise.then(() => {
+    void abandonedExit.observation.exited.then(() => {
       order.push('abandoned:exit');
       return undefined;
     });
@@ -123,9 +124,7 @@ describe('executor shutdown', () => {
       waiters: {
         clearStartTimer: () => {},
         rejectStart: () => {},
-        waitForClosed: async () => {},
       },
-      listPendingExits: () => slot.pendingExits,
     };
 
     const closing = doClose(host);
@@ -133,12 +132,13 @@ describe('executor shutdown', () => {
     try {
       await flushMicrotasks();
       observedBeforeExit = [...order];
-      expect(host.listPendingExits()).toEqual([abandoned]);
+      expect(abandoned.lifecycle.exited).toBe(false);
       expect(slot.pendingExits).toEqual([abandoned]);
     } finally {
       // Unblock `confirmAbandonedExits` whichever order ran, so the close always
       // settles and the assertion below reports the real ordering.
-      abandonedExit.resolve(OBSERVED_EXIT);
+      abandonedExit.record(OBSERVED_EXIT);
+      abandonedExit.finish();
       await closing;
     }
 
@@ -148,7 +148,7 @@ describe('executor shutdown', () => {
     expect(currentSent).toContainEqual({ type: 'shutdown', timeoutMs: 50 });
     expect(order).toEqual(['current:shutdown', 'abandoned:exit']);
     expect(slot.status).toBe('closed');
-    expect(host.listPendingExits()).toEqual([]);
+    expect(abandoned.lifecycle.exited).toBe(true);
     expect(slot.pendingExits).toEqual([]);
   });
 
@@ -157,12 +157,18 @@ describe('executor shutdown', () => {
     // declared: each input passes construction's ceiling check on its own, but
     // the sum can cross it, and Bun clamps the overflow to 1ms — the wait would
     // end at once and kill a Server that was still draining its graceful
-    // shutdown. What `waitForClosed` receives is exactly the delay the real
-    // ClosedWaiter arms, so the injected seam observes the armed delay.
-    const ackWaits: number[] = [];
+    // shutdown. Observe the actual per-generation wait before confirming exit.
     const slot = new ServerSlot<SwitchOperation>();
     slot.beginStart();
-    slot.trackSpawning(serverState());
+    const exit = createServerExit();
+    const current = serverState({ exit });
+    slot.trackSpawning(current);
+    using ack = vi
+      .spyOn(current.lifecycle, 'waitForClosed')
+      .mockImplementation(async () => {
+        exit.record(OBSERVED_EXIT);
+        exit.finish();
+      });
 
     const host: ShutdownHost = {
       logger: createJsonLogger({ level: 'debug', sink: () => {} }),
@@ -180,16 +186,11 @@ describe('executor shutdown', () => {
       waiters: {
         clearStartTimer: () => {},
         rejectStart: () => {},
-        waitForClosed: (_server, waitMs) => {
-          ackWaits.push(waitMs);
-          return Promise.resolve();
-        },
       },
-      listPendingExits: () => [],
     };
 
     await doClose(host);
 
-    expect(ackWaits).toEqual([2 ** 31 - 1]);
+    expect(ack.mock.calls).toEqual([[2 ** 31 - 1]]);
   });
 });

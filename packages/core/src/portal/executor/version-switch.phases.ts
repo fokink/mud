@@ -48,7 +48,7 @@ export class VersionSwitchPhases {
     const server = buildServer(spawned, this.deps.slot.nextGeneration());
     op.staged = server;
     this.deps.attach(server);
-    if (this.interrupted(op) || server.closed) {
+    if (this.interrupted(op) || !server.lifecycle.running) {
       op.failure ??= op.stagedLost;
       return false;
     }
@@ -83,13 +83,9 @@ export class VersionSwitchPhases {
     const previous = op.previous;
     const logger = this.deps.logger;
     op.phase = 'retiring';
-    if (previous === undefined) {
-      op.previousGone = true;
-      return true;
-    }
     this.deps.clearStableTimer();
     previous.retiring = true;
-    if (!previous.closed && previous.ready) {
+    if (previous.lifecycle.running && previous.ready) {
       if (this.interrupted(op)) return false;
       try {
         previous.shutdownSent = true;
@@ -112,7 +108,7 @@ export class VersionSwitchPhases {
         op.failure = op.abortError;
         return false;
       }
-      if (!acknowledged && !previous.closed) {
+      if (!acknowledged && previous.lifecycle.running) {
         logger.warn(
           {
             pid: previous.pid,
@@ -129,12 +125,8 @@ export class VersionSwitchPhases {
     });
     closeChannelQuietly(previous, 'portal is switching servers', logger);
     if (op.abortError !== undefined) {
-      // `close()` took over while the old process was exiting. Its own path
-      // finishes the shutdown, including the exit wait, so nothing is recorded
-      // here and nothing may be activated now. Whether the exit was observed is
-      // `exitsPending`'s business, not this flag's.
+      // Close owns both the old generation and any abandoned replacement.
       op.failure = op.abortError;
-      op.previousGone = true;
       return false;
     }
     if (!exited) {
@@ -145,11 +137,8 @@ export class VersionSwitchPhases {
       op.failure = new Error(
         'previous server process did not exit before the switch',
       );
-      op.previousGone = true;
-      op.exitsPending.push(previous);
       return false;
     }
-    op.previousGone = true;
     logger.info({ pid: previous.pid }, 'previous server retired');
     return true;
   }
@@ -184,7 +173,6 @@ export class VersionSwitchPhases {
     try {
       // Delivery may take effect before send throws or invokes a sync handler.
       staged.handshakePhase = 'awaiting-ready';
-      op.activated = true;
       staged.channel.send({ type: 'activate' });
     } catch (error) {
       op.stagedLost = new Error(`activate failed: ${messageOf(error)}`);
@@ -200,7 +188,7 @@ export class VersionSwitchPhases {
     if (!ready || this.interrupted(op)) {
       return;
     }
-    if (staged.closed || staged.exited || op.stagedLost !== undefined) {
+    if (!staged.lifecycle.running || op.stagedLost !== undefined) {
       // The process died before this continuation ran. Fail before promotion
       // so recovery still uses the previous version, not the dead candidate.
       op.stagedLost ??= new Error(
@@ -269,7 +257,7 @@ export class VersionSwitchPhases {
       Promise.race([
         barrier.promise.then(() => 'barrier' as const),
         op.abortSignal.then(() => 'aborted' as const),
-        staged.closedSignal.promise.then(() => 'lost' as const),
+        staged.lifecycle.closed.then(() => 'lost' as const),
       ]),
       timeoutMs,
     );
@@ -316,12 +304,12 @@ export class VersionSwitchPhases {
     op: SwitchOperation,
     previous: ServerState,
   ): Promise<boolean> {
-    if (previous.closed || previous.shutdownAcknowledged) {
+    if (!previous.lifecycle.running) {
       return true;
     }
     const outcome = await settleWithin(
       Promise.race([
-        previous.closedSignal.promise.then(() => 'closed' as const),
+        previous.lifecycle.closed.then(() => 'closed' as const),
         op.abortSignal.then(() => 'aborted' as const),
       ]),
       this.ackWaitMs,

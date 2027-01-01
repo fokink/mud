@@ -1,6 +1,7 @@
 import type { IpcChannel } from '../../src/ipc/channel.ts';
 import type { IpcMessage } from '../../src/ipc/protocol.ts';
 import { parseIpcMessage } from '../../src/ipc/protocol.ts';
+import { createServerExit } from '../../src/ipc/spawn-port.ts';
 import type {
   ServerExitStatus,
   SpawnedServer,
@@ -137,14 +138,9 @@ export function types(h: ReturnType<typeof activationHarness>): string[] {
  * is what makes "grant on `ready`, deliver on `granted`" reproducible here.
  */
 export function linkedServer(channel: IpcChannel): SpawnedServer {
-  const exit = Promise.withResolvers<ServerExitStatus>();
-  let info: ServerExitStatus | undefined;
+  const exit = createServerExit();
   const record = (value: ServerExitStatus): void => {
-    if (info !== undefined) {
-      return;
-    }
-    info = value;
-    exit.resolve(value);
+    if (exit.record(value)) exit.finish();
   };
   return {
     channel: {
@@ -160,8 +156,7 @@ export function linkedServer(channel: IpcChannel): SpawnedServer {
       onClose: (handler) => channel.onClose(handler),
       close: (reason) => channel.close(reason),
     },
-    exited: exit.promise,
-    lastExit: () => info,
+    ...exit.observation,
     kill: () => record({ code: null, signal: 'SIGKILL', observed: true }),
   };
 }

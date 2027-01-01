@@ -55,8 +55,7 @@ export class NoticeIngress {
     if (
       this.slot.isTerminal ||
       this.slot.server !== server ||
-      server.closed ||
-      server.exited ||
+      !server.lifecycle.running ||
       server.handshakePhase !== 'initialized'
     ) {
       this.lost(
@@ -106,8 +105,7 @@ export class NoticeIngress {
       !this.opened ||
       this.slot.isTerminal ||
       this.slot.server !== server ||
-      server.closed ||
-      server.exited ||
+      !server.lifecycle.running ||
       server.handshakePhase !== 'awaiting-grant' ||
       generation !== server.generation
     ) {
@@ -137,8 +135,7 @@ export class NoticeIngress {
     const server = this.slot.server;
     if (
       !server ||
-      server.closed ||
-      server.exited ||
+      !server.lifecycle.running ||
       server.shutdownSent ||
       (!server.ready && server.handshakePhase !== 'awaiting-grant')
     )
@@ -193,8 +190,7 @@ export class NoticeIngress {
     if (
       !pending ||
       this.slot.server !== server ||
-      server.closed ||
-      server.exited ||
+      !server.lifecycle.running ||
       server.handshakePhase !== 'ready'
     ) {
       this.drop(server, notice, 'notice-not-permitted');
@@ -229,8 +225,7 @@ export class NoticeIngress {
       !pending ||
       pending.size >= this.limit ||
       pending.has(workId) ||
-      server.closed ||
-      server.exited ||
+      !server.lifecycle.running ||
       this.slot.server !== server ||
       server.handshakePhase !== 'ready'
     )

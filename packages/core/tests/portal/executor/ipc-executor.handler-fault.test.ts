@@ -4,6 +4,7 @@ import { parseJsonLine, advanceTimersByTime } from '@fokink/mud-test-support';
 
 import { IpcChannelClosedError } from '../../../src/ipc/channel.ts';
 import { parseIpcMessage } from '../../../src/ipc/protocol.ts';
+import { createServerExit } from '../../../src/ipc/spawn-port.ts';
 import type {
   ServerExitStatus,
   SpawnedServer,
@@ -32,7 +33,7 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
       const servers: SpawnedServer[] = [];
       const received: number[][] = [];
       let kills = 0;
-      const firstExit = Promise.withResolvers<ServerExitStatus>();
+      const firstExit = createServerExit();
       const executor = new IpcExecutor({
         timeoutMs: 2000,
         startTimeoutMs: 1000,
@@ -42,21 +43,15 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
         spawn: () => {
           const generation = servers.length;
           const [portal, server] = createInMemoryChannelPair({ logger });
-          const exit =
-            generation === 0
-              ? firstExit
-              : Promise.withResolvers<ServerExitStatus>();
-          let recorded: ServerExitStatus | undefined;
+          const exit = generation === 0 ? firstExit : createServerExit();
           const finish = (status: ServerExitStatus): void => {
-            recorded = status;
-            exit.resolve(status);
+            if (exit.record(status)) exit.finish();
           };
           const attempts: number[] = [];
           received.push(attempts);
           const handle: SpawnedServer = {
             channel: portal,
-            exited: exit.promise,
-            lastExit: () => recorded,
+            ...exit.observation,
             kill: () => {
               kills += 1;
             },
@@ -132,7 +127,8 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
         expect(() => servers[0]?.channel.send({ type: 'hello' })).toThrow(
           IpcChannelClosedError,
         );
-        firstExit.resolve({ code: 1, signal: null, observed: true });
+        if (firstExit.record({ code: 1, signal: null, observed: true }))
+          firstExit.finish();
 
         await advanceTimersByTime(1);
         expect(await outcome).toEqual({ ok: true, result: 'recovered' });
@@ -154,7 +150,8 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
           logs.filter((line) => line.msg === 'server process lost'),
         ).toHaveLength(1);
       } finally {
-        firstExit.resolve({ code: 1, signal: null, observed: true });
+        if (firstExit.record({ code: 1, signal: null, observed: true }))
+          firstExit.finish();
         await executor.close();
       }
     },

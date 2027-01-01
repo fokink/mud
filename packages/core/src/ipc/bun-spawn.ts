@@ -16,7 +16,8 @@ import { createEndpointChannel } from './channel-endpoint.ts';
 import { IpcChannelClosedError } from './channel.ts';
 import type { IpcMessage } from './protocol.ts';
 import { parseIpcMessage } from './protocol.ts';
-import type { ServerExitStatus, SpawnedServer } from './spawn-port.ts';
+import { createServerExit } from './spawn-port.ts';
+import type { SpawnedServer } from './spawn-port.ts';
 
 export interface BunServerSpawnOptions {
   /** argv; the first entry is resolved through `PATH`. */
@@ -57,7 +58,7 @@ const DISCONNECTED_REASON = 'ipc channel disconnected';
  *   own. Exit state is therefore taken from `exitCode`/`signalCode` only.
  */
 export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
-  const exit = Promise.withResolvers<ServerExitStatus>();
+  const exit = createServerExit();
   const logger =
     options.logger === undefined ? undefined : safeLogger(options.logger);
   const capture = stderrCapture(options.stderrTailLines);
@@ -67,7 +68,6 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
   let closedLocally = false;
   let shutdown: 'idle' | 'sent' | 'acknowledged' = 'idle';
   let subprocess: Subprocess | undefined;
-  let recorded: ServerExitStatus | undefined;
   /**
    * Resolves once the stderr pipe is drained, or at once when capture is off.
    * `exited` waits on it (bounded) so a consumer sees the final lines: Bun
@@ -121,24 +121,18 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
    * the process may still be running rather than report a fake exit with a null
    * code, which would skip its defensive kill.
    *
-   * The record itself is taken immediately — `lastExit()` must stay synchronous
-   * for the channel-close path — while `exited` waits (bounded) for the stderr
-   * pipe so `stderrTail()` is final once it resolves. The wait never gates the
-   * channel close or the kill: both happen before it starts.
+   * Publish the record before channel callbacks can re-enter the executor.
+   * Only `exited` waits for stderr so `stderrTail()` is final when it resolves.
    */
   function recordExit(
     exitCode: number | null | undefined,
     signalCode: NodeJS.Signals | number | null | undefined,
   ): void {
-    if (recorded !== undefined) {
-      return;
-    }
     const code = exitCode ?? null;
     const signal = normaliseSignal(signalCode);
     const observed = code !== null || signal !== null;
-    const status = { code, signal, observed };
-    recorded = status;
     const channelWasClosed = channel.closedReason !== undefined;
+    if (!exit.record({ code, signal, observed })) return;
     if (observed) {
       channel.markClosed(
         signal === null
@@ -168,7 +162,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // run defers, and only to let the pipe deliver the lines the tail exists
     // for.
     if (tail === undefined) {
-      exit.resolve(status);
+      exit.finish();
       return;
     }
     void (async () => {
@@ -176,7 +170,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
       if (drain.status === 'timeout') {
         stderrRelease.abort();
       }
-      exit.resolve(status);
+      exit.finish();
     })();
   }
 
@@ -238,11 +232,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
 
   return {
     channel,
-    exited: exit.promise,
-    // Read synchronously by the executor's channel-close handler: `recordExit`
-    // records before it notifies, so this is already populated by the time
-    // `onClose` runs even though `exited` has not settled yet.
-    lastExit: () => recorded,
+    ...exit.observation,
     ...(tail === undefined ? {} : { stderrTail: () => tail.snapshot() }),
     ...(mirror === undefined
       ? {}

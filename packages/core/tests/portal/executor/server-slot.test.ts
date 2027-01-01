@@ -1,11 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { IpcChannel } from '../../../src/ipc/channel.ts';
-import type { ServerExitStatus } from '../../../src/ipc/spawn-port.ts';
+import { createServerExit } from '../../../src/ipc/spawn-port.ts';
+import { buildServer } from '../../../src/portal/executor/server-launcher.ts';
 import type { ServerState } from '../../../src/portal/executor/server-slot.ts';
 import { ServerSlot } from '../../../src/portal/executor/server-slot.ts';
-
-const EXITED: ServerExitStatus = { code: 0, signal: null, observed: true };
 
 function fakeChannel(): IpcChannel {
   return {
@@ -17,23 +16,35 @@ function fakeChannel(): IpcChannel {
 }
 
 /** Every field is present, so a test only names the ones it depends on. */
-function fakeServer(overrides: Partial<ServerState> = {}): ServerState {
+async function exitedServer(generation: number): Promise<ServerState> {
+  const exit = createServerExit();
+  const server = buildServer(
+    { channel: fakeChannel(), ...exit.observation, kill() {} },
+    generation,
+  );
+  exit.record({ code: 0, signal: null, observed: true });
+  exit.finish();
+  await server.lifecycle.exitPromise;
+  return server;
+}
+
+function fakeServer(
+  overrides: Partial<Pick<ServerState, 'pid' | 'generation'>> = {},
+  attached = true,
+): ServerState {
+  const server = buildServer(
+    {
+      channel: fakeChannel(),
+      ...createServerExit().observation,
+      kill: () => {},
+    },
+    1,
+  );
+  if (attached)
+    server.lifecycle.attach({ onMessage() {}, onLost() {}, onExit() {} });
   return {
-    generation: 1,
-    channel: fakeChannel(),
-    kill: () => {},
-    exitPromise: Promise.resolve(EXITED),
-    lastExit: () => undefined,
-    handshakePhase: 'awaiting-prepared',
-    ready: false,
-    closed: false,
-    exited: false,
-    shutdownAcknowledged: false,
+    ...server,
     pid: 1001,
-    retiring: false,
-    declaredMaxDurationMs: undefined,
-    shutdownSent: false,
-    closedSignal: Promise.withResolvers<void>(),
     ...overrides,
   };
 }
@@ -130,7 +141,7 @@ const TRANSITIONS: readonly TransitionRow[] = [
     apply: (f) => {
       f.slot.markReady(f.previous);
       f.slot.beginSwitch(f.op);
-      f.slot.resumeServing();
+      f.slot.resumeServing(f.op);
     },
     status: 'ready',
     server: 'previous',
@@ -189,6 +200,35 @@ describe('ServerSlot status transitions', () => {
       expect(f.slot.isTerminal).toBe(row.terminal);
     });
   }
+});
+
+describe('ServerSlot fallback ownership', () => {
+  test.each([
+    'replaced',
+    'released',
+    'superseded',
+    'aborted',
+    'closing',
+    'retiring',
+    'unknown',
+  ])('does not reopen delivery after ownership becomes %s', (reason) => {
+    const { slot, staged, replacement } = fixture();
+    const previous = fakeServer({}, reason !== 'unknown');
+    const op = {
+      previous,
+      staged,
+      abortError: reason === 'aborted' ? new Error('aborted') : undefined,
+    };
+    slot.markReady(previous);
+    slot.beginSwitch(op);
+    if (reason === 'replaced') slot.selectReplacement(replacement);
+    if (reason === 'released') slot.releaseSwitch(op);
+    if (reason === 'superseded') slot.beginSwitch({ ...op });
+    if (reason === 'closing') slot.markClosing();
+    if (reason === 'retiring') previous.retiring = true;
+    expect(slot.resumeServing(op)).toBe(false);
+    expect(slot.status).toBe(reason === 'closing' ? 'closing' : 'switching');
+  });
 });
 
 describe('ServerSlot nextGeneration', () => {
@@ -322,15 +362,13 @@ describe('ServerSlot assertNoOtherLiveServer', () => {
     expect(() => slot.assertNoOtherLiveServer()).toThrow();
   });
 
-  test('throws when a retained closed process has no confirmed exit', () => {
+  test('throws when a retained closed process has no confirmed exit', async () => {
     const slot = new ServerSlot();
-    const closed = fakeServer({ generation: 7, closed: true });
+    const closed = fakeServer({ generation: 7 });
+    closed.lifecycle.close();
     slot.trackSpawning(closed);
     slot.clearIfCurrent(closed);
-    slot.beginSwitch({
-      staged: undefined,
-      previous: fakeServer({ generation: 6, exited: true }),
-    });
+    slot.beginSwitch({ staged: undefined, previous: await exitedServer(6) });
 
     expect(() => slot.assertNoOtherLiveServer()).toThrow(/generation 7/);
   });
@@ -365,13 +403,15 @@ describe('ServerSlot assertNoOtherLiveServer', () => {
     );
   });
 
-  test('passes in the state the switch reaches before activate', () => {
+  test('passes in the state the switch reaches before activate', async () => {
     // What `retirePrevious` leaves behind: the old process is still the current
     // Server but its exit was confirmed. This is why the assertion is a
     // defensive gate rather than a reachable failure branch.
     const slot = new ServerSlot();
-    const previous = fakeServer({ generation: 20, exited: true });
+    const previous = await exitedServer(20);
     const staged = fakeServer({ generation: 21 });
+    slot.track(previous);
+    slot.track(staged);
     slot.markReady(previous);
     slot.beginSwitch({ staged, previous });
 

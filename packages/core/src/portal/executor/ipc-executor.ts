@@ -169,8 +169,7 @@ export class IpcExecutor implements RequestExecutor {
         this.slot.status === 'ready' &&
         this.slot.server === server &&
         server.ready &&
-        !server.closed &&
-        !server.exited,
+        server.lifecycle.running,
       currentServer: () => this.slot.server,
       onServerLost: (server, code, signal, reason) => {
         this.supervisor.onServerLost(server, code, signal, reason);
@@ -209,12 +208,13 @@ export class IpcExecutor implements RequestExecutor {
       lose: (server, reason) =>
         this.supervisor.onServerLost(server, null, null, reason),
       pump: (announce) => this.supervisor.pump(announce),
-      resolveClosed: (server) => this.supervisor.resolveClosed(server),
       clearRestartTimer: () => this.supervisor.clearRestartTimer(),
       startStableTimer: () => this.supervisor.startStableClock(),
       clearStableTimer: () => this.supervisor.clearStableClock(),
       adoptCeiling: (declaredMaxDurationMs) =>
         this.supervisor.adoptCeiling(declaredMaxDurationMs),
+      reportFallback: (server, phase, reason) =>
+        this.supervisor.reportFallback(server, phase, reason),
       recoverAfterExits: () => this.supervisor.recoverAfterExits(),
     };
   }
@@ -458,7 +458,8 @@ export class IpcExecutor implements RequestExecutor {
     return ipcExecutorHealth({
       status: this.slot.status,
       handshakeCompleted: this.supervisor.handshakeCompleted,
-      serverReady: server !== undefined && server.ready && !server.closed,
+      serverReady:
+        server !== undefined && server.ready && server.lifecycle.running,
       recoveryBlocked: this.supervisor.recoveryBlocked,
     });
   }
@@ -567,10 +568,7 @@ export class IpcExecutor implements RequestExecutor {
         rejectStart: (error) => {
           supervisor.rejectStart(error);
         },
-        waitForClosed: (server, waitMs) =>
-          supervisor.waitForClosed(server, waitMs),
       },
-      listPendingExits: () => this.slot.pendingExits,
     };
   }
 }

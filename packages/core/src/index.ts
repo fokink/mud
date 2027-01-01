@@ -140,6 +140,7 @@ export {
   ServerSwitchError,
   isServerSwitchError,
 } from './portal/executor/switch-failure.ts';
+export { createServerExit } from './ipc/spawn-port.ts';
 export type {
   ServerExitStatus,
   SpawnedServer,

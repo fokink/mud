@@ -1,19 +1,12 @@
 import type { IpcChannel } from '../../ipc/channel.ts';
-import type { ServerExitStatus } from '../../ipc/spawn-port.ts';
 import type { IpcHealthStatus } from './executor-health.ts';
+import type { ServerLifecycle } from './server-launcher.ts';
 
 export interface ServerState {
   readonly generation: number;
   readonly channel: IpcChannel;
   readonly kill: () => void;
-  /**
-   * Resolves when the child process is known to be gone. Awaited before a
-   * replacement is spawned, because SIGKILL returning does not mean the process
-   * released its storage yet.
-   */
-  readonly exitPromise: Promise<ServerExitStatus>;
-  /** Synchronous view of the exit, for the channel-close path. */
-  readonly lastExit: () => ServerExitStatus | undefined;
+  readonly lifecycle: ServerLifecycle;
   /** The spawn's `stderrTail()`, the only source of its captured stderr. */
   readonly stderrTail?: () => readonly string[] | undefined;
   handshakePhase:
@@ -26,11 +19,6 @@ export interface ServerState {
     | 'ready'
     | 'sealed';
   ready: boolean;
-  closed: boolean;
-  /** True once the child process itself is known to be gone. */
-  exited: boolean;
-  /** Set when the Server answered `shutdown` with `closed`. */
-  shutdownAcknowledged: boolean;
   pid: number | undefined;
   /**
    * The previous Server a `switchTo` is draining. Its exit is expected, so it
@@ -41,8 +29,6 @@ export interface ServerState {
   declaredMaxDurationMs: number | undefined;
   /** True once a `shutdown` was sent, so a switch and `close()` cannot both send one. */
   shutdownSent: boolean;
-  /** Resolves once `closed` arrived or the process is known to be gone. */
-  readonly closedSignal: PromiseWithResolvers<void>;
 }
 
 /**
@@ -53,6 +39,7 @@ export interface ServerState {
 interface SwitchOwner {
   readonly staged: ServerState | undefined;
   readonly previous: ServerState | undefined;
+  readonly abortError?: Error | undefined;
 }
 
 /**
@@ -72,7 +59,7 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
   private readonly processes = new Set<ServerState>();
 
   get pendingExits(): ServerState[] {
-    return [...this.processes].filter((server) => !server.exited);
+    return [...this.processes].filter((server) => !server.lifecycle.exited);
   }
 
   track(server: ServerState): void {
@@ -80,7 +67,7 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
   }
 
   confirmExit(server: ServerState): void {
-    if (server.exited) {
+    if (server.lifecycle.exited) {
       this.processes.delete(server);
     }
   }
@@ -147,9 +134,21 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
     this.currentStatus = 'switching';
   }
 
-  /** The switch failed before disturbing the previous process, which keeps serving. */
-  resumeServing(): void {
+  /** No user code between verifying the live switch owner and reopening delivery. */
+  resumeServing(op: Op): boolean {
+    const previous = op.previous;
+    if (
+      this.currentSwitch !== op ||
+      this.currentStatus !== 'switching' ||
+      op.abortError !== undefined ||
+      !previous ||
+      this.currentServer !== previous ||
+      previous.retiring ||
+      !previous.lifecycle.running
+    )
+      return false;
     this.currentStatus = 'ready';
+    return true;
   }
 
   /** Ends one switch; a later one may then start. */
@@ -199,7 +198,7 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
     // Every process is `track`ed at creation, so `processes` already covers the
     // current Server and both switch participants.
     for (const candidate of this.processes) {
-      if (candidate === except || candidate.exited) {
+      if (candidate === except || candidate.lifecycle.exited) {
         continue;
       }
       throw new Error(

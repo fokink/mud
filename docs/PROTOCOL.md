@@ -125,7 +125,7 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 3. Portal 向新 Server 发送 `activate`，等待 `ready`；`prepared`、`ready`、`granted` 三段等待分别受 `startTimeoutMs` 限制。
 4. 新 Server 提升为当前进程，目标 spawn 用于后续恢复。发出 `grant` 并收到匹配的 `granted` 后，缓冲请求按同连接原顺序投递。
 
-提升前失败：原进程未退役且仍在服务时继续使用它；已退役或自行崩溃则用切换前的 spawn 恢复，须先确认所有可能持有存储的进程退出。关闭可接管切换，不再恢复。见 [switchTo](../packages/core/src/portal/executor/version-switch.ts)、[VersionSwitchPhases](../packages/core/src/portal/executor/version-switch.phases.ts)、[VersionSwitchRecovery](../packages/core/src/portal/executor/version-switch.recovery.ts) 和 [retires the old process / rejects a second concurrent switch](../packages/core/tests/portal/executor/version-switch.ordering.test.ts)、[keeps the old server / rolls back / does not restart](../packages/core/tests/portal/executor/version-switch.rollback.test.ts)、[close waits for a replacement](../packages/core/tests/portal/executor/version-switch.close.test.ts)。[失败详情](INTEGRATION.md#业务版本切换)是结算时的快照。
+提升前失败：仅当原进程未退役、[生命周期](adr/0012-server-lifecycle-owner.md)明确为运行中且切换仍持有该代时继续使用它；已退役、自行崩溃或无法确认时用切换前的 spawn 恢复，须先确认所有可能持有存储的进程退出。关闭可接管切换，不再恢复。见 [switchTo](../packages/core/src/portal/executor/version-switch.ts)、[VersionSwitchPhases](../packages/core/src/portal/executor/version-switch.phases.ts)、[VersionSwitchRecovery](../packages/core/src/portal/executor/version-switch.recovery.ts) 和 [retires the old process / rejects a second concurrent switch](../packages/core/tests/portal/executor/version-switch.ordering.test.ts)、[keeps the old server / rolls back / does not restart](../packages/core/tests/portal/executor/version-switch.rollback.test.ts)、[close waits for a replacement](../packages/core/tests/portal/executor/version-switch.close.test.ts)。[失败详情](INTEGRATION.md#业务版本切换)是结算时的快照。
 
 ### 关闭
 

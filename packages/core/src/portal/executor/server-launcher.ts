@@ -1,3 +1,4 @@
+import { snapshotExit, UNOBSERVED_EXIT } from '../../ipc/spawn-port.ts';
 import type { ServerExitStatus, SpawnedServer } from '../../ipc/spawn-port.ts';
 import type { Logger } from '../../logging/types.ts';
 import { EXIT_WAIT_TIMEOUT_MS } from '../../shared/budget.ts';
@@ -24,137 +25,203 @@ export interface ServerHandlers {
   /** Actual exit confirmation is independent of loss-notification deduplication. */
   onExit: () => void;
   /**
-   * The process is gone, or its exit could not be observed. Both signals — the
-   * channel close and the exit promise — arrive here, because they race and
-   * only the owner can decide what the loss means.
+   * A record, a channel close or a failed adapter revokes service. Only the
+   * owner can decide what the loss means for the current switch.
    */
   onLost: (code: number | null, signal: string | null, reason: string) => void;
 }
 
 /**
- * Wraps a spawn in the per-process bookkeeping the executor reads. `generation`
- * is allocated by the caller: the counter belongs to the slot that also
- * compares generations.
+ * One generation, two independent facts: loss revokes service synchronously;
+ * only the normalized exit result can release storage. A generation without a
+ * synchronous exit subscription must not even start the handshake.
  */
-export function buildServer(
-  spawned: SpawnedServer,
-  generation: number,
-): ServerState {
-  return {
-    generation,
-    channel: spawned.channel,
-    kill: () => {
-      spawned.kill();
-    },
-    exitPromise: spawned.exited,
-    lastExit: () => spawned.lastExit(),
-    stderrTail: () => spawned.stderrTail?.(),
-    handshakePhase: 'before-hello',
-    ready: false,
-    closed: false,
-    exited: false,
-    shutdownAcknowledged: false,
-    pid: undefined,
-    retiring: false,
-    declaredMaxDurationMs: undefined,
-    shutdownSent: false,
-    closedSignal: Promise.withResolvers<void>(),
-  };
-}
+export class ServerLifecycle {
+  private subscribed = false;
+  private lossClaimed = false;
+  private record?: ServerExitStatus;
+  private result?: ServerExitStatus;
+  readonly exitPromise: Promise<ServerExitStatus>;
+  private readonly closedSignal = Promise.withResolvers<void>();
+  /** Either a shutdown acknowledgement or loss wakes the switch, not the writer. */
+  readonly closed = this.closedSignal.promise;
+  private handlers?: ServerHandlers;
 
-/**
- * Installs the message, close and exit handlers on one process. Shared by the
- * ordinary start/restart path and by `switchTo`, so a staged process is
- * observed exactly like the current one.
- */
-export function attachServer(
-  server: ServerState,
-  handlers: ServerHandlers,
-): void {
-  // Handlers before the handshake: a `ready` that beats the registration is
-  // still delivered (the channel queues it), but registering first keeps the
-  // real Bun channel from dropping an early message.
-  server.channel.onMessage((raw) => {
-    handlers.onMessage(raw);
-  });
-  server.channel.onClose((reason) => {
-    // The exit may already be recorded while `exited` is still pending, so the
-    // synchronous view is what keeps the real exit code in the crash line
-    // instead of a null.
-    const recorded = server.lastExit();
-    if (recorded?.observed === true) {
-      server.exited = true;
-      handlers.onLost(recorded.code, recorded.signal, reason);
-      handlers.onExit();
-      return;
+  constructor(private readonly spawned: SpawnedServer) {
+    // Subscribe exactly once. A proxy's returned chain can lag the callback
+    // indefinitely. Neither that chain nor the adapter's `.catch` is ours.
+    this.exitPromise = new Promise<ServerExitStatus>((resolve) => {
+      const finish = (status: ServerExitStatus) => {
+        if (this.result) return;
+        // Latch before reading possibly reentrant status getters.
+        this.result = UNOBSERVED_EXIT;
+        this.result = snapshotExit(status) ?? UNOBSERVED_EXIT;
+        resolve(this.result);
+        this.confirm();
+      };
+      const fail = () => finish(UNOBSERVED_EXIT);
+      try {
+        const source = spawned.exited;
+        const chain: unknown = source.then(finish, fail);
+        // A defective async `then` can reject instead of calling either
+        // callback. Observe failure only; never await or adopt its value.
+        if (chain !== source) void Promise.resolve(chain).catch(fail);
+      } catch {
+        fail();
+      }
+    });
+  }
+
+  get state() {
+    if (this.result) return this.result.observed ? 'exited' : 'unknown';
+    if (this.record) return this.record.observed ? 'exit-recorded' : 'unknown';
+    if (!this.subscribed) return 'unknown';
+    return this.lossClaimed ? 'closed' : 'running';
+  }
+
+  get running(): boolean {
+    return this.state === 'running';
+  }
+
+  get exited(): boolean {
+    return this.state === 'exited';
+  }
+
+  async waitForClosed(waitMs: number): Promise<void> {
+    if (this.running) await settleWithin(this.closed, waitMs);
+  }
+
+  /** A recorded exit needs no defensive kill, but still holds the writer gate. */
+  get needsKill(): boolean {
+    return this.state !== 'exit-recorded' && this.state !== 'exited';
+  }
+
+  /** Claim loss once, before any kill, channel call or diagnostic can re-enter. */
+  close(): boolean {
+    if (this.lossClaimed) return false;
+    this.lossClaimed = true;
+    this.closedSignal.resolve();
+    return true;
+  }
+
+  /**
+   * Log data never flows into the writer gate or the slot. A broken adapter
+   * (including a record it failed to publish) is a fault, not a live process.
+   */
+  exitLog(
+    onFault: () => void,
+  ): { exitCode: number | null; signal: string | null } | undefined {
+    try {
+      const info = this.spawned.lastExit();
+      if (info === undefined) return undefined;
+      const record = snapshotExit(info);
+      if (record && (!record.observed || !this.running)) {
+        return { exitCode: record.code, signal: record.signal };
+      }
+    } catch {
+      // A throwing diagnostic must not escape or stand in for a missing record.
     }
-    handlers.onLost(null, null, reason);
-  });
-  // Loss notifications race and are deduplicated by the owner. Real exit
-  // confirmation must still arrive independently after an earlier channel loss.
-  void (async () => {
-    // `exited` resolves with `observed: false` rather than rejecting, so a
-    // failed waitpid still reaches the same handling path. The catch is for a
-    // spawn implementation that rejects instead.
-    const info = await server.exitPromise.catch((): ServerExitStatus => ({
-      code: null,
-      signal: null,
-      observed: false,
-    }));
-    // `exited` means "known to be gone". An unobserved exit must leave it
-    // false so the owner still takes the defensive kill path: claiming it
-    // exited would skip the only kill and start a second writer beside a
-    // process that may still be running.
-    if (info.observed) {
-      server.exited = true;
-    }
-    handlers.onLost(
+    if (this.running) onFault();
+    return undefined;
+  }
+
+  private report(info: ServerExitStatus): void {
+    this.handlers?.onLost(
       info.code,
       info.signal,
       info.observed
         ? 'server process exited'
         : 'server exit could not be observed',
     );
-    if (info.observed) {
-      handlers.onExit();
+  }
+
+  private confirm(): void {
+    if (!this.result || !this.handlers) return;
+    // A broken source can settle without a synchronous record. Hand off the
+    // loss in this very callback; do not introduce another continuation gap.
+    if (!this.record) this.report(this.result);
+    if (this.result.observed) this.handlers.onExit();
+  }
+
+  attach(handlers: ServerHandlers): void {
+    this.handlers = handlers;
+    if (this.result) {
+      this.confirm();
+      return;
     }
-  })();
+    // The record precedes even a synchronous channel close and can precede
+    // stderr drain by an arbitrary amount. Never infer it from promise timing.
+    try {
+      const registered: unknown = this.spawned.onExitRecorded((status) => {
+        if (this.record || this.result) return;
+        this.record = UNOBSERVED_EXIT;
+        this.record = snapshotExit(status) ?? UNOBSERVED_EXIT;
+        this.report(this.record);
+      });
+      // A prior claimant can re-enter before us. Never handshake without
+      // exclusive ownership, even if the adapter has no exit to report yet.
+      this.subscribed = registered === true;
+      if (typeof registered !== 'boolean') {
+        // Consume a broken async registration without waiting for it.
+        void Promise.resolve(registered).catch(() => undefined);
+      }
+    } catch {
+      // The subscription itself is an external call, including its getter.
+    }
+    if (!this.subscribed)
+      handlers.onLost(null, null, 'server exit subscription unavailable');
+  }
 }
 
-/**
- * Waits until the child process is known to be gone, bounded so an
- * uninterruptible process cannot stall shutdown or restart forever. Resolves
- * true only when the exit was observed. False retains the process reference:
- * recovery stays blocked, and close rejects if its final retry is unconfirmed.
- *
- * The exit info is read here rather than from `server.exited`, because that
- * flag is set by the launch continuation and the two awaits are not ordered
- * against each other.
- */
+/** Each spawn is adapted once, before either handshake starts. */
+export function buildServer(
+  spawned: SpawnedServer,
+  generation: number,
+): ServerState {
+  const lifecycle = new ServerLifecycle(spawned);
+  return {
+    generation,
+    lifecycle,
+    channel: spawned.channel,
+    kill: () => {
+      spawned.kill();
+    },
+    stderrTail: () => spawned.stderrTail?.(),
+    handshakePhase: 'before-hello',
+    ready: false,
+    pid: undefined,
+    retiring: false,
+    declaredMaxDurationMs: undefined,
+    shutdownSent: false,
+  };
+}
+
+/** Install both loss paths before the handshake, including for staged processes. */
+export function attachServer(
+  server: ServerState,
+  handlers: ServerHandlers,
+): void {
+  server.lifecycle.attach(handlers);
+  server.channel.onMessage(handlers.onMessage);
+  server.channel.onClose((reason) => handlers.onLost(null, null, reason));
+}
+
+/** Only a positive exit result releases the writer; timeout retains the reference. */
 export async function waitForExit(
   server: ServerState,
   logger: Logger,
 ): Promise<boolean> {
-  if (server.exited) {
-    return true;
-  }
+  if (server.lifecycle.exited) return true;
   const outcome = await settleWithin(
-    server.exitPromise.catch((): ServerExitStatus => ({
-      code: null,
-      signal: null,
-      observed: false,
-    })),
+    server.lifecycle.exitPromise,
     EXIT_WAIT_TIMEOUT_MS,
   );
-  if (outcome.status !== 'settled' || !outcome.value.observed) {
-    logger.warn(
-      { pid: server.pid, timeoutMs: EXIT_WAIT_TIMEOUT_MS },
-      'server process did not exit within the wait; it may still be running',
-    );
-    return false;
-  }
-  server.exited = true;
-  return true;
+  if (outcome.status === 'settled' && outcome.value.observed) return true;
+  logger.warn(
+    { pid: server.pid, timeoutMs: EXIT_WAIT_TIMEOUT_MS },
+    'server process did not exit within the wait; it may still be running',
+  );
+  return false;
 }
 
 /**
@@ -189,64 +256,6 @@ export async function ensureExited(
     );
   }
   return false;
-}
-
-/**
- * The single acknowledgement slot a close path waits on and the message/exit
- * handlers wake. It holds the one pending wait and its timer, because both the
- * `closed` message and a lost process can end that wait.
- */
-export class ClosedWaiter {
-  private waiter:
-    | { readonly server: ServerState; readonly resolve: () => void }
-    | undefined;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-
-  /**
-   * Waits up to `waitMs` for the Server's `closed` acknowledgement. Returns at
-   * once when the acknowledgement already arrived. The waited Server is
-   * recorded so a `closed` from another generation cannot end this wait: an
-   * old process could acknowledge before the current one and make close() kill
-   * a healthy Server.
-   */
-  waitForClosed(server: ServerState, waitMs: number): Promise<void> {
-    if (server.closed || server.shutdownAcknowledged) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      this.waiter = { server, resolve };
-      this.timer = setTimeout(() => {
-        this.resolve();
-      }, waitMs);
-      // The exit may have landed between the check above and this assignment,
-      // in which case its `resolve` found no waiter. Re-check so the grace
-      // period is not paid for a process that is already gone.
-      if (server.closed || server.shutdownAcknowledged) {
-        this.resolve(server);
-      }
-    });
-  }
-
-  /**
-   * Ends the pending wait, if any; safe to call when nothing is waiting.
-   * `server` narrows the wake-up to the generation being waited on: an
-   * acknowledgement or loss from any other generation is not this wait's.
-   */
-  resolve(server?: ServerState): void {
-    const waiter = this.waiter;
-    if (waiter === undefined) {
-      return;
-    }
-    if (server !== undefined && waiter.server !== server) {
-      return;
-    }
-    this.waiter = undefined;
-    if (this.timer !== undefined) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
-    waiter.resolve();
-  }
 }
 
 export function killQuietly(server: ServerState, logger: Logger): void {

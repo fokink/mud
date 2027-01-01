@@ -244,6 +244,12 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 
 版本入口由 `spawn` 选择。已就绪执行器的 `executor.switchTo({spawn})` 用于[业务版本切换](PROTOCOL.md#版本切换)，不用于[更换 IPC 协议](#发布与退回)。未受理的调用以普通 `Error` 拒绝；已受理后失败用 [isServerSwitchError](../packages/core/src/portal/executor/switch-failure.ts) 识别结构化错误。
 
+**自定义 spawn 迁移。** 每代 [SpawnedServer](../packages/core/src/ipc/spawn-port.ts) 都必须实现 `onExitRecorded(notify): boolean`。这个登记位由 Portal 独占，不是多订阅事件。首次登记同步返回 `true`，已有退出记录则在返回前同步补报；此后即使在补报期间或 `exited` 结算后，重复登记也必须同步返回 `false`，不得调用新回调或替换原回调。包装内置 `spawnBunServer` 时原样转发该方法，不要提前占用登记位；需要观察退出结果时请订阅 `exited`。
+
+记录退出（包括 `observed: false`）时必须先同步通知 Portal 一次，再进入其他可重入回调、由该退出引起的通道关闭、stderr 排空与 `exited` 结算。自行实现时推荐每代创建一个 `const exit = createServerExit()`，在返回的句柄中展开 `...exit.observation`；首次 `exit.record(status)` 返回 `true` 时开始有界排空，结束后调用 `exit.finish()`，不捕获 stderr 则立即调用。`lastExit()` 只提供纯日志快照，不确认写者退出。
+
+登记位已被占用、缺失或无法同步确认登记时，Portal 在 `hello` 前淘汰该代。返回 `true` 表示适配器承担同步通知义务，不能用空实现或异步 `exited.then(...)` 代替；Portal 无法检测被隐瞒的退出。`lastExit()` 抛错或报告未通知的确定退出时，按适配器故障淘汰旧代；只有 `exited` 明确报告 `observed: true` 才解除写者屏障。恢复等待超时或确认失败后健康状态为 `blocked`，未过期缓冲请求及新请求以 `INTERNAL_ERROR` 失败。见 [ADR-0012](adr/0012-server-lifecycle-owner.md) 和[生命周期测试](../packages/core/tests/portal/executor/version-switch.lifecycle.test.ts)。
+
 - 替换进程的 `ready` 不代表获选。正式选定后发送运行许可；确认前不放行请求。已提升但许可失败时切换拒绝并按新版本恢复，不回退旧写者。
 - `ServerSwitchError.details` 给出失败阶段 `stage`、旧进程是否仍在服务 `previousServing`、新进程是否已提升 `promoted` 和关闭是否接管 `closeAborted`。`rolledBack: true` 表示[按原版本尝试恢复](../packages/core/src/portal/executor/version-switch.recovery.ts)，不表示旧版已就绪或数据已还原。
 - `details.pendingExits` 统计结算时执行器跟踪的所有退出未确认进程，包括仍在服务的旧 Server 和未激活的替换进程。即使 `previousServing: true`，计数也可能非零，不能据此判断可立即重试。
