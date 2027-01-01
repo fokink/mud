@@ -374,6 +374,76 @@ describe('Server internal work', () => {
     });
   });
 
+  test('a throwing signal getter cannot mask a work handler failure on exit', async () => {
+    const backend = new MemoryStorageBackend();
+    const { execution, logs } = harness({ backend, maxPendingWork: 1 });
+    const { signal } = new AbortController();
+    const outcome = await execution.runWork(
+      'clock',
+      () => {
+        Object.defineProperty(signal, 'aborted', {
+          get() {
+            throw new Error('signal unavailable');
+          },
+        });
+        throw new Error('handler failed');
+      },
+      { signal },
+    );
+    expect(outcome).toEqual({
+      workId: expect.any(String),
+      ok: false,
+      code: 'WORK_FAILED',
+      reason: 'handler failed',
+    });
+    expect(logs().filter((line) => line.code === 'WORK_FAILED')).toMatchObject([
+      {
+        level: 'error',
+        workId: outcome.workId,
+        extension: 'clock',
+        reason: 'handler failed',
+      },
+    ]);
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+    expect(execution.pending.pendingWork).toBe(0);
+    expect((await execution.runWork('clock', () => undefined)).ok).toBe(true);
+  });
+
+  test('a throwing signal getter rolls back work after the handler returns normally', async () => {
+    const backend = new MemoryStorageBackend();
+    const { execution, logs } = harness({ backend, maxPendingWork: 1 });
+    const { signal } = new AbortController();
+    const outcome = await execution.runWork(
+      'clock',
+      () => {
+        Object.defineProperty(signal, 'aborted', {
+          get() {
+            throw new Error('signal unavailable');
+          },
+        });
+      },
+      { signal },
+    );
+    expect(outcome).toEqual({
+      workId: expect.any(String),
+      ok: false,
+      code: 'WORK_FAILED',
+      reason: 'signal unavailable',
+    });
+    expect(logs().filter((line) => line.code === 'WORK_FAILED')).toMatchObject([
+      {
+        level: 'error',
+        workId: outcome.workId,
+        extension: 'clock',
+        reason: 'signal unavailable',
+      },
+    ]);
+    // A post-commit signal read could report the same failure too late.
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+    expect(execution.pending.pendingWork).toBe(0);
+    expect((await execution.runWork('clock', () => undefined)).ok).toBe(true);
+  });
+
   test('a stopped abort event cannot hide cancellation before commit', async () => {
     const cancel = new AbortController();
     cancel.signal.addEventListener('abort', (event) =>
