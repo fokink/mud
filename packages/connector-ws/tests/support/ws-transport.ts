@@ -280,8 +280,11 @@ export function lastPending(sent: readonly Tracked[]): Tracked {
   return pending;
 }
 
+/** Keep a raw dial shorter than the enclosing test timeout, leaving room for cleanup. */
+export const RAW_CLIENT_TIMEOUT_MS = 500;
+
 /**
- * A raw TCP client that completes the WebSocket handshake and then, by
+ * A raw TCP client that writes the WebSocket handshake request and then, by
  * default, never reads. A paused socket leaves the server's send buffer full,
  * which is the only reliable way to make Bun report backpressure.
  */
@@ -293,21 +296,77 @@ export function rawClient(
   const host = urlHostname(hostname);
   const authority = port === 80 ? host : `${host}:${port}`;
   return new Promise((resolve, reject) => {
-    const socket = net.connect(port, hostname, () => {
-      socket.write(
-        `GET / HTTP/1.1\r\nHost: ${authority}\r\nUpgrade: websocket\r\n` +
-          'Connection: Upgrade\r\n' +
-          `Sec-WebSocket-Key: ${key}\r\n` +
-          'Sec-WebSocket-Version: 13\r\n\r\n',
+    let socket: net.Socket | undefined;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearWait = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      socket?.removeListener('connect', onConnect);
+      socket?.removeListener('close', onClose);
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearWait();
+      // Only a handed-off socket keeps the one-shot guard against a later error.
+      socket?.removeListener('error', onError);
+      socket?.destroy();
+      reject(error);
+    };
+    const onError = (cause: Error): void => {
+      fail(
+        new Error(`raw client socket error connecting to port ${port}`, {
+          cause,
+        }),
       );
-    });
-    socket.pause();
-    socket.once('error', () => {
-      reject(new Error(`raw client failed to connect to port ${port}`));
-    });
-    socket.once('connect', () => {
+    };
+    const onClose = (): void => {
+      fail(new Error(`raw client closed before connecting to port ${port}`));
+    };
+    const onConnect = (): void => {
+      if (settled || socket === undefined) return;
+      try {
+        socket.write(
+          `GET / HTTP/1.1\r\nHost: ${authority}\r\nUpgrade: websocket\r\n` +
+            'Connection: Upgrade\r\n' +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            'Sec-WebSocket-Version: 13\r\n\r\n',
+        );
+      } catch (cause) {
+        fail(
+          new Error(`raw client failed to write handshake to port ${port}`, {
+            cause,
+          }),
+        );
+        return;
+      }
+      settled = true;
+      clearWait();
       resolve(socket);
-    });
+    };
+
+    try {
+      socket = net.connect(port, hostname);
+      socket.pause();
+      socket.once('error', onError);
+      socket.once('close', onClose);
+      socket.once('connect', onConnect);
+      timer = setTimeout(() => {
+        fail(
+          new Error(
+            `raw client timed out connecting to port ${port} after ${RAW_CLIENT_TIMEOUT_MS}ms`,
+          ),
+        );
+      }, RAW_CLIENT_TIMEOUT_MS);
+    } catch (cause) {
+      fail(
+        new Error(`raw client failed to start dial to port ${port}`, { cause }),
+      );
+    }
   });
 }
 
@@ -331,9 +390,17 @@ export function clientFailure(url: string): Promise<void> {
   });
 }
 
+export interface StartedTransport {
+  transport: WsTransport;
+  recorded: Recorded;
+  hostname: string;
+  port: number;
+  url: string;
+}
+
 export async function startTransport(
   options: WsTransportOptions = {},
-): Promise<{ transport: WsTransport; recorded: Recorded; url: string }> {
+): Promise<StartedTransport> {
   const { hostname = DEFAULT_HOSTNAME } = options;
   const transport = new WsTransport(options);
   const { handlers, recorded } = recorder();
@@ -342,7 +409,13 @@ export async function startTransport(
   if (port === undefined) {
     throw new Error('expected the transport to bind a port');
   }
-  return { transport, recorded, url: `ws://${urlHostname(hostname)}:${port}/` };
+  return {
+    transport,
+    recorded,
+    hostname,
+    port,
+    url: `ws://${urlHostname(hostname)}:${port}/`,
+  };
 }
 
 export async function safeStop(transport: WsTransport): Promise<void> {

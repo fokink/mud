@@ -1,19 +1,24 @@
-import { describe, expect, test, vi } from 'bun:test';
+import { describe, expect, spyOn, test, vi } from 'bun:test';
+import net from 'node:net';
 
 import type {
   TransportCloseReason,
   TransportConnection,
 } from '@fokink/mud-core';
 import {
+  advanceTimersByTime,
   nextTurn,
   openClient,
+  rebindHostname,
   rejectionOf,
   tick as settle,
   withDeadline,
+  withFakeTimers,
 } from '@fokink/mud-test-support';
 
 import { SEND_BACKLOG_CLOSE_CODE } from '../src/close-codes.ts';
 import { WsTransport } from '../src/ws-transport.ts';
+import type { StartedTransport } from './support/ws-transport.ts';
 import {
   captureLogger,
   fakeConnection,
@@ -54,7 +59,69 @@ async function expireBlockedSend(connection: TransportConnection) {
   }
 }
 
+/** Own the listener before dialing: rawClient can reject without handing over a socket. */
+async function withPausedClient(
+  { transport, recorded, hostname, port }: StartedTransport,
+  run: (connection: TransportConnection, socket: net.Socket) => Promise<void>,
+): Promise<void> {
+  let socket: net.Socket | undefined;
+  try {
+    socket = await rawClient(port, hostname);
+    await until(() => recorded.connected.length === 1, 'onConnect');
+    await run(first(recorded.connected), socket);
+  } finally {
+    socket?.destroy();
+    await safeStop(transport);
+  }
+}
+
 describe('WsTransport sends', () => {
+  test.each(['timeout', 'error'] as const)(
+    'stops the transport and allows rebinding after a paused client dial %s',
+    async (failure) => {
+      const hostname = rebindHostname();
+      const server = await startTransport({ hostname });
+      let socket: net.Socket | undefined;
+      try {
+        await withFakeTimers(async () => {
+          socket = new net.Socket();
+          using dial = spyOn(net, 'connect').mockReturnValue(socket);
+          const rejected = rejectionOf(
+            withPausedClient(server, async () => undefined),
+          );
+          const cause = new Error('connection refused');
+          if (failure === 'timeout') {
+            await advanceTimersByTime(500);
+          } else {
+            socket.emit('error', cause);
+          }
+          expect(dial).toHaveBeenCalledWith(server.port, hostname);
+          expect(socket.destroyed).toBe(true);
+          const error = await rejected;
+          if (failure === 'timeout') {
+            expect(error.message).toContain('after 500ms');
+            // At 550ms the expired dial must no longer handle connect.
+            await advanceTimersByTime(50);
+            expect(socket.emit('connect')).toBe(false);
+          } else {
+            expect(error.cause).toBe(cause);
+          }
+        });
+
+        const rebound = await startTransport({ hostname, port: server.port });
+        try {
+          expect(server.transport.port).toBeUndefined();
+          expect(rebound.port).toBe(server.port);
+        } finally {
+          await safeStop(rebound.transport);
+        }
+      } finally {
+        socket?.destroy();
+        await safeStop(server.transport);
+      }
+    },
+  );
+
   test('sends text and binary payloads the client receives', async () => {
     const { transport, recorded, url } = await startTransport();
     try {
@@ -182,18 +249,13 @@ describe('WsTransport sends', () => {
   });
 
   test('holds the send of a client that never reads, then drops it on timeout', async () => {
-    const { transport, recorded } = await startTransport({
+    const server = await startTransport({
       sendTimeoutMs: SEND_TIMEOUT_MS,
       ...FLOOD_CAPACITY,
     });
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const socket = await rawClient(port);
-    try {
-      await until(() => recorded.connected.length === 1, 'onConnect');
-      const flood = await expireBlockedSend(first(recorded.connected));
+    await withPausedClient(server, async (connection) => {
+      const { recorded } = server;
+      const flood = await expireBlockedSend(connection);
 
       // The timeout drops the connection; nothing else closes this client.
       await until(() => recorded.disconnected.length === 1, 'onDisconnect');
@@ -210,32 +272,26 @@ describe('WsTransport sends', () => {
         ),
       );
       expect(timedOut.length).toBeGreaterThanOrEqual(1);
-      const after = await rejectionOf(first(recorded.connected).send('later'));
+      const after = await rejectionOf(connection.send('later'));
       expect(after.message).toMatch(/not open|closed/);
-    } finally {
-      socket.destroy();
-      await safeStop(transport);
-    }
+    });
   });
 
   test('logs a send timeout at warn with the timeout and queue depth', async () => {
     const { logger, entries } = captureLogger();
-    const { transport, recorded } = await startTransport({
+    const server = await startTransport({
       sendTimeoutMs: SEND_TIMEOUT_MS,
       logger,
       ...FLOOD_CAPACITY,
     });
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const socket = await rawClient(port);
-    try {
-      await until(() => recorded.connected.length === 1, 'onConnect');
-      const connectionId = first(recorded.connected).id;
-      await expireBlockedSend(first(recorded.connected));
+    await withPausedClient(server, async (connection) => {
+      const connectionId = connection.id;
+      await expireBlockedSend(connection);
 
-      await until(() => recorded.disconnected.length === 1, 'onDisconnect');
+      await until(
+        () => server.recorded.disconnected.length === 1,
+        'onDisconnect',
+      );
 
       const warnings = entries().filter(
         (entry) => entry.msg === 'send timed out; terminating connection',
@@ -250,10 +306,7 @@ describe('WsTransport sends', () => {
       // Socket-dependent, but a timed-out write must report a real count.
       expect(warnings[0]?.queueDepth).toBeGreaterThanOrEqual(0);
       expect(Number.isInteger(warnings[0]?.queueDepth)).toBe(true);
-    } finally {
-      socket.destroy();
-      await safeStop(transport);
-    }
+    });
   });
 
   test('closes a connection once when the send queue exceeds its byte limit', async () => {
@@ -261,20 +314,13 @@ describe('WsTransport sends', () => {
     // The queue must hold one maximum-size frame, so the byte limit can only be
     // exceeded by a second frame arriving behind a blocked head. A paused
     // client supplies that backpressure; the frame limit stays out of the way.
-    const { transport, recorded } = await startTransport({
+    const server = await startTransport({
       maxQueuedFrames: 256,
       maxQueuedBytes: 1024 * 1024,
       sendTimeoutMs: 10_000,
       logger,
     });
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const socket = await rawClient(port);
-    try {
-      await until(() => recorded.connected.length === 1, 'onConnect');
-      const connection = first(recorded.connected);
+    await withPausedClient(server, async (connection) => {
       const flood = [
         ...floodConnection(connection),
         ...floodConnection(connection),
@@ -325,10 +371,7 @@ describe('WsTransport sends', () => {
           (entry) => entry.msg === 'send queue overflow; closing connection',
         ),
       ).toHaveLength(1);
-    } finally {
-      socket.destroy();
-      await safeStop(transport);
-    }
+    });
   });
 
   test.each(['connection-limit', 'event-backlog', 'refusal-backlog'] as const)(
@@ -427,19 +470,12 @@ describe('WsTransport sends', () => {
 
   test('drops a paused client whose unread frames exceed the queue', async () => {
     const { logger, entries } = captureLogger();
-    const { transport, recorded } = await startTransport({
+    const server = await startTransport({
       maxQueuedFrames: 1,
       sendTimeoutMs: 10_000,
       logger,
     });
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const socket = await rawClient(port);
-    try {
-      await until(() => recorded.connected.length === 1, 'onConnect');
-      const connection = first(recorded.connected);
+    await withPausedClient(server, async (connection) => {
       const filler = new Uint8Array(900_000);
       const flood = [
         ...floodConnection(connection),
@@ -477,25 +513,16 @@ describe('WsTransport sends', () => {
 
       const after = await rejectionOf(connection.send('later'));
       expect(after.message).toMatch(/not open|overflow|closed/);
-    } finally {
-      socket.destroy();
-      await safeStop(transport);
-    }
+    });
   });
 
   test('rejects queued sends when the client disconnects', async () => {
-    const { transport, recorded } = await startTransport({
+    const server = await startTransport({
       sendTimeoutMs: 10_000,
       ...FLOOD_CAPACITY,
     });
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const socket = await rawClient(port);
-    try {
-      await until(() => recorded.connected.length === 1, 'onConnect');
-      const flood = floodConnection(first(recorded.connected));
+    await withPausedClient(server, async (connection, socket) => {
+      const flood = floodConnection(connection);
       await settle();
       // The queue tail, not the head: Bun accepts the frame that fills the
       // socket buffer and holds it until `drain`, and a disconnect can deliver
@@ -518,9 +545,6 @@ describe('WsTransport sends', () => {
       expect(error?.message).toMatch(/closed/);
       // The distinguishing detail: a disconnect is not a timeout.
       expect(error?.message).not.toMatch(/timed out/);
-    } finally {
-      socket.destroy();
-      await safeStop(transport);
-    }
+    });
   });
 });

@@ -1,13 +1,18 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { describe, expect, spyOn, test, vi } from 'bun:test';
+import { getEventListeners } from 'node:events';
+import net from 'node:net';
 import type { Socket } from 'node:net';
 
 import { ConnectionLayer } from '@fokink/mud-core';
 import {
+  advanceTimersByTime,
   openClient,
   rebindHostname,
   recordingLogger,
   rejectionOf,
   throwingLogger,
+  withDeadline,
+  withFakeTimers,
 } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../src/ws-transport.ts';
@@ -15,11 +20,20 @@ import {
   clientFailure,
   first,
   rawClient,
+  RAW_CLIENT_TIMEOUT_MS,
   recorder,
   safeStop,
   startTransport,
   until,
 } from './support/ws-transport.ts';
+
+function expectDialCleanedUp(socket: Socket): void {
+  expect(socket.destroyed).toBe(true);
+  expect(getEventListeners(socket, 'error')).toHaveLength(0);
+  expect(getEventListeners(socket, 'close')).toHaveLength(0);
+  expect(getEventListeners(socket, 'connect')).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+}
 
 describe('WsTransport lifecycle', () => {
   test('starts and stops with a logger whose every method throws', async () => {
@@ -60,6 +74,137 @@ describe('WsTransport lifecycle', () => {
       expect(transport.port).toBeGreaterThan(0);
     } finally {
       await safeStop(transport);
+    }
+  });
+
+  test('reports a synchronous raw client dial failure with its cause', async () => {
+    const cause = new Error('dial failed');
+    using dial = spyOn(net, 'connect').mockImplementation(() => {
+      throw cause;
+    });
+    const error = await rejectionOf(rawClient(0));
+    expect(dial).toHaveBeenCalledTimes(1);
+    expect(error.message).toBe('raw client failed to start dial to port 0');
+    expect(error.cause).toBe(cause);
+  });
+
+  test.each([
+    ['close', 'raw client closed before connecting to port 0'],
+    ['error', 'raw client socket error connecting to port 0'],
+    ['connect', 'raw client failed to write handshake to port 0'],
+  ] as const)(
+    'reports a raw client failure on %s and cleans up the dial',
+    async (event, message) => {
+      await withFakeTimers(async () => {
+        const socket = new net.Socket();
+        try {
+          const cause = new Error('socket failed');
+          using dial = spyOn(net, 'connect').mockReturnValue(socket);
+          using write = spyOn(socket, 'write').mockImplementation(() => {
+            throw cause;
+          });
+          const pending = rawClient(0);
+          const rejected = rejectionOf(pending);
+          if (event === 'error') socket.emit('error', cause);
+          else socket.emit(event);
+
+          expect(Bun.peek.status(pending)).toBe('rejected');
+          const error = await rejected;
+          expect(error.message).toBe(message);
+          expect(error.cause).toBe(event === 'close' ? undefined : cause);
+          expect(dial).toHaveBeenCalledTimes(1);
+          expect(write).toHaveBeenCalledTimes(event === 'connect' ? 1 : 0);
+          expectDialCleanedUp(socket);
+        } finally {
+          socket.destroy();
+        }
+      });
+    },
+  );
+
+  test('hands off the raw client with only its one-shot error listener after the handshake write', async () => {
+    await withFakeTimers(async () => {
+      const socket = new net.Socket();
+      try {
+        using dial = spyOn(net, 'connect').mockReturnValue(socket);
+        using write = spyOn(socket, 'write').mockReturnValue(true);
+        const pending = rawClient(0);
+        socket.emit('connect');
+
+        expect(Bun.peek.status(pending)).toBe('fulfilled');
+        expect(await pending).toBe(socket);
+        expect(dial).toHaveBeenCalledTimes(1);
+        expect(write).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(getEventListeners(socket, 'connect')).toHaveLength(0);
+        expect(getEventListeners(socket, 'close')).toHaveLength(0);
+        expect(getEventListeners(socket, 'error')).toHaveLength(1);
+        socket.emit('error', new Error('after handoff'));
+        expect(getEventListeners(socket, 'error')).toHaveLength(0);
+        expect(socket.destroyed).toBe(false);
+      } finally {
+        socket.destroy();
+      }
+    });
+  });
+
+  test('rejects a raw client that never connects before its deadline', async () => {
+    await withFakeTimers(async () => {
+      const socket = new net.Socket();
+      try {
+        using dial = spyOn(net, 'connect').mockReturnValue(socket);
+        const pending = rawClient(0, rebindHostname());
+        const rejected = rejectionOf(pending);
+        await advanceTimersByTime(RAW_CLIENT_TIMEOUT_MS - 1);
+        expect(Bun.peek.status(pending)).toBe('pending');
+        await advanceTimersByTime(1);
+        expect(Bun.peek.status(pending)).toBe('rejected');
+
+        const error = await rejected;
+        expect(error.message).toBe(
+          `raw client timed out connecting to port 0 after ${RAW_CLIENT_TIMEOUT_MS}ms`,
+        );
+        expect(dial).toHaveBeenCalledTimes(1);
+        expectDialCleanedUp(socket);
+      } finally {
+        socket.destroy();
+      }
+    });
+  });
+
+  test('destroys a timed-out dial before the hostname and port are rebound', async () => {
+    const hostname = rebindHostname();
+    const { transport, port } = await startTransport({ hostname });
+    let socket: Socket | undefined;
+    try {
+      socket = net.connect(port, hostname);
+      using dial = spyOn(net, 'connect').mockReturnValue(socket);
+      const pending = rawClient(port, hostname);
+      // Keep the real TCP socket open but isolate the connect callback, so the
+      // deadline path must destroy the unupgraded client before rebinding.
+      socket.removeAllListeners('connect');
+      const error = await withDeadline(
+        rejectionOf(pending),
+        RAW_CLIENT_TIMEOUT_MS + 500,
+        'raw client timeout rejection',
+      );
+      expect(error.message).toBe(
+        `raw client timed out connecting to port ${port} after ${RAW_CLIENT_TIMEOUT_MS}ms`,
+      );
+      expect(socket.destroyed).toBe(true);
+      expect(dial).toHaveBeenCalledTimes(1);
+      expect(dial).toHaveBeenCalledWith(port, hostname);
+    } finally {
+      socket?.destroy();
+      await safeStop(transport);
+    }
+
+    const rebound = new WsTransport({ hostname, port });
+    try {
+      await rebound.start(recorder().handlers);
+      expect(rebound.port).toBe(port);
+    } finally {
+      await safeStop(rebound);
     }
   });
 
