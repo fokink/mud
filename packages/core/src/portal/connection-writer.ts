@@ -11,6 +11,31 @@ import type {
   UnfinishedWrite,
 } from './event-write.ts';
 
+const nativePromiseThenSource = Function.prototype.toString.call(
+  Object.getOwnPropertyDescriptor(Promise.prototype, 'then')!.value,
+);
+
+/**
+ * Identifies a realm's intrinsic Promise.prototype without reading `then`.
+ * The prototype itself is realm-local, but the intrinsic function source is
+ * stable across realms. An own accessor or user function remains custom.
+ */
+function isNativePromisePrototype(value: object): boolean {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, 'then');
+    return (
+      descriptor !== undefined &&
+      'value' in descriptor &&
+      typeof descriptor.value === 'function' &&
+      Function.prototype.toString.call(descriptor.value) ===
+        nativePromiseThenSource
+    );
+  } catch {
+    // A revoked proxy is not an intrinsic Promise prototype.
+    return false;
+  }
+}
+
 // Bun also reports non-promises as fulfilled. Fall back to the normal bound
 // unless `then` is inherited unchanged, including through Promise subclasses.
 export function sendStatus(
@@ -21,17 +46,16 @@ export function sendStatus(
   if (status === 'pending') return status;
   // Don't read a custom `then` getter before the bound observes the send.
   let current: object | null = pending;
-  while (current !== Promise.prototype) {
-    if (
-      current === null ||
-      isProxy(current) ||
-      Object.hasOwn(current, 'then')
-    ) {
+  while (current !== null) {
+    if (isProxy(current)) {
       return 'pending';
+    }
+    if (Object.hasOwn(current, 'then')) {
+      return isNativePromisePrototype(current) ? status : 'pending';
     }
     current = Reflect.getPrototypeOf(current);
   }
-  return status;
+  return 'pending';
 }
 
 interface RequestWork {
