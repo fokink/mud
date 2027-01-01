@@ -420,6 +420,24 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
       },
     );
 
+    test('rejects empty statements around PostgreSQL tokens before executing a write', async () => {
+      await withTable(async (backend, table) => {
+        const insert = `INSERT INTO ${table} VALUES (1, $q$;;--$q$) RETURNING id AS x$tag$`;
+        await backend.transaction(async (tx) => {
+          for (const sql of [
+            `/* outer /* ; */ ; */ ; ${insert}`,
+            `${insert}; /* outer /* ; */ ; */ ; -- ;`,
+            `${insert}; -- ;\r;`,
+          ]) {
+            expect(await rejectionOf(tx.execute(sql))).toBeInstanceOf(
+              SyntaxError,
+            );
+          }
+          expect(await tx.read(read(`SELECT * FROM ${table}`))).toEqual([]);
+        });
+      });
+    });
+
     test('leaves dollar-quoted SQL and comments to the server parser, even without prepared statement caching', async () => {
       const url = new URL(postgresUrl!);
       url.searchParams.set('prepare', 'false');
@@ -427,6 +445,21 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
       try {
         await backend.transaction(async (tx) => {
           await tx.execute('DO $$ BEGIN PERFORM 1; PERFORM 2; END $$;');
+          await tx.execute(`CREATE FUNCTION pg_temp.sql_body() RETURNS int
+            LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END;`);
+          expect(
+            await tx.query(
+              read(String.raw`SELECT pg_temp.sql_body() AS n, E'one' -- ;;
+                '\';;--' AS part;`),
+            ),
+          ).toEqual([{ n: 2, part: "one';;--" }]);
+          expect(
+            await tx.query(
+              read(
+                String.raw`/* outer /* ;; */ ; */ SELECT E'a\';;--' AS "x"";;--", 'a'';;--' AS name; -- ;;`,
+              ),
+            ),
+          ).toEqual([{ 'x";;--': "a';;--", name: "a';;--" }]);
           expect(
             await tx.query(
               read(

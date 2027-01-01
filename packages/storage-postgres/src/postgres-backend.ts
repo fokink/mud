@@ -9,6 +9,8 @@ import type {
   StorageTransaction,
 } from '@fokink/mud-core';
 
+import { assertNoEmptyStatements } from './single-statement.ts';
+
 export interface PostgresBackendOptions {
   url?: string;
   host?: string;
@@ -134,9 +136,7 @@ export class PostgresBackend implements StorageBackend {
             params: readonly unknown[] = [],
           ): Promise<Row[]> => {
             this.assertInTransaction(scope);
-            if (statement.includes('\0')) {
-              throw new SyntaxError('SQL cannot contain NUL');
-            }
+            assertNoEmptyStatements(statement);
             // Standalone unsafe() uses the simple protocol without bindings.
             // Nest the verbatim fragment so PostgreSQL parses exactly one command
             // under the extended protocol, even with prepared caching disabled.

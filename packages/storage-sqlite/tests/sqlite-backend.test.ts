@@ -332,10 +332,12 @@ describe('SqliteBackend', () => {
     }
   });
 
-  test('rejects trailing SQL before even prepare-time PRAGMA side effects', async () => {
+  test('rejects extra statements before even prepare-time PRAGMA side effects', async () => {
     const backend = SqliteBackend.open({ busyTimeoutMs: 123 });
     try {
       for (const sql of [
+        '/* ; */ ; PRAGMA busy_timeout = 0',
+        'PRAGMA busy_timeout = 0; /* ; */ ;',
         'PRAGMA busy_timeout = 0; invalid',
         'PRAGMA busy_timeout = 0; /* ; */ SELECT 1',
         'PRAGMA busy_timeout = 0\0; SELECT 1',

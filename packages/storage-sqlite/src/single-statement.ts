@@ -11,7 +11,7 @@ const trigger =
 
 export function assertSingleStatement(sql: string): void {
   if (sql.includes('\0')) throw new SyntaxError('SQL cannot contain NUL');
-  if (!sql.includes(';')) return;
+  if (!sql.includes(';') && /^[ \t\r\n\f\v\uFEFF]*\w/.test(sql)) return;
 
   const prefix: string[] = [];
   let inTrigger = false;
@@ -19,13 +19,14 @@ export function assertSingleStatement(sql: string): void {
   let complete = false;
   for (const [, token] of sql.matchAll(tokens)) {
     if (token === undefined) continue;
+    if (complete || (token === ';' && prefix.length === 0)) {
+      throw new SyntaxError('Expected a single SQL statement');
+    }
     if (token === ';') {
-      if (prefix.length === 0) continue; // Leading empty statements.
       afterSemicolon = true;
       complete = !inTrigger;
       continue;
     }
-    if (complete) throw new SyntaxError('Expected a single SQL statement');
     if (inTrigger) {
       // CASE ... END is not a terminator: a trigger ends with "; END".
       if (afterSemicolon && /^END$/i.test(token)) inTrigger = false;
@@ -36,4 +37,5 @@ export function assertSingleStatement(sql: string): void {
     }
     afterSemicolon = false;
   }
+  if (prefix.length === 0) throw new SyntaxError('Expected a SQL statement');
 }

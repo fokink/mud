@@ -310,10 +310,22 @@ export function storageBackendContract(
             reading
               ? `SELECT ${bound ? bind(1) : '1'} AS a; SELECT 2 AS a`
               : `INSERT INTO ${table} VALUES (${bound ? bind(1) : '1'}, 'one'); INSERT INTO ${table} VALUES (2, 'two')`;
+          const single = reading
+            ? 'SELECT 1'
+            : `INSERT INTO ${table} VALUES (1, 'one')`;
           for (const [sql, params] of [
             [batch(false), []],
             [batch(true), [1]],
+            ['', []],
+            ['/* empty */', []],
             ['; /* empty */', []],
+            ['; SELECT 1', []],
+            [';; SELECT 1', []],
+            ['SELECT 1;;', []],
+            ['SELECT 1; ;', []],
+            [`/* ; */ ; ${single}`, []],
+            [`${single}; /* ; */ ; -- ;`, []],
+            [`${single}\0; SELECT 2`, []],
           ] as const) {
             // Catch at the statement boundary: a later rollback must not hide a
             // silently accepted batch, nor do we require a failed COMMIT to succeed.
@@ -330,7 +342,7 @@ export function storageBackendContract(
             ]);
             expect(
               refused,
-              `contract: ${operation} must reject a batch or empty statement`,
+              `contract: ${operation} must reject a batch, empty statement or NUL: ${JSON.stringify(sql)}`,
             ).toBe(true);
             expect(
               await backend.transaction((tx) => tx.read(select(table))),
