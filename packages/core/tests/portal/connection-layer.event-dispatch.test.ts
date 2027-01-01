@@ -343,6 +343,39 @@ describe('ConnectionLayer event dispatch under load', () => {
     ).toEqual(['e:0', 'e:1', 'e:2']);
   });
 
+  test('a timed-out event keeps its charge without reading then again', async () => {
+    const h = sessionHarness({ eventSendTimeoutMs: 10 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const gate = Promise.withResolvers<void>();
+    const then = gate.promise.then.bind(gate.promise);
+    let reads = 0;
+    // oxlint-disable-next-line unicorn/no-thenable -- expose a second subscription to the original send
+    Reflect.defineProperty(gate.promise, 'then', {
+      get() {
+        if (++reads > 1) throw new Error('then read twice');
+        return then;
+      },
+    });
+    connection.send = () => gate.promise;
+    h.deliver(roomEvent('e:0'));
+    await nextTurn();
+    vi.advanceTimersByTime(10);
+    await nextTurn();
+    expect(reads).toBe(1);
+    expect(h.layer.health().eventBacklog.frames).toBe(1);
+    expect(sendFailures(h.logs())).toMatchObject([
+      { reason: 'the transport did not settle the write within 10ms' },
+    ]);
+
+    gate.reject(new Error('late failure'));
+    await nextTurn();
+    expect(reads).toBe(1);
+    expect(sendFailures(h.logs())).toHaveLength(1);
+    expect(h.layer.health().eventBacklog).toEqual(EMPTY_BACKLOG);
+    await h.layer.stop();
+  });
+
   test('a late send settle after the verdict is consumed, not reported twice', async () => {
     const h = sessionHarness({ eventSendTimeoutMs: 20 });
     await h.layer.start();

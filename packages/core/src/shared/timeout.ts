@@ -4,46 +4,59 @@
  * step that rejected is a logged failure, while a waiter that only ever
  * resolves treats a rejection as "no longer pending".
  */
-export type SettleResult<T> =
+export type SettleResult<T> = Settlement<T> | { status: 'timeout' };
+
+type Settlement<T> =
   | { status: 'settled'; value: T }
-  | { status: 'rejected'; error: unknown }
-  | { status: 'timeout' };
+  | { status: 'rejected'; error: unknown };
 
 /**
- * Races `promise` against `timeoutMs`, reporting which side won.
- *
- * Both outcomes of `promise` are handled here, so a step that loses the race —
- * including one that rejects afterwards — cannot become an unhandled rejection.
- * The timer is cleared in `finally`, so a promise that settles first leaves no
- * pending timer behind (one that fires later would keep the event loop alive).
- *
- * The caller decides what `rejected` means; this function only reports it.
+ * Subscribe once. Even the promise returned by `then` can inherit the same
+ * getter, so neither the deadline nor recovery may subscribe to that chain.
  */
-export async function settleWithin<T>(
+function observe<T>(
   promise: Promise<T>,
-  ms: number,
-): Promise<SettleResult<T>> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<SettleResult<T>>((resolve) => {
-    timer = setTimeout(() => {
-      resolve({ status: 'timeout' });
-    }, ms);
-  });
-  const settled = promise.then(
-    (value): SettleResult<T> => ({ status: 'settled', value }),
-    (error: unknown): SettleResult<T> => ({ status: 'rejected', error }),
-  );
+  settle: (result: Settlement<T>) => void,
+): void {
   try {
-    return await Promise.race([settled, deadline]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
+    void promise.then(
+      (value) => settle({ status: 'settled', value }),
+      (error: unknown) => settle({ status: 'rejected', error }),
+    );
+  } catch (error) {
+    settle({ status: 'rejected', error });
   }
 }
 
-/** One serialized write's outcome: the send's, or the bound's verdict. */
+/**
+ * The deadline ends only the wait. The original subscription still consumes a
+ * late rejection and runs `onSettled` at raw settlement, never on timeout.
+ */
+export function settleWithin<T>(
+  promise: Promise<T>,
+  ms: number,
+  onSettled?: () => void,
+): Promise<SettleResult<T>> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ status: 'timeout' }), ms);
+    observe(promise, (result) => {
+      clearTimeout(timer);
+      try {
+        onSettled?.();
+        resolve(result);
+      } catch (error) {
+        resolve({ status: 'rejected', error });
+      }
+    });
+  });
+}
+
 export type BoundedSendResult = SettleResult<void>;
+
+/** Only a timed-out serialized write needs a fence for its late settlement. */
+type WriteResult =
+  | Settlement<void>
+  | { status: 'timeout'; settled: Promise<void> };
 
 /**
  * The deadline state of the one write a serialized writer has in flight.
@@ -53,7 +66,8 @@ export type BoundedSendResult = SettleResult<void>;
  */
 interface Flight {
   readonly deadline: number;
-  readonly resolve: (result: BoundedSendResult) => void;
+  readonly resolve: (result: WriteResult) => void;
+  onLateSettlement?: () => void;
 }
 
 /**
@@ -86,22 +100,23 @@ export class WriteBound {
    * the timeout — including one that arrives never — cannot surface as an
    * unhandled rejection.
    */
-  wait(pending: Promise<void>, ms: number): Promise<BoundedSendResult> {
+  wait(pending: Promise<void>, ms: number): Promise<WriteResult> {
     const deadline = performance.now() + ms;
     if (this.timer === undefined || deadline < this.armedFor!) {
       this.arm(deadline);
     }
-    let resolveFlight!: (result: BoundedSendResult) => void;
-    const turn = new Promise<BoundedSendResult>((resolve) => {
-      resolveFlight = resolve;
-    });
-    const flight: Flight = { deadline, resolve: resolveFlight };
+    const { promise, resolve } = Promise.withResolvers<WriteResult>();
+    const flight: Flight = { deadline, resolve };
     this.flight = flight;
-    void pending.then(
-      (value) => this.settle(flight, { status: 'settled', value }),
-      (error: unknown) => this.settle(flight, { status: 'rejected', error }),
-    );
-    return turn;
+    observe(pending, (result) => {
+      if (this.flight === flight) {
+        this.flight = undefined;
+        flight.resolve(result);
+      } else {
+        flight.onLateSettlement?.();
+      }
+    });
+    return promise;
   }
 
   /**
@@ -115,15 +130,6 @@ export class WriteBound {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.armedFor = undefined;
-  }
-
-  /** A settle that lost the race — most likely after the timeout — is dropped. */
-  private settle(flight: Flight, result: BoundedSendResult): void {
-    if (this.flight !== flight) {
-      return;
-    }
-    this.flight = undefined;
-    flight.resolve(result);
   }
 
   private onExpired(): void {
@@ -141,7 +147,11 @@ export class WriteBound {
       return;
     }
     this.flight = undefined;
-    flight.resolve({ status: 'timeout' });
+    // Install the fence before the caller resumes: the send may settle in
+    // between the timer firing and the writer starting its recovery window.
+    const settled = Promise.withResolvers<void>();
+    flight.onLateSettlement = settled.resolve;
+    flight.resolve({ status: 'timeout', settled: settled.promise });
   }
 
   private arm(deadline: number): void {

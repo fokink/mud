@@ -765,38 +765,82 @@ describe('ConnectionLayer refusal writes', () => {
     expect(h.controlled.finished).toEqual(['hang', 'work']);
   });
 
-  test('an inherited then getter still controls when the refusal settles', async () => {
-    const h = sessionHarness({ maxQueuedPerConnection: 1 });
-    await h.layer.start();
-    const connection = h.transport.connect('c1');
-    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await h.executing;
-    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
-    const send = connection.send.bind(connection);
-    const gate = Promise.withResolvers<void>();
-    class SendPromise extends Promise<void> {}
-    let reads = 0;
-    // oxlint-disable-next-line unicorn/no-thenable -- this real Promise intentionally overrides then to expose premature reads
-    Reflect.defineProperty(SendPromise.prototype, 'then', {
-      get() {
-        if (++reads > 1) throw new Error('then read twice');
-        return gate.promise.then.bind(gate.promise);
-      },
-    });
-    connection.send = () => SendPromise.resolve();
-    const refusal = h.transport.receive('c1', '{"id":"r","method":"work"}');
-    try {
-      await nextTurn();
-      expect(Bun.peek.status(refusal)).toBe('pending');
-      expect(reads).toBe(1);
-    } finally {
-      gate.resolve();
-      connection.send = send;
-      h.controlled.release();
-      await Promise.all([refusal, running, queued]);
-      await h.layer.stop();
-    }
-  });
+  test.each([
+    { chain: 'native', timeout: false, reject: false },
+    { chain: 'native', timeout: true, reject: false },
+    { chain: 'subclass', timeout: false, reject: true },
+    { chain: 'subclass', timeout: true, reject: true },
+  ])(
+    'an inherited then getter still controls when the refusal settles ($chain, timeout: $timeout, reject: $reject)',
+    async ({ chain, timeout, reject }) => {
+      const h = sessionHarness({
+        maxQueuedPerConnection: 1,
+        eventSendTimeoutMs: 10,
+      });
+      await h.layer.start();
+      const connection = h.transport.connect('c1');
+      const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+      await h.executing;
+      const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+      const send = connection.send.bind(connection);
+      class SendPromise extends Promise<void> {}
+      // Even the promise returned by then can inherit the same getter.
+      const gate = (
+        chain === 'native' ? Promise : SendPromise
+      ).withResolvers<void>();
+      const then = gate.promise.then.bind(gate.promise);
+      let reads = 0;
+      // oxlint-disable-next-line unicorn/no-thenable -- this real Promise intentionally overrides then to expose premature reads
+      Reflect.defineProperty(SendPromise.prototype, 'then', {
+        get() {
+          if (++reads > 1) throw new Error('then read twice');
+          return then;
+        },
+      });
+      connection.send = () => SendPromise.resolve();
+      vi.useFakeTimers();
+      const refusal = h.transport.receive('c1', '{"id":"r","method":"work"}');
+      try {
+        await nextTurn();
+        expect(Bun.peek.status(refusal)).toBe('pending');
+        expect(reads).toBe(1);
+        if (timeout) {
+          vi.advanceTimersByTime(10);
+          await refusal;
+        }
+        const writes = h.layer['host'].refusals.get(connection);
+        expect(writes?.inFlight).toBe(1);
+        if (reject) gate.reject(new Error('send failed'));
+        else gate.resolve();
+        await refusal;
+        await nextTurn();
+        expect(reads).toBe(1);
+        expect(writes?.inFlight).toBe(0);
+        const failures = h
+          .logs()
+          .filter((line) => line.code === 'TRANSPORT_SEND_FAILED');
+        if (timeout || reject) {
+          expect(failures).toMatchObject([
+            {
+              stage: 'send',
+              reason: timeout
+                ? 'the transport did not settle the write within 10ms'
+                : 'send failed',
+            },
+          ]);
+        } else {
+          expect(failures).toEqual([]);
+        }
+      } finally {
+        vi.useRealTimers();
+        gate.resolve();
+        connection.send = send;
+        h.controlled.release();
+        await Promise.all([refusal, running, queued]);
+        await h.layer.stop();
+      }
+    },
+  );
 
   test('raw refusal settlement releases capacity before diagnostic completion', async () => {
     const h = sessionHarness({ maxQueuedPerConnection: 1 });

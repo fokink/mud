@@ -173,13 +173,12 @@ export class ConnectionWriter {
     const recovery = Promise.withResolvers<void>();
     const timer = setTimeout(recovery.resolve, timeoutMs);
     timer.unref();
-    const release = (): void => {
+    void written.settled.then(() => {
       clearTimeout(timer);
       this.unfinished = undefined;
-    };
-    const settled = pending.then(release, release);
-    void settled.then(recovery.resolve);
-    this.unfinished = { status: 'timeout', settled, grace: recovery.promise };
+      return recovery.resolve();
+    });
+    this.unfinished = { ...written, grace: recovery.promise };
     return this.unfinished;
   }
 
