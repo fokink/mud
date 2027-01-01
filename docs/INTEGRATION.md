@@ -37,6 +37,8 @@
 
 Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/README.md) 或 [TelnetTransport](../packages/connector-telnet/README.md)。两者都实现 `@fokink/mud-core` 的 `Transport` 接口，默认监听 `hostname: '127.0.0.1'`、`port: 0`（系统分配端口），可传入 `logger`。仅 WebSocket 使用 `path` 筛选 Upgrade 请求。空闲、背压和发送选项见[等待超时与底层发送](#等待超时与底层发送)。
 
+直接管理这两种传输时，请在回调外执行 `await transport.stop()`。在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()` 会形成循环等待，因为 `stop()` 要等当前回调结束。由连接层管理时，使用 [`layer.stop()`](#停止与故障)。
+
 `@fokink/mud-connector-telnet` 在 TCP 上按行收发。默认 JSON 编解码器可直接使用；自定义 `Codec` 也须保证一帧一行。
 
 - 入站接受 LF 或 CRLF，按 UTF-8 解码，空行也交付。出站 `send(string | Uint8Array)` 拒绝含 CR、LF 或超过 `maxMessageBytes` 的消息体，将每个 IAC 字节转义为两个 IAC 后追加 CRLF。

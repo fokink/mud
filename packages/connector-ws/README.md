@@ -26,4 +26,6 @@ await new Promise<void>((resolve) => {
 await transport.stop();
 ```
 
+停服时请在回调外执行 `await transport.stop()`。不要在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()`：`stop()` 也要等当前回调结束，会形成循环等待。
+
 示例只演示传输层。将 `WsTransport` 交给 Portal 管理时，见[双进程装配](https://github.com/fokink/mud/blob/main/docs/INTEGRATION.md#进程装配)和[发送等待与背压](https://github.com/fokink/mud/blob/main/docs/INTEGRATION.md#等待超时与底层发送)。
