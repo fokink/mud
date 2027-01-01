@@ -262,6 +262,40 @@ describe('game-slice control endpoint', () => {
     }),
   );
 
+  test.each([
+    { reason: 'a rejected spawn', command: [], cause: expect.any(TypeError) },
+    {
+      reason: 'exit 0 before readiness',
+      command: [process.execPath, '-e', 'process.exit(0)'],
+      cause: expect.objectContaining({
+        message: expect.stringContaining('before listening'),
+      }),
+    },
+  ])(
+    'releases fixture data without a PID after $reason',
+    async ({ command, cause }) => {
+      const db = tempDatabase();
+      try {
+        const failure = await rejectionOf(
+          startPortal(fixtureData(db.directory), false, {
+            command: [...command],
+            readyTimeoutMs: EOF_READY_TIMEOUT_MS,
+          }),
+        );
+        expect(failure).not.toBeInstanceOf(AggregateError);
+        expect(failure.cause).toEqual(cause);
+        expect(failure.message).toContain(`removed data dir ${db.directory}`);
+        expect(existsSync(db.directory)).toBe(false);
+      } finally {
+        db.remove();
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [EOF_READY_TIMEOUT_MS],
+      cleanupMs: STOP_BUDGET_MS,
+    }),
+  );
+
   test(
     'reaps a Server named only on the final unterminated line and reports forced retention',
     async () => {
@@ -306,6 +340,26 @@ describe('game-slice control endpoint', () => {
     }),
   );
 
+  test('preserves both errors in order when startup and cleanup throw synchronously', async () => {
+    const startupError = new Error('fixture directory unavailable');
+    const cleanupError = new Error('fixture cleanup failed');
+    const data: PortalData = {
+      get directory(): never {
+        throw startupError;
+      },
+      cleanup(stop) {
+        expect(stop).toBe('not spawned');
+        throw cleanupError;
+      },
+    };
+    const failure = await rejectionOf(startPortal(data, true));
+    if (!(failure instanceof AggregateError)) throw failure;
+    expect(failure.errors).toHaveLength(2);
+    expect(failure.errors[0]).toBe(startupError);
+    expect(failure.errors[1]).toBe(cleanupError);
+    expect(failure.cause).toBe(cleanupError);
+  });
+
   test(
     'reports both failures and retains the data when startup cleanup throws',
     async () => {
@@ -324,10 +378,17 @@ describe('game-slice control endpoint', () => {
           }),
         );
         expect(failure).toBeInstanceOf(AggregateError);
+        if (!(failure instanceof AggregateError)) throw failure;
+        expect(failure.errors).toHaveLength(2);
+        expect(failure.errors[0]).toBeInstanceOf(Error);
+        expect(messageOf(failure.errors[0])).toContain('before listening');
+        expect(failure.errors[1]).toBe(failure.cause);
         expect(failure.message).toContain('before listening');
         expect(failure.message).toContain(cleanupError.message);
         expect(failure.message).toContain(`kept data dir ${db.directory}`);
         expect(failure.cause).toMatchObject({ cause: cleanupError });
+        if (!(failure.cause instanceof Error)) throw failure;
+        expect(failure.cause.cause).toBe(cleanupError);
         expect(existsSync(db.directory)).toBe(true);
       } finally {
         db.remove();
