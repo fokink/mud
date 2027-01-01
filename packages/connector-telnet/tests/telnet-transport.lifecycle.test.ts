@@ -18,6 +18,17 @@ import { startTransport, until } from './support/telnet-transport.ts';
 const handlers = { onConnect() {}, onMessage() {}, onDisconnect() {} };
 
 describe('Telnet test client', () => {
+  test('dials the configured hostname', async () => {
+    const hostname = rebindHostname();
+    await using server = await startTransport({ hostname });
+    const { socket, connection, closed } = await server.connect();
+    expect(socket.remoteAddress).toBe(hostname);
+    socket.end();
+    await closed;
+    await until(() => server.disconnected.length === 1, 'onDisconnect');
+    expect(server.disconnected[0].connection).toBe(connection);
+  });
+
   test('a failed dial does not take the next connection', async () => {
     await using server = await startTransport();
     const failure = new Error('dial failed');

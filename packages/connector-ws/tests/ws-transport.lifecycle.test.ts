@@ -13,6 +13,7 @@ import { WsTransport } from '../src/ws-transport.ts';
 import {
   clientFailure,
   first,
+  rawClient,
   recorder,
   safeStop,
   startTransport,
@@ -56,6 +57,27 @@ describe('WsTransport lifecycle', () => {
     try {
       await transport.start(recorder().handlers);
       expect(transport.port).toBeGreaterThan(0);
+    } finally {
+      await safeStop(transport);
+    }
+  });
+
+  test('WebSocket and raw clients dial the configured hostname', async () => {
+    const hostname = rebindHostname();
+    const { transport, recorded, url } = await startTransport({ hostname });
+    try {
+      const endpoint = new URL(url);
+      const client = await openClient(url);
+      const socket = await rawClient(Number(endpoint.port), hostname);
+      try {
+        await until(() => recorded.connected.length === 2, 'both upgrades');
+        expect(endpoint.hostname).toBe(hostname);
+        expect(socket.remoteAddress).toBe(hostname);
+      } finally {
+        client.close();
+        socket.destroy();
+      }
+      await until(() => recorded.disconnected.length === 2, 'both closes');
     } finally {
       await safeStop(transport);
     }
