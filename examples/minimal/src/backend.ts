@@ -1,9 +1,9 @@
 import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 
 /**
- * Opens the players database and creates its schema. Kept apart from
- * `server.ts`, which starts the Server when imported, so the failure path is
- * testable.
+ * Opens the players database and creates its schema. Keeping setup separate
+ * from `server.ts` lets tests exercise the failure path in isolation.
+ * `server.ts` starts the Server only when run directly.
  */
 export async function openPlayersBackend(
   filename: string,
