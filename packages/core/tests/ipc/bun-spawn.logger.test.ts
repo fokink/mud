@@ -1,21 +1,41 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempDisposableSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { withDeadline } from '@fokink/mud-test-support';
 
 import { spawnBunServer } from '../../src/ipc/bun-spawn.ts';
 import type { LogFields, Logger } from '../../src/logging/types.ts';
 
-/**
- * The child drops the IPC pipe before exiting, which is the only way
- * `IPC_SERVER_EXITED` is produced: a process that exits after its channel is
- * already closed. The delay keeps "disconnect" ahead of "exit" instead of
- * racing them on the same event.
- */
 const CHILD_EXIT_CODE = 4;
-const DISCONNECT_THEN_EXIT = [
-  'process.disconnect();',
-  `setTimeout(() => process.exit(${String(CHILD_EXIT_CODE)}), 20);`,
-].join(' ');
+
+/**
+ * The warning requires the parent to observe disconnect before exit. A child
+ * timer cannot order those callbacks when the parent is descheduled. Arm the
+ * watcher before disconnecting and release it only from the parent's onClose.
+ */
+function exitGate(exitCode: number) {
+  const directory = mkdtempDisposableSync(join(tmpdir(), 'ipc-exit-'));
+  const release = join(directory.path, 'exit');
+  let disposed = false;
+  return {
+    entry: `
+      const { existsSync, watch } = require('node:fs');
+      watch(${JSON.stringify(directory.path)}, () => {
+        if (existsSync(${JSON.stringify(release)})) process.exit(${String(exitCode)});
+      });
+    `,
+    release: () => {
+      // A kill on timeout can notify onClose after the test has unwound.
+      if (!disposed) writeFileSync(release, '');
+    },
+    [Symbol.dispose]() {
+      disposed = true;
+      directory.remove();
+    },
+  };
+}
 
 const DISCONNECT_REASON = 'ipc channel disconnected';
 
@@ -56,13 +76,14 @@ describe('spawnBunServer', () => {
   ] as const)(
     'warns on disconnect after shutdown with %s (exit %i)',
     async (_, exitCode, reply) => {
+      using gate = exitGate(exitCode);
       const entry = `
+        ${gate.entry}
         process.on('message', message => {
           if (message.type !== 'shutdown') return;
           const reply = ${JSON.stringify(reply)};
           if (reply) process.send(reply);
           process.disconnect();
-          setTimeout(() => process.exit(${String(exitCode)}), 30);
         });
       `;
       const warns: WarnCall[] = [];
@@ -70,6 +91,7 @@ describe('spawnBunServer', () => {
         command: [process.execPath, '-e', entry],
         logger: throwingLogger(warns),
       });
+      server.channel.onClose(gate.release);
       const replies: unknown[] = [];
       server.channel.onMessage((message) => {
         replies.push(message);
@@ -104,6 +126,7 @@ describe('spawnBunServer', () => {
     // raised where a real caller would see it escape the exit handler.
     // `Bun.spawn` is patched for this case only; the bounded exit wait keeps
     // the `finally` below reachable even when no exit event arrives.
+    using gate = exitGate(CHILD_EXIT_CODE);
     const originalSpawn = Bun.spawn;
     const exitObserved = Promise.withResolvers<void>();
     let exitHandlerError: unknown;
@@ -133,13 +156,20 @@ describe('spawnBunServer', () => {
 
     const warns: WarnCall[] = [];
     try {
+      using cleanup = new DisposableStack();
       const server = spawnBunServer({
-        command: [process.execPath, '-e', DISCONNECT_THEN_EXIT],
+        command: [
+          process.execPath,
+          '-e',
+          `${gate.entry} process.disconnect();`,
+        ],
         logger: throwingLogger(warns),
       });
+      cleanup.defer(() => server.kill());
       const closes: string[] = [];
       server.channel.onClose((reason) => {
         closes.push(reason);
+        gate.release();
       });
 
       // `server.exited` is served by the patched spawn above. A lost exit event

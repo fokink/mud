@@ -9,6 +9,7 @@ import {
   CLOSE_WAIT_MS,
   EXIT_TIMEOUT_MS,
   expectNoLifecycleLeftovers,
+  expectPortalListeners,
   finishChild,
   listeningPorts,
   logAfterStartup,
@@ -16,7 +17,6 @@ import {
   LOG_TRIGGER_TIMEOUT_MS,
   PORTAL,
   PORT_PROBE_TIMEOUT_MS,
-  portOpen,
   PROCESS_DEADLINE_MS,
   portalAddresses,
   readProcessOutput,
@@ -80,9 +80,7 @@ describe('hot-switch drill lifecycle', () => {
         );
         const ports = listeningPorts(stdout);
         expect(ports).toHaveLength(2);
-        for (const port of ports) {
-          expect(await portOpen(port)).toBe(true);
-        }
+        const expectReleased = await expectPortalListeners(ports);
         child.kill('SIGINT');
         expect(
           await withDeadline(
@@ -103,8 +101,8 @@ describe('hot-switch drill lifecycle', () => {
             'ready stderr',
           ),
         ).toContain('interrupted by SIGINT');
-        expect(taggedProcesses(tag)).toEqual([]);
-        await expectNoLifecycleLeftovers(stdout, dirsBefore, tag, sandbox);
+        expectReleased();
+        expectNoLifecycleLeftovers(dirsBefore, tag, sandbox);
       } catch (error) {
         failure = error;
         throw error;
@@ -117,9 +115,8 @@ describe('hot-switch drill lifecycle', () => {
       }
     },
     realProcessTestTimeout({
-      // Two port checks precede SIGINT and two verify release after the shared
-      // deadline; finishChild has its own settle bound.
-      waitsMs: [PROCESS_DEADLINE_MS, 4 * PORT_PROBE_TIMEOUT_MS],
+      // Only the two reachability checks before SIGINT need socket timeouts.
+      waitsMs: [PROCESS_DEADLINE_MS, 2 * PORT_PROBE_TIMEOUT_MS],
       cleanupMs: SETTLE_TIMEOUT_MS,
     }),
   );
@@ -173,8 +170,7 @@ describe('hot-switch drill lifecycle', () => {
         );
         expect(code).not.toBe(0);
         expect(stderr).toContain('stdout closed');
-        expect(taggedProcesses(tag)).toEqual([]);
-        await expectNoLifecycleLeftovers('', dirsBefore, tag, sandbox);
+        expectNoLifecycleLeftovers(dirsBefore, tag, sandbox);
       } catch (error) {
         failure = error;
         throw error;
@@ -281,9 +277,10 @@ describe('hot-switch drill lifecycle', () => {
         // was cancelled; only the explicit trigger below may hit broken stdout.
         expect(child.exitCode).toBeNull();
         expect(child.signalCode).toBeNull();
-        for (const address of [addresses.url, addresses.controlUrl]) {
-          expect(await portOpen(Number(new URL(address).port))).toBe(true);
-        }
+        const expectReleased = await expectPortalListeners([
+          Number(new URL(addresses.url).port),
+          Number(new URL(addresses.controlUrl).port),
+        ]);
         await logAfterStartup(
           trigger,
           addresses,
@@ -302,9 +299,7 @@ describe('hot-switch drill lifecycle', () => {
         expect(code).not.toBe(0);
         expect(stderr).toContain('stdout closed');
         expect(taggedProcesses(tag)).toEqual([]);
-        for (const address of [addresses.url, addresses.controlUrl]) {
-          expect(await portOpen(Number(new URL(address).port))).toBe(false);
-        }
+        expectReleased();
       } catch (error) {
         failure = error;
         throw error;

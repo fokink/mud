@@ -1,6 +1,7 @@
 import { expect } from 'bun:test';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
+import { endianness } from 'node:os';
 import { join } from 'node:path';
 
 import { withDeadline } from '@fokink/mud-test-support';
@@ -123,6 +124,47 @@ export function listeningPorts(output: string): number[] {
   return [...ports];
 }
 
+// Linux /proc/net/tcp lists the IPv4 address in host byte order, TCP_LISTEN
+// as 0A and the socket inode in column 10. A port alone can belong to a new
+// Portal as soon as the original listener closes, even before its owner exits.
+function loopbackListeners(ports: readonly number[]): Map<number, string> {
+  const address = endianness() === 'LE' ? '0100007F:' : '7F000001:';
+  const listeners = new Map<number, string>();
+  const tcp = readFileSync('/proc/net/tcp', 'utf8');
+  if (!tcp.includes('inode'))
+    throw new Error('cannot read TCP listener inodes');
+  for (const line of tcp.split('\n')) {
+    if (!line.includes(' 0A ')) continue;
+    const fields = line.trim().split(/\s+/);
+    const local = fields[1];
+    if (fields[3] !== '0A' || !local?.startsWith(address)) continue;
+    const port = Number.parseInt(local.slice(address.length), 16);
+    if (!ports.includes(port)) continue;
+    const inode = fields[9];
+    if (!inode || inode === '0' || listeners.has(port)) {
+      throw new Error(`cannot identify a unique listener on port ${port}`);
+    }
+    listeners.set(port, inode);
+  }
+  return listeners;
+}
+
+export async function expectPortalListeners(ports: readonly number[]) {
+  const before = loopbackListeners(ports);
+  for (const port of ports) {
+    expect(before.has(port), `listener on port ${port}`).toBe(true);
+    expect(await portOpen(port)).toBe(true);
+  }
+  return () => {
+    const after = loopbackListeners(ports);
+    for (const port of ports) {
+      expect(after.get(port), `original listener on port ${port}`).not.toBe(
+        before.get(port),
+      );
+    }
+  };
+}
+
 export function portOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect({ host: '127.0.0.1', port });
@@ -213,19 +255,15 @@ export async function finishChild(
  * `directory` is the test's own TMPDIR: the shared one also holds concurrent
  * runs' directories under the same prefix.
  */
-export async function expectNoLifecycleLeftovers(
-  output: string,
+export function expectNoLifecycleLeftovers(
   dirsBefore: ReadonlySet<string>,
   tag: string,
   directory: string,
-): Promise<void> {
+): void {
   const leaked = [...tempDirs(directory)].filter(
     (name) => !dirsBefore.has(name),
   );
   expect(leaked).toEqual([]);
-  for (const port of listeningPorts(output)) {
-    expect(await portOpen(port)).toBe(false);
-  }
   expect(taggedProcesses(tag)).toEqual([]);
 }
 
