@@ -21,9 +21,11 @@ test.each(['local', 'peer'])(
       const reasons = [];
       channel.onClose(reason => reasons.push(reason));
       channel.onClose(reason => reasons.push(reason));
-      console.log(reasons.length);
+      process.stdout.write(String(reasons.length));
     `,
       ],
+      // Bun's parallel workers force colors on a TTY, even for piped children.
+      env: { ...process.env, FORCE_COLOR: '1' },
       ipc: (_, peer) => peer.disconnect(),
       stdout: 'pipe',
     });
@@ -31,7 +33,7 @@ test.each(['local', 'peer'])(
       expect(await withDeadline(child.exited, 2000, 'child did not exit')).toBe(
         0,
       );
-      expect((await new Response(child.stdout).text()).trim()).toBe(
+      expect(await new Response(child.stdout).text()).toBe(
         side === 'peer' ? '1' : '0',
       );
     } finally {
