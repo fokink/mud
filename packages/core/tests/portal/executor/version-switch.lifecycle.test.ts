@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 import {
   advanceTimersByTime,
+  nextTurn,
   rejectionOf,
   silentLogger,
 } from '@fokink/mud-test-support';
@@ -11,8 +12,10 @@ import type {
 import { IpcExecutor } from '../../../src/portal/executor/ipc-executor.ts';
 import { EXIT_WAIT_TIMEOUT_MS } from '../../../src/shared/budget.ts';
 import {
+  expectHandshake,
   failureOf,
   flushMicrotasks,
+  flushUntil,
   harness,
   request,
   requestIds,
@@ -54,6 +57,11 @@ function lifecycleHarness(
     },
   });
   return { ...h, executor };
+}
+
+function overrideRegistration(register: () => unknown) {
+  return (handle: SpawnedServer) =>
+    Reflect.set(handle, 'onExitRecorded', register);
 }
 
 const shapes = ['native', 'subclass', 'proxy', 'thenable', 'delayed'] as const;
@@ -688,43 +696,77 @@ describe('failed switch lifecycle ownership', () => {
     },
   );
 
-  test.each(['missing', 'already claimed'])(
-    'an invalid staged subscription (%s) cannot handshake or retire the serving writer',
-    async (fault) => {
-      const h = harness({ readyOnActivate: true });
+  test('a staged subscription returning synchronous true allows the new writer to serve', async () => {
+    const h = harness({ readyOnActivate: true });
+    try {
       await h.executor.start(h.receive);
-      const old = serverAt(h, 0);
-      const failure = rejectionOf(
-        h.executor.switchTo({
-          spawn() {
-            const staged = h.makeServer();
-            if (fault === 'missing')
-              Reflect.deleteProperty(staged, 'onExitRecorded');
-            else staged.onExitRecorded(() => {});
-            return staged;
-          },
-        }),
-      );
-      const queued = h.executor.execute(request());
-      const staged = serverAt(h, 1);
-      // Rejection must trigger a kill without waiting for the exit it causes.
-      expect(staged.killCount).toBe(1);
-      expect(await failure).toMatchObject({
-        details: {
-          stage: 'preparing',
-          previousServing: true,
-          rolledBack: false,
-        },
-      });
-      expect(messagesTo(staged)).toEqual([]);
-      expect(staged.killCount).toBe(1);
-      expect(messagesTo(old)).not.toContain('shutdown');
-      expect(requestMessages(old)).toMatchObject([
-        { requestId: 'req-1', replayCount: 0 },
-      ]);
-      old.send(successMessage('req-1', 1, 'old'));
-      expect(await queued).toEqual({ ok: true, result: 'old' });
+      const handle = h.makeServer();
+      using register = vi.spyOn(handle, 'onExitRecorded');
+      await h.executor.switchTo({ spawn: () => handle });
+      expect(register).toHaveReturnedWith(true);
+      expectHandshake(serverAt(h, 1), true);
+      expect(h.executor.health().ready).toBe(true);
+    } finally {
       await h.executor.close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  const invalidSubscriptions: [string, (handle: SpawnedServer) => void][] = [
+    ['missing', (handle) => Reflect.deleteProperty(handle, 'onExitRecorded')],
+    ['already claimed', (handle) => handle.onExitRecorded(() => {})],
+    [
+      'rejected promise',
+      overrideRegistration(() =>
+        Promise.reject(new Error('exit registration rejected')),
+      ),
+    ],
+    [
+      'pending promise',
+      overrideRegistration(() => Promise.withResolvers<boolean>().promise),
+    ],
+    ['number 1', overrideRegistration(() => 1)],
+    ['boxed true', overrideRegistration(() => new Boolean(true))],
+  ];
+  test.each(invalidSubscriptions)(
+    'an invalid staged subscription (%s) cannot handshake or retire the serving writer',
+    async (_, adapt) => {
+      const h = harness({ readyOnActivate: true });
+      try {
+        await h.executor.start(h.receive);
+        const old = serverAt(h, 0);
+        const handle = h.makeServer();
+        adapt(handle);
+        const failure = rejectionOf(
+          h.executor.switchTo({ spawn: () => handle }),
+        );
+        const queued = h.executor.execute(request());
+        const staged = serverAt(h, 1);
+        // Kill synchronously, without waiting for registration or process exit.
+        expect(staged.killCount).toBe(1);
+        await flushUntil(() => Bun.peek.status(failure) !== 'pending');
+        expect(await failure).toMatchObject({
+          details: {
+            stage: 'preparing',
+            previousServing: true,
+            rolledBack: false,
+          },
+        });
+        expect(messagesTo(staged)).toEqual([]);
+        expect(staged.killCount).toBe(1);
+        expect(Bun.peek.status(staged.handle.exited)).toBe('fulfilled');
+        expect(messagesTo(old)).not.toContain('shutdown');
+        expect(requestMessages(old)).toMatchObject([
+          { requestId: 'req-1', replayCount: 0 },
+        ]);
+        old.send(successMessage('req-1', 1, 'old'));
+        expect(await queued).toEqual({ ok: true, result: 'old' });
+      } finally {
+        await h.executor.close();
+      }
+      expect(vi.getTimerCount()).toBe(0);
+      // Let Bun report an unhandled registration rejection in this test, after cleanup.
+      await nextTurn();
     },
   );
 
