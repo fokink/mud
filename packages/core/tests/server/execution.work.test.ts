@@ -322,6 +322,30 @@ describe('Server internal work', () => {
     expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
   });
 
+  test('a throwing signal getter releases the only work slot before returning failure', async () => {
+    const backend = new MemoryStorageBackend();
+    const { execution } = harness({ backend, maxPendingWork: 1 });
+    const { signal } = new AbortController();
+    Object.defineProperty(signal, 'aborted', {
+      get() {
+        throw new Error('signal unavailable');
+      },
+    });
+    expect(
+      await execution.runWork('clock', () => undefined, { signal }),
+    ).toMatchObject({
+      ok: false,
+      code: 'WORK_FAILED',
+      reason: 'signal unavailable',
+    });
+    expect(execution.pending.pendingWork).toBe(0);
+    expect(await execution.runWork('clock', () => undefined)).toMatchObject({
+      ok: true,
+    });
+    await execution.drain();
+    expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
+  });
+
   test('a stopped abort event cannot hide cancellation before commit', async () => {
     const cancel = new AbortController();
     cancel.signal.addEventListener('abort', (event) =>

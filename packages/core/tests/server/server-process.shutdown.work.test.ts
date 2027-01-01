@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 
-import { isRecord, nextTurn } from '@fokink/mud-test-support';
+import {
+  advanceTimersByTime,
+  isRecord,
+  nextTurn,
+  sleep,
+} from '@fokink/mud-test-support';
 
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
+import {
+  activate,
+  activationHarness,
+  grant,
+  hello,
+} from '../support/server-process.activation.ts';
 import {
   publicMethod,
   requestMessage,
@@ -13,6 +24,64 @@ import {
 describe('runServerProcess shutdown tracks actual resource use', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  test('shutdown keeps its budget and outcome if stopping work disconnects IPC', async () => {
+    const events: string[] = [];
+    const backend = new MemoryStorageBackend();
+    const h = activationHarness({
+      abortTimeoutMs: 5,
+      createBackend: async () => ({
+        capabilities: () => backend.capabilities(),
+        transaction: (run) => backend.transaction(run),
+        async close() {
+          events.push('close');
+          await backend.close();
+        },
+      }),
+      allowWork: () => true,
+      extensions: [
+        {
+          name: 'clock',
+          register(_, context) {
+            context.onDispose(async () => {
+              await sleep(30);
+              events.push('disposed');
+            });
+          },
+          startWork({ stopping }) {
+            stopping.addEventListener('abort', () => {
+              events.push('stop');
+              h.portal.close('disconnected while stopping');
+            });
+          },
+        },
+      ],
+    });
+    hello(h);
+    activate(h);
+    await nextTurn();
+    grant(h);
+    const outcome = h.done.then(
+      () => 'resolved',
+      (error: unknown) => error,
+    );
+    h.portal.send({ type: 'shutdown', timeoutMs: 200 });
+    await advanceTimersByTime(10);
+    expect(Bun.peek.status(h.done)).toBe('pending');
+    expect(events).toEqual(['stop']);
+    await advanceTimersByTime(20);
+    expect(await outcome).toBe('resolved');
+    expect(events).toEqual(['stop', 'disposed', 'close']);
+    expect(
+      h
+        .logs()
+        .filter(
+          ({ code }) =>
+            code === 'EXTENSION_DISPOSE_TIMEOUT' ||
+            code === 'STORAGE_CLOSE_TIMEOUT',
+        ),
+    ).toEqual([]);
+  });
 
   test.each(['timeout', 'cancel'] as const)(
     'after %s, shutdown counts the pending request until the handler and transaction finish',

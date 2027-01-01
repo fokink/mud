@@ -120,6 +120,54 @@ function stopAsTheStartReturns(stop: (portal: IpcChannel) => void) {
 describe('stop requests while the start is running', () => {
   afterEach(() => vi.useRealTimers());
 
+  test('a subscription throwing after replay aborts startup and closes a late backend', async () => {
+    vi.useFakeTimers();
+    const failure = new Error('subscription failed after replay');
+    const storage = countedBackend();
+    const creation = Promise.withResolvers<StorageBackend>();
+    const stalled = stalledExtension();
+    const events: string[] = [];
+    const h = activationHarness({
+      buffered: [{ type: 'hello' }],
+      respond(message, portal) {
+        if (message.type === 'prepared') portal.send({ type: 'activate' });
+      },
+      wrapChannel: (channel) => ({
+        ...channel,
+        onMessage(handler) {
+          channel.onMessage(handler);
+          throw failure;
+        },
+      }),
+      abortTimeoutMs: BUDGET_MS,
+      createBackend({ signal, onDispose }) {
+        signal.addEventListener('abort', () => events.push('abort'));
+        onDispose(() => {
+          events.push('dispose');
+        });
+        return creation.promise;
+      },
+      extensions: [stalled.extension],
+    });
+    const rejected = rejectionOf(h.done);
+    expect(events).toContain('abort');
+    await advanceTimersByTime(BUDGET_MS - 1);
+    expect(Bun.peek.status(h.done)).toBe('pending');
+    await advanceTimersByTime(1);
+    expect(await rejected).toBe(failure);
+    expect(h.created()).toBe(1);
+    expect(events).toEqual(['abort', 'dispose']);
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_CREATE_TIMEOUT'),
+    ).toHaveLength(1);
+    expect(() => hello(h)).toThrow(/closed/);
+    creation.resolve(storage.backend);
+    await flushMicrotasks();
+    expect(storage.closes()).toBe(1);
+    expect(stalled.started()).toBe(false);
+    expect(types(h)).toEqual(['prepared']);
+  });
+
   test('a close in the prepare log prevents sending prepared even during buffered hello replay', async () => {
     const attempted: string[] = [];
     const h = activationHarness({

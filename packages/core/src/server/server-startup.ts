@@ -120,6 +120,7 @@ export class ServerStartup {
     }
     let runtime: Runtime;
     let skippedExtensions: number;
+    let totalExtensions: number;
     try {
       // The backend self-checks its declaration before any
       // handler can see it. A declaration the framework cannot reason about is
@@ -162,8 +163,10 @@ export class ServerStartup {
       // Every Extension is checked against the backend and
       // registered before Portal can deliver anything.
       try {
+        const { extensions, allowWork } = options;
+        totalExtensions = extensions.length;
         skippedExtensions = await registerExtensions(
-          options,
+          { extensions, allowWork },
           triggers,
           dispatcher,
           checked.capabilities,
@@ -182,15 +185,12 @@ export class ServerStartup {
     if (this.released) {
       throw releasedError();
     }
-    if (
-      skippedExtensions > 0 &&
-      skippedExtensions === options.extensions.length
-    ) {
+    if (skippedExtensions > 0 && skippedExtensions === totalExtensions) {
       // Still ready: a Server with no handlers answers every request with
       // UNKNOWN_METHOD, which is diagnosable, whereas refusing to start would
       // take down a process the Portal is waiting on. The line is the signal.
       logger.warn(
-        { total: options.extensions.length, skipped: skippedExtensions },
+        { total: totalExtensions, skipped: skippedExtensions },
         'no extension registered: every extension was skipped',
       );
     }
@@ -232,7 +232,10 @@ function releasedError(): Error {
  * Stops at the first `register` still pending when `released` aborts.
  */
 async function registerExtensions(
-  { extensions, allowWork }: ServerProcessOptions,
+  {
+    extensions,
+    allowWork,
+  }: Pick<ServerProcessOptions, 'extensions' | 'allowWork'>,
   triggers: Trigger[],
   dispatcher: Dispatcher,
   capabilities: StorageCapabilities,

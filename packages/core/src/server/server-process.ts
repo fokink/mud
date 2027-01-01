@@ -186,11 +186,17 @@ class ServerProcess {
       await this.begin();
     } catch (error) {
       this.parentWatch.stop();
-      // The failure is already reported. Marking the close as ours keeps the
-      // early `onClose` handler from logging a second, misleading
-      // `IPC_CHANNEL_CLOSED` for the link this line closes.
-      this.phase = 'shutting-down';
-      this.closeChannel('startup failed', 'startup');
+      // A subscription can throw after synchronously replaying activate. Stop
+      // that acquisition before a continuation can register extensions. A
+      // normal activation failure already owns its cleanup and signal.
+      const target = this.closeTarget;
+      if (target !== undefined && this.phase !== 'shutting-down') {
+        this.enterShuttingDown();
+        await this.abort(target, messageOf(error), 'channel-closed');
+      } else {
+        this.phase = 'shutting-down';
+        this.closeChannel('startup failed', 'startup');
+      }
       throw error;
     }
     try {
@@ -213,7 +219,7 @@ class ServerProcess {
    * Portal left behind, and nothing else would ever tell it to stop. It is
    * unref'd, so it does not keep the process alive on its own.
    */
-  private async begin(): Promise<void> {
+  private begin(): Promise<void> {
     this.parentWatch.start();
     // onMessage can replay the whole handshake. Observe a close even inside it.
     this.channel.onClose((reason) => {
@@ -227,7 +233,7 @@ class ServerProcess {
     this.channel.onMessage((raw) => {
       this.onMessage(raw);
     });
-    await this.activation.promise;
+    return this.activation.promise;
   }
 
   /**
@@ -248,7 +254,7 @@ class ServerProcess {
     );
     const target = this.closeTarget;
     if (target !== undefined) {
-      this.abort(target, reason, 'parent-gone');
+      void this.abort(target, reason, 'parent-gone');
       return;
     }
     // Before activation there is no storage to drain, but `run()` is
@@ -269,11 +275,11 @@ class ServerProcess {
     target: CloseTarget,
     reason: string,
     trigger: StartupAbortTrigger,
-  ): void {
+  ): Promise<void> {
     if ('startup' in target) {
       this.takeOver(target.startup, trigger, reason);
     }
-    void this.shutdown.abort(target, reason);
+    return this.shutdown.abort(target, reason);
   }
 
   /**
@@ -538,7 +544,7 @@ class ServerProcess {
         : 'ipc channel closed; server stopping',
     );
     if (target !== undefined) {
-      this.abort(target, reason, 'channel-closed');
+      void this.abort(target, reason, 'channel-closed');
       return;
     }
     this.activation.reject(new ServerChannelClosedError(reason));
@@ -552,7 +558,7 @@ class ServerProcess {
     const failure = `message handler failed: ${reason}`;
     const target = this.closeTarget;
     if (target !== undefined) {
-      this.abort(target, failure, 'channel-closed');
+      void this.abort(target, failure, 'channel-closed');
       return;
     }
     this.closeChannel(failure, 'abort');

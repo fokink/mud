@@ -16,12 +16,7 @@ import { report, resultEnvelope } from './request-result-writer.ts';
 
 interface PendingRequest {
   readonly message: RequestMessage;
-  started: boolean;
-  /**
-   * An accepted cancel retires this attempt. Before dispatch it skips work;
-   * after dispatch it suppresses the result, even if COMMIT already started.
-   */
-  cancelledCode: string | undefined;
+  readonly admission: Admission;
   duplicateLogged: boolean;
 }
 
@@ -112,8 +107,7 @@ export class RequestRunner {
     }
     const entry: PendingRequest = {
       message,
-      started: false,
-      cancelledCode: undefined,
+      admission,
       duplicateLogged: false,
     };
     if (attempts === undefined) {
@@ -124,7 +118,7 @@ export class RequestRunner {
     } else {
       attempts.set(message.attemptId, entry);
     }
-    void this.executeRequest(entry, admission).catch((error: unknown) => {
+    void this.executeRequest(entry).catch((error: unknown) => {
       // `executeRequest` is written not to throw; this keeps one unexpected
       // throw from becoming an unhandled rejection in the IPC callback.
       this.deps.logger.error(
@@ -170,14 +164,8 @@ export class RequestRunner {
     }
     // A running handler cannot be preempted. If the dispatcher already went
     // terminal its result is still owed; only an accepted cancel retires it.
-    if (
-      entry.started &&
-      !this.deps.dispatcher.cancel(
-        message.requestId,
-        message.code,
-        entry.message.attemptId,
-      )
-    ) {
+    const phase = entry.admission.cancel(message.code);
+    if (phase === undefined) {
       this.deps.logger.debug(
         {
           ...this.requestFields(entry.message),
@@ -188,9 +176,8 @@ export class RequestRunner {
       );
       return;
     }
-    entry.cancelledCode = message.code;
     this.retire(entry);
-    if (entry.started) {
+    if (phase === 'running') {
       this.deps.logger.warn(
         {
           ...this.requestFields(entry.message),
@@ -236,24 +223,19 @@ export class RequestRunner {
    * admission also tracks the underlying handler and transaction, which can
    * outlive this promise after a timeout or cancellation.
    */
-  private async executeRequest(
-    entry: PendingRequest,
-    admission: Admission,
-  ): Promise<void> {
+  private async executeRequest(entry: PendingRequest): Promise<void> {
+    const { message, admission } = entry;
     try {
-      const { message } = entry;
-      let startedAt: number;
+      const { startedAt } = admission;
       let outcome: ExecutorOutcome;
       try {
         // One microtask of grace: a cancel queued in the same batch as its
         // request (in-memory delivery, or the channel's buffered flush at
         // registration) lands here and saves the handler from running at all.
         // Over real IPC each message is its own event-loop turn, so a cancel
-        // usually arrives after `started` — that window is the only cancel that
-        // can actually stop work (JS cannot preempt a running handler),
-        // and widening it would delay every request on the hot path.
+        // usually arrives during execution and cannot preempt a running handler.
         await Promise.resolve();
-        const beforeStart = entry.cancelledCode;
+        const beforeStart = admission.cancelledCode;
         if (beforeStart !== undefined) {
           this.deps.logger.info(
             {
@@ -265,14 +247,12 @@ export class RequestRunner {
           );
           return;
         }
-        entry.started = true;
-        startedAt = performance.now();
         outcome = await requestOutcome(
           this.deps.dispatcher,
           message,
           admission,
         );
-        if (entry.cancelledCode !== undefined) {
+        if (admission.cancelledCode !== undefined) {
           // An accepted cancel is the only terminal state this request may have,
           // whatever the outcome says. Portal settled the id when it sent the
           // cancel, so a result now would be a late answer nobody can match, and
@@ -283,7 +263,7 @@ export class RequestRunner {
           this.deps.logger.warn(
             {
               ...this.requestFields(message),
-              code: entry.cancelledCode,
+              code: admission.cancelledCode,
               durationMs: elapsedMs(startedAt),
               reason: 'result suppressed after cancel',
             },

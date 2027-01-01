@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn } from '@fokink/mud-test-support';
+import { nextTurn, silentLogger } from '@fokink/mud-test-support';
 
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { heldHandler } from '../support/dispatcher.ts';
@@ -10,6 +10,7 @@ import {
   results,
   sendRaw,
   startRequestServer,
+  startServer as startWithLogger,
   type HarnessOptions,
 } from '../support/server-process.ts';
 
@@ -112,6 +113,56 @@ describe('runServerProcess cancel', () => {
     expect(results(harness.messages)).toEqual([]);
     await harness.stop();
   });
+
+  test.each(['logger.child', 'backend.capabilities'])(
+    'honors an exact cancel re-entering through %s before execution',
+    async (hook) => {
+      const backend = new MemoryStorageBackend();
+      const logger = silentLogger();
+      let cancel: (() => void) | undefined;
+      logger.child = () => {
+        if (hook === 'logger.child') cancel?.();
+        return logger;
+      };
+      const capabilities = backend.capabilities.bind(backend);
+      backend.capabilities = () => {
+        if (hook === 'backend.capabilities') cancel?.();
+        return capabilities();
+      };
+      let calls = 0;
+      const harness = startWithLogger({
+        backend,
+        logger,
+        extensions: [publicMethod('echo', async () => ++calls)],
+      });
+      await harness.ready;
+      try {
+        cancel = () => {
+          cancel = undefined;
+          harness.portal.send({
+            type: 'cancel',
+            requestId: 'req-1',
+            attemptId: 1,
+            code: 'TRANSPORT_CLOSED',
+          });
+        };
+        harness.portal.send(requestMessage());
+        await nextTurn();
+        expect(cancel).toBeUndefined();
+        expect(calls).toBe(0);
+        expect(backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
+        expect(results(harness.messages)).toEqual([]);
+
+        harness.portal.send(requestMessage({ attemptId: 2 }));
+        await nextTurn();
+        expect(results(harness.messages)).toMatchObject([
+          { attemptId: 2, ok: true, result: 1 },
+        ]);
+      } finally {
+        await harness.stop();
+      }
+    },
+  );
 
   test('does not answer a request cancelled while it runs', async () => {
     let calls = 0;

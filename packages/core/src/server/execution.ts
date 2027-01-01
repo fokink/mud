@@ -72,8 +72,12 @@ type Source = 'request' | 'work';
 
 /** A distinct object per admission, even for a replay with the same IDs. */
 export class Admission {
+  // The budget includes the pre-dispatch yield and synchronous setup hooks.
+  readonly startedAt = performance.now();
   readonly done = Promise.withResolvers<void>();
-  cancel?: (reason: string) => void;
+  cancelledCode?: string;
+  // Setup can synchronously re-enter cancel before there is a scope to abort.
+  private state: 'pending' | 'settled' | ((code: string) => void) = 'pending';
   // The caller owns the pre-start window and reporting; the execution owns the
   // policy, handler and transaction. Either can outlive the other.
   private owners = 1;
@@ -83,6 +87,30 @@ export class Admission {
     readonly id: string,
     private readonly retire: () => void,
   ) {}
+
+  cancel(code: string): 'pending' | 'running' | undefined {
+    if (this.state === 'settled') return undefined;
+    this.cancelledCode = code;
+    if (this.state === 'pending') {
+      this.state = 'settled';
+      return 'pending';
+    }
+    this.state(code);
+    return 'running';
+  }
+
+  start(interrupt: (code: string) => void): void {
+    if (this.cancelledCode !== undefined) {
+      throw new RequestCancelledError(this.id, this.cancelledCode);
+    }
+    this.state = interrupt;
+  }
+
+  settle(): boolean {
+    if (this.state === 'settled') return false;
+    this.state = 'settled';
+    return true;
+  }
 
   hold(): void {
     this.owners += 1;
@@ -249,14 +277,13 @@ export class ServerExecution {
     entry: Admission,
     plan: ExecutionPlan<T>,
   ): Promise<{ result: T; buffer: EventBuffer }> {
-    const { id, source } = entry;
+    const { id, source, startedAt } = entry;
     const { logger, signal } = plan;
     const capabilities = this.backend.capabilities();
     const timeoutMs = tightenTimeout(
       Math.min(this.limits.timeoutMs, capabilities.maxTransactionDurationMs),
       plan.timeoutMs,
     );
-    const startedAt = performance.now();
     const deadline = startedAt + timeoutMs;
     const controller = new AbortController();
     const terminal = Promise.withResolvers<{
@@ -276,14 +303,14 @@ export class ServerExecution {
     const cancellation = signal && AbortSignal.any([signal]);
     const externalCancel = () => interrupt(false, signal?.reason);
     const finish = () => {
-      entry.cancel = undefined;
+      if (!entry.settle()) return false;
       scope.active = false;
       if (timer !== undefined) clearTimeout(timer);
       cancellation?.removeEventListener('abort', externalCancel);
+      return true;
     };
     const interrupt = (timeout: boolean, reason: unknown) => {
-      if (entry.cancel === undefined) return;
-      finish();
+      if (!finish()) return;
       const code = typeof reason === 'string' ? reason : 'cancelled';
       const failure =
         source === 'work'
@@ -394,13 +421,14 @@ export class ServerExecution {
         entry.release();
       }
     };
-    entry.hold();
-    entry.cancel = (reason) => interrupt(false, reason);
+    entry.start((reason) => interrupt(false, reason));
     if (signal?.aborted) externalCancel();
     else {
       cancellation?.addEventListener('abort', externalCancel, { once: true });
       arm();
     }
+    // Only perform's finally can release this hold; setup can still throw.
+    entry.hold();
     void perform();
     return terminal.promise;
   }
