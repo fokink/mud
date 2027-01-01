@@ -41,7 +41,10 @@ export interface VotePortal {
   readonly waitForLog: (message: string) => Promise<void>;
   readonly observeNextLog: VoteServerTracker['observeNextLog'];
   /** Stop once and remove the database only after confirmed exits. */
-  readonly stop: (failure?: unknown) => Promise<void>;
+  readonly stop: (
+    failure?: unknown,
+    options?: { expectedSignal: 'SIGKILL' },
+  ) => Promise<void>;
 }
 
 export const SWITCH_STARTED = 'server switch started';
@@ -234,30 +237,33 @@ export async function startVotePortal(
   })();
   const pumps = [pump, stderr];
   for (const output of pumps) void output.catch(ready.reject);
+  let stopped: Promise<void> | undefined;
+  const stop: VotePortal['stop'] = (failure, cleanup) => {
+    stopped ??= finishVotePortal(child, servers, database, {
+      failure,
+      pumps,
+      async stop() {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+        }
+        const code = await withDeadline(
+          child.exited,
+          STOP_TIMEOUT_MS,
+          'vote Portal exit',
+        );
+        // A plain exit(137) is not proof of the deliberate SIGKILL.
+        if (cleanup && child.signalCode === cleanup.expectedSignal) return 0;
+        return code;
+      },
+    });
+    return stopped;
+  };
   try {
     const { url, controlUrl } = await withDeadline(
       ready.promise,
       START_TIMEOUT_MS,
       'vote Portal startup',
     );
-    let stopped: Promise<void> | undefined;
-    const stop = (failure?: unknown): Promise<void> => {
-      stopped ??= finishVotePortal(child, servers, database, {
-        failure,
-        pumps,
-        async stop() {
-          // A test can deliberately kill the Portal before calling stop.
-          if (child.signalCode !== null) return 0;
-          if (child.exitCode === null) child.kill('SIGTERM');
-          return withDeadline(
-            child.exited,
-            STOP_TIMEOUT_MS,
-            'vote Portal exit',
-          );
-        },
-      });
-      return stopped;
-    };
     const signalCurrentServer = (): boolean => {
       if (child.exitCode !== null) {
         servers.sealCurrentServer();
@@ -283,7 +289,7 @@ export async function startVotePortal(
       stop,
     };
   } catch (error) {
-    await finishVotePortal(child, servers, database, { failure: error, pumps });
+    await stop(error);
     throw error;
   }
 }

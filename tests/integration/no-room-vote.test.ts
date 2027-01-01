@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { join as joinPath } from 'node:path';
 
@@ -105,6 +105,18 @@ describe('process exit observation', () => {
     expect(error.message).toContain('positive integer PIDs');
   });
 
+  test('a PID alive again on recheck is an observation failure, not a timeout', async () => {
+    using probe = spyOn(process, 'kill');
+    // Only the first probe sees ESRCH. The real process is alive on recheck.
+    probe.mockImplementationOnce(() => {
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    });
+    const error = await rejectionOf(waitForGone(process.pid, 3000));
+    expect(error.message).toContain(
+      `inconsistent exit observation: PID ${process.pid} is alive on recheck`,
+    );
+  });
+
   test.each([
     ['proc', 'readable /proc'],
     ['proc after startup', 'readable /proc'],
@@ -193,6 +205,17 @@ describe('process exit observation', () => {
   );
 });
 
+function portalWithKnownPid(script: string): string[] {
+  // Reuse the fixture PID so no live Server can independently block removal.
+  return [
+    process.execPath,
+    '--no-env-file',
+    '-e',
+    `console.log(JSON.stringify({ msg: 'server ready', pid: process.pid }));
+     ${script}`,
+  ];
+}
+
 describe('vote Portal cleanup', () => {
   const exited = { exited: Promise.resolve(0), kill: () => undefined };
 
@@ -215,6 +238,62 @@ describe('vote Portal cleanup', () => {
       database.remove();
     }
   });
+
+  test.each([
+    ["process.kill(process.pid, 'SIGTERM')", 143, undefined],
+    ["process.kill(process.pid, 'SIGKILL')", 137, undefined],
+    ['process.exit(1)', 1, undefined],
+    ['process.exit(137)', 137, { expectedSignal: 'SIGKILL' }],
+  ] as const)(
+    '%s before stop keeps the database and both failures',
+    async (exit, code, options) => {
+      const database = tempDatabase();
+      try {
+        const portal = await startVotePortal(database, {
+          command: portalWithKnownPid(`
+            console.log('vote portal: listening on ws://127.0.0.1:1/');
+            console.log('vote portal: control on http://127.0.0.1:2/');
+            ${exit};
+          `),
+        });
+        await withDeadline(
+          portal.child.exited,
+          SWITCH_TIMEOUT_MS,
+          'vote Portal exit',
+        );
+        const failure = new Error('failed assertion');
+        const error = await rejectionOf(portal.stop(failure, options));
+        if (!(error instanceof AggregateError)) throw error;
+        expect(error.errors).toEqual([
+          failure,
+          new Error(`Portal did not exit normally: ${code}`),
+        ]);
+        expect(existsSync(database.directory)).toBe(true);
+      } finally {
+        database.remove();
+      }
+    },
+    120_000,
+  );
+
+  test('a signal before startup keeps the database even with a known Server PID', async () => {
+    const database = tempDatabase();
+    try {
+      const error = await rejectionOf(
+        startVotePortal(database, {
+          command: portalWithKnownPid("process.kill(process.pid, 'SIGTERM')"),
+        }),
+      );
+      if (!(error instanceof AggregateError)) throw error;
+      expect(error.errors.map(String)).toEqual([
+        expect.stringContaining('exited before startup'),
+        'Error: Portal did not exit normally: 143',
+      ]);
+      expect(existsSync(database.directory)).toBe(true);
+    } finally {
+      database.remove();
+    }
+  }, 120_000);
 
   test('an unconfirmed startup keeps the database and reports the startup failure', async () => {
     const database = tempDatabase();
@@ -354,14 +433,16 @@ test('seals the current PID when the Portal exits before its output pump observe
       SWITCH_TIMEOUT_MS,
       'vote Portal forced exit',
     );
+    expect(portal.child.signalCode).toBe('SIGKILL');
     expect(portal.currentServerPid).toBeUndefined();
     expect(portal.signalCurrentServer()).toBe(false);
   } catch (error) {
     failure = error;
     throw error;
   } finally {
-    await portal.stop(failure);
+    await portal.stop(failure, { expectedSignal: 'SIGKILL' });
   }
+  expect(existsSync(database.directory)).toBe(false);
 }, 120_000);
 
 describe('no-room vote across a real Portal and Server switch', () => {

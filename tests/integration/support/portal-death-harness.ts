@@ -102,7 +102,7 @@ export function parentPidOf(pid: number): number | undefined {
   return Number.isNaN(ppid) ? undefined : ppid;
 }
 
-/** Returns exit latency only after the kernel confirms the process was reaped. */
+/** Returns latency after confirmed reaping, or undefined only on timeout. */
 export async function waitForGone(
   pid: number,
   timeoutMs: number,
@@ -114,7 +114,12 @@ export async function waitForGone(
     if (error instanceof ProcessExitTimeoutError) return undefined;
     throw error;
   }
-  return isProcessAlive(pid) ? undefined : performance.now() - startedAt;
+  if (isProcessAlive(pid)) {
+    throw new Error(
+      `inconsistent exit observation: PID ${pid} is alive on recheck`,
+    );
+  }
+  return performance.now() - startedAt;
 }
 
 function requireReady(value: Record<string, unknown>): PortalReady {
