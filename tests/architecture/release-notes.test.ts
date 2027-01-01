@@ -10,7 +10,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { semver } from '../../scripts/release-notes/package';
+import {
+  compareVersions,
+  semver,
+} from '../../.github/scripts/release-notes.ts';
 
 const dirs = ['core', 'connector-ws', 'storage-sqlite', 'storage-postgres'];
 const core = '@fokink/mud-core';
@@ -18,8 +21,9 @@ const ws = '@fokink/mud-connector-ws';
 const repo = 'fokink/mud';
 const api = `https://api.github.com/repos/${repo}`;
 const web = `https://github.com/${repo}`;
-const entry = join(import.meta.dir, '../../scripts/release-notes.ts');
+const entry = join(import.meta.dir, '../../.github/scripts/release-notes.ts');
 const preload = join(import.meta.dir, 'fixtures/release-http.ts');
+const bun = [process.execPath, '--no-install', '--no-env-file'];
 const manifest = 'packages/core/package.json';
 const source = 'packages/core/src/index.ts';
 const staged = {
@@ -171,14 +175,7 @@ class History {
     const output = join(this.dir, '.git', 'output');
     writeFileSync(output, '');
     const result = Bun.spawnSync({
-      cmd: [
-        process.execPath,
-        '--no-install',
-        '--no-env-file',
-        '--preload',
-        preload,
-        entry,
-      ],
+      cmd: [...bun, '--preload', preload, entry],
       cwd: this.dir,
       stdout: 'pipe',
       stderr: 'pipe',
@@ -704,6 +701,69 @@ test('escapes untrusted subjects, deduplicates PRs and omits oversize entries wi
     '/compare/%40fokink/mud-core%401.0.0...%40fokink/mud-core%401.1.0',
   );
   expect(log).toContain('::warning::Review package inputs');
+});
+
+test('only a direct Bun invocation requires release environment variables', () => {
+  const env = { PATH: process.env.PATH };
+  const imported = Bun.spawnSync({
+    cmd: [...bun, '--eval', "import './.github/scripts/release-notes.ts'"],
+    cwd: join(import.meta.dir, '../..'),
+    env,
+  });
+  expect(imported.exitCode, imported.stderr.toString()).toBe(0);
+  expect(imported.stdout.toString()).toBe('');
+  expect(imported.stderr.toString()).toBe('');
+  const cli = Bun.spawnSync({ cmd: [...bun, entry], env });
+  expect(cli.exitCode).toBe(1);
+  expect(cli.stdout.toString()).toBe('');
+  expect(cli.stderr.toString()).toContain('Missing GITHUB_REPOSITORY');
+});
+
+test('orders SemVer identifiers numerically or by ASCII, then by prerelease length', () => {
+  const versions = [
+    '1.0.0-0',
+    '1.0.0-10',
+    '1.0.0--',
+    '1.0.0-01a',
+    '1.0.0-A',
+    '1.0.0-alpha',
+    '1.0.0-alpha.1',
+    '1.0.0-alpha.beta',
+    '1.0.0-beta',
+    '1.0.0-beta.2',
+    '1.0.0-beta.11',
+    '1.0.0-rc.1',
+    '1.0.0-rc-10',
+    '1.0.0-rc-2',
+    '1.0.0',
+    '1.0.2',
+    '1.0.10-alpha',
+    '1.2.0',
+    '1.10.0',
+    '2.0.0',
+    '10.0.0',
+  ];
+  for (const [i, left] of versions.entries()) {
+    for (const [j, right] of versions.entries()) {
+      expect(compareVersions(left, right), `${left} vs ${right}`).toBe(
+        Math.sign(i - j),
+      );
+    }
+  }
+});
+
+test('compares large numeric identifiers exactly and ignores build metadata', () => {
+  expect(compareVersions('9007199254740992.0.0', '9007199254740993.0.0')).toBe(
+    -1,
+  );
+  expect(
+    compareVersions('1.2.3-rc.9007199254740993', '1.2.3-rc.9007199254740992'),
+  ).toBe(1);
+  const below = '9'.repeat(20);
+  const above = `1${'0'.repeat(20)}`;
+  expect(compareVersions(`${below}.0.0`, `${above}.0.0`)).toBe(-1);
+  expect(compareVersions(`1.0.0-${below}`, `1.0.0-${above}`)).toBe(-1);
+  expect(compareVersions('1.2.3-rc.1+linux', '1.2.3-rc.1+mac')).toBe(0);
 });
 
 test('validates each prerelease identifier, including long hyphenated sequences', () => {

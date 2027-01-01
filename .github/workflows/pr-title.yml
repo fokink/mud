@@ -23,11 +23,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # 只运行基线提交中的脚本；迁移 PR 的基线仍使用旧路径。
           ref: ${{ github.event.pull_request.base.sha }}
-          sparse-checkout: scripts/check-title.sh
+          sparse-checkout: |
+            /.bun-version
+            scripts/check-title.sh
+            .github/scripts/check-title.ts
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
       - env:
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: sh scripts/check-title.sh "$PR_TITLE"
+        run: |
+          old=scripts/check-title.sh
+          new=.github/scripts/check-title.ts
+          if [ -f "$old" ] && [ ! -f "$new" ]; then
+            script=$old
+            exec sh "$script" "$PR_TITLE"
+          elif [ -f "$new" ] && [ ! -f "$old" ]; then
+            script=$new
+            exec bun "$script" "$PR_TITLE"
+          else
+            echo "Expected exactly one of $old and $new in the base commit" >&2
+            exit 1
+          fi

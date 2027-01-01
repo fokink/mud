@@ -1,11 +1,12 @@
 import { expect, spyOn, test } from 'bun:test';
 import { rejects } from 'node:assert/strict';
-import { prepare, prepareTimeoutMs } from '../../scripts/release-notes';
 import {
+  prepare,
+  prepareTimeoutMs,
   publishedVersions,
   readJSON,
   waitForPublish,
-} from '../../scripts/release-notes/publish';
+} from '../../.github/scripts/release-notes.ts';
 
 const repo = 'fokink/mud';
 const target = {
