@@ -136,7 +136,7 @@ const canonicalLatest = [
 
 type LatestMapping = (typeof canonicalLatest)[number];
 
-function validateReleaseLatestPolicy(source: string): void {
+function extractReleaseScript(source: string): string {
   const workflow = asRecord(Bun.YAML.parse(source), 'workflow');
   const jobs = asRecord(workflow.jobs, 'jobs');
   const release = asRecord(jobs.release, 'release');
@@ -152,7 +152,11 @@ function validateReleaseLatestPolicy(source: string): void {
   if (createStep.length !== 1 || typeof createStep[0].run !== 'string') {
     throw new Error('expected one release creation script');
   }
-  const script = createStep[0].run;
+  return createStep[0].run;
+}
+
+function validateReleaseLatestPolicy(source: string): void {
+  const script = extractReleaseScript(source);
   const caseStart = script.indexOf('case "$package_name" in');
   const caseEnd = script.indexOf('\nesac', caseStart);
   if (caseStart === -1 || caseEnd === -1) {
@@ -190,12 +194,30 @@ function validateReleaseLatestPolicy(source: string): void {
   if (patchIndex === -1 || makeLatestIndex < patchIndex) {
     throw new Error('existing releases must be PATCHed with make_latest');
   }
+  if (!script.includes('[[ $protocol != HTTP/* || $code != 200 ]]')) {
+    throw new Error('existing release probe must require HTTP 200');
+  }
   if (!script.includes('[[ $protocol != HTTP/* || $code != 404 ]]')) {
     throw new Error('only an explicit 404 may enter release creation');
   }
 }
 
 function validateLatestDocumentation(source: string): void {
+  const bootstrap = extractSection(
+    source,
+    '## 首次发布（bootstrap）',
+    '## 每次发版',
+  );
+  if (
+    !bootstrap.includes(
+      '`@fokink/mud-core`：`gh release create "<tag>" --generate-notes --verify-tag --latest=true`',
+    ) ||
+    !bootstrap.includes(
+      '其他公开包：`gh release create "<tag>" --generate-notes --verify-tag --latest=false`',
+    )
+  ) {
+    throw new Error('manual release examples must set Latest by package');
+  }
   const latest = extractSection(
     source,
     '### GitHub Release 的 Latest 约定',
@@ -207,6 +229,9 @@ function validateLatestDocumentation(source: string): void {
     '`@fokink/mud-connector-ws@*`、`@fokink/mud-storage-sqlite@*` 和 `@fokink/mud-storage-postgres@*` 显式设为非 Latest',
     '`make_latest=false`',
     '重跑或手动补建不会直接跳过，而是通过 PATCH 同步',
+    '只有 tag 所指提交的 `publish.yml` 包含这套 Latest 逻辑时，该约定才会生效',
+    '不会追溯旧 Release 或旧 tag',
+    '旧版工作流创建的 Release 不会被自动修正',
   ]) {
     if (!latest.includes(phrase)) {
       throw new Error(`missing Latest documentation: ${phrase}`);
@@ -423,18 +448,17 @@ function runBumpInIsolation(
   }
 }
 
-type ReleaseRun = {
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-  ghCalls: string;
+type ReleaseFixture = {
+  response: string;
+  error?: string;
+  probeStatus?: number;
+  patchStatus?: number;
 };
 
-function runReleaseInIsolation(
-  script: string,
-  fixture: 'existing' | 'missing' | 'error',
-  tag: string,
-): ReleaseRun {
+async function runReleaseInIsolation(tag: string, fixture: ReleaseFixture) {
+  const script = extractReleaseScript(
+    await readText('.github/workflows/publish.yml'),
+  );
   const base = resolve(tmpdir());
   const temp = mkdtempSync(
     join(base.includes(':') ? '/tmp' : base, 'release-config-release-'),
@@ -442,7 +466,7 @@ function runReleaseInIsolation(
   try {
     const bin = join(temp, 'bin');
     mkdirSync(bin);
-    for (const tool of ['bash', 'awk', 'jq', 'mktemp', 'rm']) {
+    for (const tool of ['bash', 'awk', 'jq', 'mktemp', 'rm', 'cat']) {
       const path = Bun.which(tool);
       if (!path) throw new Error(`release workflow requires ${tool}`);
       symlinkSync(path, join(bin, tool));
@@ -452,30 +476,22 @@ function runReleaseInIsolation(
     writeFileSync(
       join(bin, 'gh'),
       `#!/bin/sh
-printf '%s\\n' "$*" >> "$GH_CALLS"
-if [ "$1" = api ] && [ "\${2:-}" = --include ]; then
-  case "$RELEASE_FIXTURE" in
-    existing)
-      printf '%s\\n\\n%s\\n' 'HTTP/2 200 OK' '{"id":42}'
-      exit 0
-      ;;
-    missing)
-      printf '%s\\n\\n%s\\n' 'HTTP/2 404 Not Found' '{"message":"Not Found"}'
-      exit 1
-      ;;
-    error)
-      printf '%s\\n\\n%s\\n' 'HTTP/2 500 Internal Server Error' '{"message":"boom"}'
-      exit 1
-      ;;
-  esac
-fi
-if [ "$1" = api ] && [ "\${2:-}" = --method ]; then
-  exit 0
-fi
-if [ "$1" = release ] && [ "\${2:-}" = create ]; then
-  exit 0
-fi
-exit 99
+set -eu
+# Keep argv boundaries: "$*" would hide merged flags and empty arguments.
+jq -cn --args '$ARGS.positional' -- "$@" >> "$GH_CALLS"
+case "$1 $2" in
+  'api --include')
+    printf '%s' "$GET_RESPONSE"
+    printf '%s' "$GET_ERROR" >&2
+    exit "$GET_STATUS" ;;
+  'api --method')
+    if [ "$PATCH_STATUS" != 0 ]; then
+      printf '%s\\n' 'gh fixture PATCH error' >&2
+    fi
+    exit "$PATCH_STATUS" ;;
+  'release create') exit 0 ;;
+  *) exit 99 ;;
+esac
 `,
       { mode: 0o755 },
     );
@@ -491,7 +507,10 @@ exit 99
         GH_TOKEN: 'fixture-token',
         GH_REPO: 'fokink/mud',
         GH_CALLS: calls,
-        RELEASE_FIXTURE: fixture,
+        GET_RESPONSE: fixture.response,
+        GET_ERROR: fixture.error ?? '',
+        GET_STATUS: String(fixture.probeStatus ?? 0),
+        PATCH_STATUS: String(fixture.patchStatus ?? 0),
       },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -500,11 +519,33 @@ exit 99
       exitCode: result.exitCode,
       stdout: result.stdout.toString(),
       stderr: result.stderr.toString(),
-      ghCalls: readFileSync(calls, 'utf8'),
+      ghCalls: readFileSync(calls, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line): unknown => JSON.parse(line)),
     };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+function getReleaseCall(tag: string): string[] {
+  return [
+    'api',
+    '--include',
+    `repos/{owner}/{repo}/releases/tags/${encodeURIComponent(tag)}`,
+  ];
+}
+
+function patchReleaseCall(id: number, makeLatest: string): string[] {
+  return [
+    'api',
+    '--method',
+    'PATCH',
+    `repos/{owner}/{repo}/releases/${id}`,
+    '-f',
+    `make_latest=${makeLatest}`,
+  ];
 }
 
 function assertPrivateRejection(run: ScriptRun): void {
@@ -525,67 +566,97 @@ test('keeps GitHub Release Latest policy and idempotent updates canonical', asyn
   validateLatestDocumentation(releasing);
 });
 
-test('synchronizes existing and creates missing releases in an offline fixture', async () => {
-  const workflow = await readText('.github/workflows/publish.yml');
-  const parsed = asRecord(Bun.YAML.parse(workflow), 'workflow');
-  const jobs = asRecord(parsed.jobs, 'jobs');
-  const release = asRecord(jobs.release, 'release');
-  const steps = release.steps as unknown[];
-  const createStep = steps
-    .map((step) => asRecord(step, 'release step'))
-    .find((step) => step.name === 'Create GitHub Release');
-  if (!createStep || typeof createStep.run !== 'string') {
-    throw new Error('expected one release creation script');
-  }
+const coreTag = '@fokink/mud-core@0.2.0';
 
-  const existingCore = runReleaseInIsolation(
-    createStep.run,
-    'existing',
-    '@fokink/mud-core@0.2.0',
-  );
-  expect(existingCore.exitCode, existingCore.stderr).toBe(0);
-  expect(existingCore.ghCalls).toContain(
-    'api --method PATCH repos/{owner}/{repo}/releases/42 -f make_latest=true',
-  );
-  expect(existingCore.ghCalls).not.toContain('release create');
+for (const [index, { name, makeLatest }] of canonicalLatest.entries()) {
+  const tag = `${name}@0.2.0`;
+  test(`synchronizes existing and creates missing releases in an offline fixture: ${name}`, async () => {
+    const id = 42 + index;
+    const existing = await runReleaseInIsolation(tag, {
+      response: `HTTP/2 200 OK\r\nContent-Type: application/json\r\n\r\n{"id":${id}}\n`,
+    });
+    expect(existing.exitCode, existing.stderr).toBe(0);
+    expect(existing.ghCalls).toEqual([
+      getReleaseCall(tag),
+      patchReleaseCall(id, makeLatest),
+    ]);
 
-  const existingOther = runReleaseInIsolation(
-    createStep.run,
-    'existing',
-    '@fokink/mud-storage-postgres@0.2.0',
-  );
-  expect(existingOther.exitCode, existingOther.stderr).toBe(0);
-  expect(existingOther.ghCalls).toContain(
-    'api --method PATCH repos/{owner}/{repo}/releases/42 -f make_latest=false',
-  );
+    const missing = await runReleaseInIsolation(tag, {
+      response: 'HTTP/2 404 Not Found\n\n{"message":"Not Found"}\n',
+      probeStatus: 1,
+    });
+    expect(missing.exitCode, missing.stderr).toBe(0);
+    expect(missing.ghCalls).toEqual([
+      getReleaseCall(tag),
+      [
+        'release',
+        'create',
+        tag,
+        '--generate-notes',
+        '--verify-tag',
+        `--latest=${makeLatest}`,
+      ],
+    ]);
+  });
+}
 
-  const missingCore = runReleaseInIsolation(
-    createStep.run,
-    'missing',
-    '@fokink/mud-core@0.2.0',
-  );
-  expect(missingCore.exitCode, missingCore.stderr).toBe(0);
-  expect(missingCore.ghCalls).toContain(
-    'release create @fokink/mud-core@0.2.0 --generate-notes --verify-tag --latest=true',
-  );
+test('preserves non-404 GET failures without updating or creating a release', async () => {
+  const response =
+    'HTTP/2 500 Internal Server Error\n\n{"message":"GET failed"}\n';
+  const error = 'gh fixture GET error\n';
+  const run = await runReleaseInIsolation(coreTag, {
+    response,
+    error,
+    probeStatus: 7,
+  });
+  expect(run).toEqual({
+    exitCode: 7,
+    stdout: response,
+    stderr: error,
+    ghCalls: [getReleaseCall(coreTag)],
+  });
+});
 
-  const missingOther = runReleaseInIsolation(
-    createStep.run,
-    'missing',
-    '@fokink/mud-storage-sqlite@0.2.0',
-  );
-  expect(missingOther.exitCode, missingOther.stderr).toBe(0);
-  expect(missingOther.ghCalls).toContain(
-    'release create @fokink/mud-storage-sqlite@0.2.0 --generate-notes --verify-tag --latest=false',
-  );
+test('propagates PATCH failures without falling back to release creation', async () => {
+  const run = await runReleaseInIsolation(coreTag, {
+    response: 'HTTP/2 200 OK\n\n{"id":99}\n',
+    patchStatus: 9,
+  });
+  expect(run).toEqual({
+    exitCode: 9,
+    stdout: '',
+    stderr: 'gh fixture PATCH error\n',
+    ghCalls: [getReleaseCall(coreTag), patchReleaseCall(99, 'true')],
+  });
+});
 
-  const unexpectedError = runReleaseInIsolation(
-    createStep.run,
-    'error',
-    '@fokink/mud-core@0.2.0',
-  );
-  expect(unexpectedError.exitCode).not.toBe(0);
-  expect(unexpectedError.ghCalls).not.toContain('release create');
+test.each([
+  ['201 Created', '{"id":42}\n'],
+  ['204 No Content', ''],
+])('rejects HTTP %s even when gh GET succeeds', async (status, body) => {
+  const response = `HTTP/2 ${status}\n\n${body}`;
+  const error = 'gh fixture GET warning\n';
+  const run = await runReleaseInIsolation(coreTag, { response, error });
+  expect(run).toEqual({
+    exitCode: 1,
+    stdout: response,
+    stderr: error,
+    ghCalls: [getReleaseCall(coreTag)],
+  });
+});
+
+test.each([
+  '@fokink/mud-test-support@0.2.0',
+  '@fokink/mud-core-extra@0.2.0',
+  '@fokink/mud-core',
+])('rejects tag %s before calling gh', async (tag) => {
+  const run = await runReleaseInIsolation(tag, { response: '' });
+  expect(run).toEqual({
+    exitCode: 1,
+    stdout: '',
+    stderr: `Tag ${tag} does not name a public package\n`,
+    ghCalls: [],
+  });
 });
 
 test('rejects workflow mutations that lose, mismatch, or hide a branch', async () => {

@@ -199,6 +199,11 @@ jobs:
           out=$(mktemp -d)
           trap 'rm -rf "$out"' EXIT
           if gh api --include "repos/{owner}/{repo}/releases/tags/$tag" >"$out/response" 2>"$out/error"; then
+            if ! read -r protocol code _ <"$out/response" || [[ $protocol != HTTP/* || $code != 200 ]]; then
+              cat "$out/response"
+              cat "$out/error" >&2
+              exit 1
+            fi
             release_id=$(awk 'BEGIN {body=0} body {print; next} /^\r?$/ {body=1}' "$out/response" | jq -er '.id | numbers')
             gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
               -f "make_latest=$make_latest"
