@@ -78,6 +78,28 @@ describe('nextMessage', () => {
     },
   );
 
+  test.each(['message', 'abort'])(
+    'replacing the options signal cannot redirect cleanup or cancellation (%s)',
+    async (event) => {
+      await withSocket(async (socket) => {
+        const controller = new AbortController();
+        const options = { signal: controller.signal };
+        const reply = nextMessage(socket, options);
+        options.signal = AbortSignal.abort(new Error('different wait'));
+        if (event === 'message') {
+          socket.dispatchEvent(new MessageEvent('message', { data: 'reply' }));
+          expect(await reply).toBe('reply');
+        } else {
+          const reason = new Error('original wait');
+          controller.abort(reason);
+          expect(await rejectionOf(reply)).toBe(reason);
+        }
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+        expect(listenerCounts(socket)).toEqual([0, 0, 0]);
+      });
+    },
+  );
+
   test('a non-Error abort reason still rejects with an Error', async () => {
     await withSocket(async (socket) => {
       const controller = new AbortController();

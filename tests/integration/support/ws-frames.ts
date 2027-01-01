@@ -1,33 +1,73 @@
 import { parseFrame } from '@fokink/mud-test-support';
 
 export interface FrameReader {
-  next(): Promise<Record<string, unknown>>;
+  next(
+    timeoutMs: number,
+    description: string,
+  ): Promise<Record<string, unknown>>;
 }
 
-/**
- * Reads frames from one socket in arrival order. Each `nextMessage` call
- * listens on its own, so registering two calls at once makes both resolve on
- * the first frame; this reader keeps a queue instead.
- */
-export function frameReader(socket: WebSocket): FrameReader {
-  const buffered: (string | Uint8Array)[] = [];
-  const waiters: ((frame: string | Uint8Array) => void)[] = [];
-  socket.addEventListener('message', (event: MessageEvent) => {
-    const data: unknown = event.data;
-    if (typeof data !== 'string' && !(data instanceof Uint8Array)) return;
-    const waiter = waiters.shift();
+export class FrameTimeoutError extends Error {}
+
+type Message = string | Uint8Array;
+
+/** Read in arrival order. The queue owns the deadline so a timed-out read
+ * cannot consume a later frame, even if another read is already waiting. */
+export function frameReader(
+  socket: EventTarget & Pick<WebSocket, 'readyState'>,
+): FrameReader {
+  const buffered: Message[] = [];
+  const waiters = new Set<(value: Message | Error) => void>();
+  let terminal: Error | undefined;
+
+  function end(error: Error): void {
+    terminal = error;
+    socket.removeEventListener('message', onMessage);
+    socket.removeEventListener('error', onError);
+    socket.removeEventListener('close', onClose);
+    for (const waiter of waiters) waiter(error);
+  }
+  function onError(): void {
+    end(new Error('socket errored before a frame arrived'));
+  }
+  function onClose(): void {
+    end(new Error('socket closed before a frame arrived'));
+  }
+  function onMessage(event: Event): void {
+    const data: unknown =
+      event instanceof MessageEvent ? event.data : undefined;
+    if (typeof data !== 'string' && !(data instanceof Uint8Array)) {
+      end(new Error(`unexpected message type: ${typeof data}`));
+      return;
+    }
+    const waiter = waiters.values().next().value;
     if (waiter === undefined) buffered.push(data);
     else waiter(data);
-  });
+  }
+
+  socket.addEventListener('message', onMessage);
+  socket.addEventListener('error', onError);
+  socket.addEventListener('close', onClose);
+  if (socket.readyState >= WebSocket.CLOSING) onClose();
+
   return {
-    next: async () => {
+    async next(timeoutMs, description) {
       const queued = buffered.shift();
       if (queued !== undefined) return parseFrame(queued);
-      return parseFrame(
-        await new Promise<string | Uint8Array>((resolve) => {
-          waiters.push(resolve);
-        }),
-      );
+      if (terminal !== undefined) throw terminal;
+      const message = await new Promise<Message>((resolve, reject) => {
+        const waiter = (value: Message | Error): void => {
+          clearTimeout(timer);
+          waiters.delete(waiter);
+          if (value instanceof Error) reject(value);
+          else resolve(value);
+        };
+        const timer = setTimeout(() => {
+          waiter(new FrameTimeoutError(`${description} within ${timeoutMs}ms`));
+        }, timeoutMs);
+        waiters.add(waiter);
+      });
+      return parseFrame(message);
     },
   };
 }

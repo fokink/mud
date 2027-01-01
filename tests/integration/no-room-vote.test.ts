@@ -1,12 +1,17 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
 
 import {
+  nextTurn,
   openClient,
+  rejectionOf,
   tempDatabase,
   withDeadline,
 } from '@fokink/mud-test-support';
 
 import {
+  finishVotePortal,
   startVotePortal,
   SWITCH_KEEPS_SERVING,
   SWITCH_PREVIOUS_LOST,
@@ -15,6 +20,7 @@ import {
   SWITCH_STARTED,
   VoteServerTracker,
 } from './support/no-room-vote.ts';
+import { waitForGone } from './support/portal-death-harness.ts';
 import { frameReader } from './support/ws-frames.ts';
 import type { FrameReader } from './support/ws-frames.ts';
 
@@ -26,7 +32,7 @@ async function nextWithin(
   reader: FrameReader,
   description: string,
 ): Promise<Record<string, unknown>> {
-  return withDeadline(reader.next(), EVENT_TIMEOUT_MS, description);
+  return reader.next(EVENT_TIMEOUT_MS, description);
 }
 
 async function join(
@@ -35,7 +41,7 @@ async function join(
   id: string,
 ): Promise<Record<string, unknown>> {
   socket.send(JSON.stringify({ id, method: 'vote.join' }));
-  return withDeadline(reader.next(), REQUEST_TIMEOUT_MS, `${id} response`);
+  return reader.next(REQUEST_TIMEOUT_MS, `${id} response`);
 }
 
 test('tracks every current-Server invalidation without clearing a serving rollback', async () => {
@@ -92,15 +98,183 @@ test('tracks every current-Server invalidation without clearing a serving rollba
   expect(servers.serverPids).toEqual([101, 202, 303, 404, 505, 606]);
 });
 
+describe('process exit observation', () => {
+  test('only a genuine timeout counts as a process still running', async () => {
+    expect(await waitForGone(process.pid, 50)).toBeUndefined();
+    const error = await rejectionOf(waitForGone(0, 50));
+    expect(error.message).toContain('positive integer PIDs');
+  });
+
+  test.each([
+    ['proc', 'readable /proc'],
+    ['proc after startup', 'readable /proc'],
+    ['environ read', 'readable /proc and /proc/<pid>/environ'],
+    ['environ read after startup', 'readable /proc and /proc/<pid>/environ'],
+    ['environ EOF', 'readable /proc and /proc/<pid>/environ'],
+    ['libc', 'libc.so.6'],
+    ['kernel', 'pidfd_open'],
+  ])(
+    'reports %s failure instead of confirming an empty PID set',
+    (fault, expected) => {
+      // Keep faults in built-in modules isolated from real process cleanup.
+      const probe = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          '--no-env-file',
+          '-e',
+          `
+            import { mock } from 'bun:test';
+            import fs from 'node:fs';
+            import * as ffi from 'bun:ffi';
+            const fault = process.argv[1];
+            const afterStartup = fault.endsWith('after startup');
+            let started = false;
+            let environFd;
+            if (fault.startsWith('proc')) {
+              const list = fs.readdirSync;
+              mock.module('node:fs', () => ({
+                ...fs,
+                readdirSync(path, ...args) {
+                  if (path === '/proc' && (!afterStartup || started)) {
+                    throw new Error('injected');
+                  }
+                  return list(path, ...args);
+                },
+              }));
+            } else if (fault.startsWith('environ')) {
+              const { openSync, readSync, closeSync } = fs;
+              mock.module('node:fs', () => ({
+                ...fs,
+                openSync(path, ...args) {
+                  const fd = openSync(path, ...args);
+                  if (path === '/proc/self/environ') environFd = fd;
+                  return fd;
+                },
+                readSync(fd, ...args) {
+                  if (fd === environFd && (!afterStartup || started)) {
+                    if (fault === 'environ EOF') return 0;
+                    throw Object.assign(new Error('injected'), { code: 'EIO' });
+                  }
+                  return readSync(fd, ...args);
+                },
+                closeSync(fd) {
+                  closeSync(fd);
+                  if (fd === environFd) environFd = undefined;
+                },
+              }));
+            } else {
+              mock.module('bun:ffi', () => ({
+                ...ffi,
+                dlopen() {
+                  if (fault === 'libc') throw new Error('injected');
+                  return { symbols: { pidfd_open: () => -1 }, close() {} };
+                },
+              }));
+            }
+            try {
+              const { waitForProcessExits } = await import(process.argv[2]);
+              started = true;
+              await waitForProcessExits([], 100, 'test exit');
+            } catch (error) {
+              if (started !== afterStartup) throw error;
+              if (environFd !== undefined) throw new Error('unclosed environ fd');
+              console.log(error.message);
+            }
+          `,
+          fault,
+          joinPath(import.meta.dir, 'support/process-exit.ts'),
+        ],
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      expect(probe.exitCode).toBe(0);
+      expect(probe.stdout.toString()).toContain(expected);
+    },
+  );
+});
+
+describe('vote Portal cleanup', () => {
+  const exited = { exited: Promise.resolve(0), kill: () => undefined };
+
+  test('preserves both the original failure and a failed stop, and keeps the database', async () => {
+    const database = tempDatabase();
+    const failure = new Error('failed assertion');
+    const stopError = new Error('stop failed');
+    try {
+      const error = await rejectionOf(
+        finishVotePortal(exited, new VoteServerTracker(), database, {
+          failure,
+          stop: () => Promise.reject(stopError),
+          pumps: [],
+        }),
+      );
+      if (!(error instanceof AggregateError)) throw error;
+      expect(error.errors).toEqual([failure, stopError]);
+      expect(existsSync(database.directory)).toBe(true);
+    } finally {
+      database.remove();
+    }
+  });
+
+  test('an unconfirmed startup keeps the database and reports the startup failure', async () => {
+    const database = tempDatabase();
+    try {
+      const error = await rejectionOf(
+        startVotePortal(database, {
+          command: [
+            process.execPath,
+            '--no-env-file',
+            '-e',
+            'console.log("early exit")',
+          ],
+        }),
+      );
+      if (!(error instanceof AggregateError)) throw error;
+      expect(error.errors.map(String)).toEqual([
+        expect.stringContaining('exited before startup'),
+        expect.stringContaining('no vote Server PID'),
+      ]);
+      expect(existsSync(database.directory)).toBe(true);
+    } finally {
+      database.remove();
+    }
+  });
+
+  test('a live PID first observed while draining output prevents removal', async () => {
+    const database = tempDatabase();
+    const servers = new VoteServerTracker();
+    const server = Bun.spawn({
+      cmd: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    try {
+      const drained = Promise.withResolvers<void>();
+      const cleanup = finishVotePortal(exited, servers, database, {
+        pumps: [drained.promise],
+      });
+      await nextTurn();
+      servers.track(JSON.stringify({ msg: 'server ready', pid: server.pid }));
+      drained.resolve();
+      const error = await rejectionOf(cleanup);
+      if (!(error instanceof AggregateError)) throw error;
+      expect(error.errors.map(String)).toContain(
+        `Error: Server exits unconfirmed: ${server.pid}`,
+      );
+      expect(existsSync(database.directory)).toBe(true);
+    } finally {
+      server.kill('SIGKILL');
+      await withDeadline(server.exited, 1000, 'late Server exit');
+      database.remove();
+    }
+  });
+});
+
 test('invalidates the current PID when a v1-to-v1 switch loses its previous Server while preparing', async () => {
   const database = tempDatabase({ prefix: 'mud-no-room-vote-rollback-' });
-  let stopPortal: (() => Promise<void>) | undefined;
+  const portal = await startVotePortal(database, { holdCandidate: 'hello' });
   let failure: unknown;
   try {
-    const portal = await startVotePortal(database.path, {
-      holdCandidate: 'hello',
-    });
-    stopPortal = portal.stop;
     const started = portal.waitForLog(SWITCH_STARTED);
     const candidateHeld = portal.waitForLog(SWITCH_CANDIDATE_HELLO_HELD);
     // Recovery can grant a new Server before the HTTP response is consumed.
@@ -146,40 +320,33 @@ test('invalidates the current PID when a v1-to-v1 switch loses its previous Serv
     failure = error;
     throw error;
   } finally {
-    await stopPortal?.().catch((error: unknown) => {
-      if (failure === undefined) throw error;
-    });
-    database.remove();
+    await portal.stop(failure);
   }
 }, 120_000);
 
 test('seals the current PID when a Portal stops with no pending requests', async () => {
   const database = tempDatabase({ prefix: 'mud-no-room-vote-stop-' });
-  let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+  const portal = await startVotePortal(database);
   let failure: unknown;
   try {
-    portal = await startVotePortal(database.path);
     expect(portal.currentServerPid).toEqual(expect.any(Number));
     await portal.stop();
+    expect(existsSync(database.directory)).toBe(false);
     expect(portal.currentServerPid).toBeUndefined();
     expect(portal.signalCurrentServer()).toBe(false);
   } catch (error) {
     failure = error;
     throw error;
   } finally {
-    await portal?.stop().catch((error: unknown) => {
-      if (failure === undefined) throw error;
-    });
-    database.remove();
+    await portal.stop(failure);
   }
 }, 120_000);
 
 test('seals the current PID when the Portal exits before its output pump observes loss', async () => {
   const database = tempDatabase({ prefix: 'mud-no-room-vote-exit-' });
-  let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+  const portal = await startVotePortal(database);
   let failure: unknown;
   try {
-    portal = await startVotePortal(database.path);
     expect(portal.currentServerPid).toEqual(expect.any(Number));
     portal.child.kill('SIGKILL');
     await withDeadline(
@@ -193,22 +360,18 @@ test('seals the current PID when the Portal exits before its output pump observe
     failure = error;
     throw error;
   } finally {
-    await portal?.stop().catch((error: unknown) => {
-      if (failure === undefined) throw error;
-    });
-    database.remove();
+    await portal.stop(failure);
   }
 }, 120_000);
 
 describe('no-room vote across a real Portal and Server switch', () => {
   test('keeps both sockets and unexpired leases, accumulates one SQLite total, and broadcasts one event id', async () => {
     const database = tempDatabase({ prefix: 'mud-no-room-vote-' });
-    let portal: Awaited<ReturnType<typeof startVotePortal>> | undefined;
+    const portal = await startVotePortal(database);
     let alice: WebSocket | undefined;
     let bob: WebSocket | undefined;
     let failure: unknown;
     try {
-      portal = await startVotePortal(database.path);
       alice = await openClient(portal.url, { timeoutMs: REQUEST_TIMEOUT_MS });
       bob = await openClient(portal.url, { timeoutMs: REQUEST_TIMEOUT_MS });
       const aliceFrames = frameReader(alice);
@@ -341,10 +504,7 @@ describe('no-room vote across a real Portal and Server switch', () => {
     } finally {
       alice?.close();
       bob?.close();
-      await portal?.stop().catch((error: unknown) => {
-        if (failure === undefined) throw error;
-      });
-      database.remove();
+      await portal.stop(failure);
     }
   }, 120_000);
 });

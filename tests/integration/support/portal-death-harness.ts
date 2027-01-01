@@ -14,7 +14,10 @@ import {
 } from '@fokink/mud-test-support';
 import type { TempDatabase } from '@fokink/mud-test-support';
 
-import { waitForProcessExits } from './process-exit.ts';
+import {
+  ProcessExitTimeoutError,
+  waitForProcessExits,
+} from './process-exit.ts';
 
 /** Shared mechanics: spawn/kill, signals, pid waits, log reads and cleanup. */
 const FIXTURE_DIR = join(import.meta.dir, '..', 'fixtures');
@@ -107,8 +110,9 @@ export async function waitForGone(
   const startedAt = performance.now();
   try {
     await waitForProcessExits([pid], timeoutMs, `process ${pid} exit`);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error instanceof ProcessExitTimeoutError) return undefined;
+    throw error;
   }
   return isProcessAlive(pid) ? undefined : performance.now() - startedAt;
 }
@@ -542,10 +546,16 @@ export async function cleanupPortal(
     } catch {
       // Already gone.
     }
-    const goneMs = await waitForGone(serverPid, CLEANUP_EXIT_TIMEOUT_MS);
-    if (goneMs === undefined) {
+    try {
+      const goneMs = await waitForGone(serverPid, CLEANUP_EXIT_TIMEOUT_MS);
+      if (goneMs === undefined) {
+        retainedReasons.push(
+          `server process ${String(serverPid)} did not exit within ${String(CLEANUP_EXIT_TIMEOUT_MS)}ms of SIGKILL`,
+        );
+      }
+    } catch (error) {
       retainedReasons.push(
-        `server process ${String(serverPid)} did not exit within ${String(CLEANUP_EXIT_TIMEOUT_MS)}ms of SIGKILL`,
+        `observing server process ${serverPid} failed: ${errorFrom(error).message}`,
       );
     }
   }
