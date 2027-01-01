@@ -186,10 +186,23 @@ jobs:
           set -euo pipefail
           # gh release view can report "release not found" even when the REST lookup failed.
           tag=$(jq -rn --arg tag "$GITHUB_REF_NAME" '$tag | @uri')
+          package_name="${GITHUB_REF_NAME%@*}"
+          case "$package_name" in
+            @fokink/mud-core) make_latest=true ;;
+            @fokink/mud-connector-ws|@fokink/mud-storage-sqlite|@fokink/mud-storage-postgres) make_latest=false ;;
+            *)
+              echo "Tag $GITHUB_REF_NAME does not name a public package" >&2
+              exit 1
+              ;;
+          esac
+
           out=$(mktemp -d)
           trap 'rm -rf "$out"' EXIT
           if gh api --include "repos/{owner}/{repo}/releases/tags/$tag" >"$out/response" 2>"$out/error"; then
-            echo "Skip $GITHUB_REF_NAME: GitHub Release already exists"
+            release_id=$(awk 'BEGIN {body=0} body {print; next} /^\r?$/ {body=1}' "$out/response" | jq -er '.id | numbers')
+            gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id" \
+              -f "make_latest=$make_latest"
+            echo "Updated $GITHUB_REF_NAME: GitHub Release make_latest=$make_latest"
             exit 0
           else
             probe_status=$?
@@ -199,4 +212,4 @@ jobs:
               exit "$probe_status"
             fi
           fi
-          gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --latest="$make_latest"

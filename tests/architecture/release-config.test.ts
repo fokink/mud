@@ -127,6 +127,93 @@ function parseShellCase(
   return mappings;
 }
 
+const canonicalLatest = [
+  { name: '@fokink/mud-core', makeLatest: 'true' },
+  { name: '@fokink/mud-connector-ws', makeLatest: 'false' },
+  { name: '@fokink/mud-storage-sqlite', makeLatest: 'false' },
+  { name: '@fokink/mud-storage-postgres', makeLatest: 'false' },
+] as const;
+
+type LatestMapping = (typeof canonicalLatest)[number];
+
+function validateReleaseLatestPolicy(source: string): void {
+  const workflow = asRecord(Bun.YAML.parse(source), 'workflow');
+  const jobs = asRecord(workflow.jobs, 'jobs');
+  const release = asRecord(jobs.release, 'release');
+  const permissions = asRecord(release.permissions, 'release permissions');
+  if (permissions.contents !== 'write') {
+    throw new Error('release job must retain contents: write');
+  }
+  if (!Array.isArray(release.steps)) throw new Error('missing release steps');
+  const steps = release.steps.map((step) => asRecord(step, 'release step'));
+  const createStep = steps.filter(
+    (step) => step.name === 'Create GitHub Release',
+  );
+  if (createStep.length !== 1 || typeof createStep[0].run !== 'string') {
+    throw new Error('expected one release creation script');
+  }
+  const script = createStep[0].run;
+  const caseStart = script.indexOf('case "$package_name" in');
+  const caseEnd = script.indexOf('\nesac', caseStart);
+  if (caseStart === -1 || caseEnd === -1) {
+    throw new Error('missing release Latest package case');
+  }
+  const caseBody = script.slice(
+    caseStart + 'case "$package_name" in'.length,
+    caseEnd,
+  );
+  const mappings: LatestMapping[] = [];
+  for (const arm of caseBody.matchAll(
+    /^\s*([@\w/-]+(?:\|[@\w/-]+)*)\)\s+make_latest=(true|false)\s*;;/gm,
+  )) {
+    for (const name of arm[1].split('|')) {
+      mappings.push({ name, makeLatest: arm[2] } as LatestMapping);
+    }
+  }
+  if (JSON.stringify(mappings) !== JSON.stringify(canonicalLatest)) {
+    throw new Error('release Latest package mapping mismatch');
+  }
+
+  if (
+    !script.includes(
+      'gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --latest="$make_latest"',
+    )
+  ) {
+    throw new Error(
+      'release creation must retain generated notes, tag verification, and explicit Latest',
+    );
+  }
+  const patch =
+    'gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id"';
+  const patchIndex = script.indexOf(patch);
+  const makeLatestIndex = script.indexOf('-f "make_latest=$make_latest"');
+  if (patchIndex === -1 || makeLatestIndex < patchIndex) {
+    throw new Error('existing releases must be PATCHed with make_latest');
+  }
+  if (!script.includes('[[ $protocol != HTTP/* || $code != 404 ]]')) {
+    throw new Error('only an explicit 404 may enter release creation');
+  }
+}
+
+function validateLatestDocumentation(source: string): void {
+  const latest = extractSection(
+    source,
+    '### GitHub Release 的 Latest 约定',
+    '### 手动运行工作流',
+  );
+  for (const phrase of [
+    '`@fokink/mud-core@*` 对应的 GitHub Release 显式设为 Latest',
+    '`make_latest=true`',
+    '`@fokink/mud-connector-ws@*`、`@fokink/mud-storage-sqlite@*` 和 `@fokink/mud-storage-postgres@*` 显式设为非 Latest',
+    '`make_latest=false`',
+    '重跑或手动补建不会直接跳过，而是通过 PATCH 同步',
+  ]) {
+    if (!latest.includes(phrase)) {
+      throw new Error(`missing Latest documentation: ${phrase}`);
+    }
+  }
+}
+
 function validateWorkflow(source: string): void {
   const workflow = asRecord(Bun.YAML.parse(source), 'workflow');
   const jobs = asRecord(workflow.jobs, 'jobs');
@@ -336,6 +423,90 @@ function runBumpInIsolation(
   }
 }
 
+type ReleaseRun = {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  ghCalls: string;
+};
+
+function runReleaseInIsolation(
+  script: string,
+  fixture: 'existing' | 'missing' | 'error',
+  tag: string,
+): ReleaseRun {
+  const base = resolve(tmpdir());
+  const temp = mkdtempSync(
+    join(base.includes(':') ? '/tmp' : base, 'release-config-release-'),
+  );
+  try {
+    const bin = join(temp, 'bin');
+    mkdirSync(bin);
+    for (const tool of ['bash', 'awk', 'jq', 'mktemp', 'rm']) {
+      const path = Bun.which(tool);
+      if (!path) throw new Error(`release workflow requires ${tool}`);
+      symlinkSync(path, join(bin, tool));
+    }
+    const calls = join(temp, 'gh-calls');
+    writeFileSync(calls, '');
+    writeFileSync(
+      join(bin, 'gh'),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> "$GH_CALLS"
+if [ "$1" = api ] && [ "\${2:-}" = --include ]; then
+  case "$RELEASE_FIXTURE" in
+    existing)
+      printf '%s\\n\\n%s\\n' 'HTTP/2 200 OK' '{"id":42}'
+      exit 0
+      ;;
+    missing)
+      printf '%s\\n\\n%s\\n' 'HTTP/2 404 Not Found' '{"message":"Not Found"}'
+      exit 1
+      ;;
+    error)
+      printf '%s\\n\\n%s\\n' 'HTTP/2 500 Internal Server Error' '{"message":"boom"}'
+      exit 1
+      ;;
+  esac
+fi
+if [ "$1" = api ] && [ "\${2:-}" = --method ]; then
+  exit 0
+fi
+if [ "$1" = release ] && [ "\${2:-}" = create ]; then
+  exit 0
+fi
+exit 99
+`,
+      { mode: 0o755 },
+    );
+    const entry = join(temp, 'release.sh');
+    writeFileSync(entry, script);
+    const result = Bun.spawnSync({
+      cmd: [join(bin, 'bash'), entry],
+      cwd: temp,
+      env: {
+        PATH: bin,
+        TMPDIR: temp,
+        GITHUB_REF_NAME: tag,
+        GH_TOKEN: 'fixture-token',
+        GH_REPO: 'fokink/mud',
+        GH_CALLS: calls,
+        RELEASE_FIXTURE: fixture,
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    return {
+      exitCode: result.exitCode,
+      stdout: result.stdout.toString(),
+      stderr: result.stderr.toString(),
+      ghCalls: readFileSync(calls, 'utf8'),
+    };
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 function assertPrivateRejection(run: ScriptRun): void {
   expect(run.bunCalls).toBe('');
   expect(run.exitCode).toBe(2);
@@ -345,6 +516,76 @@ function assertPrivateRejection(run: ScriptRun): void {
 test('keeps the workflow package whitelist and mappings canonical', async () => {
   const workflow = await readText('.github/workflows/publish.yml');
   validateWorkflow(workflow);
+});
+
+test('keeps GitHub Release Latest policy and idempotent updates canonical', async () => {
+  const workflow = await readText('.github/workflows/publish.yml');
+  validateReleaseLatestPolicy(workflow);
+  const releasing = await readText('docs/RELEASING.md');
+  validateLatestDocumentation(releasing);
+});
+
+test('synchronizes existing and creates missing releases in an offline fixture', async () => {
+  const workflow = await readText('.github/workflows/publish.yml');
+  const parsed = asRecord(Bun.YAML.parse(workflow), 'workflow');
+  const jobs = asRecord(parsed.jobs, 'jobs');
+  const release = asRecord(jobs.release, 'release');
+  const steps = release.steps as unknown[];
+  const createStep = steps
+    .map((step) => asRecord(step, 'release step'))
+    .find((step) => step.name === 'Create GitHub Release');
+  if (!createStep || typeof createStep.run !== 'string') {
+    throw new Error('expected one release creation script');
+  }
+
+  const existingCore = runReleaseInIsolation(
+    createStep.run,
+    'existing',
+    '@fokink/mud-core@0.2.0',
+  );
+  expect(existingCore.exitCode, existingCore.stderr).toBe(0);
+  expect(existingCore.ghCalls).toContain(
+    'api --method PATCH repos/{owner}/{repo}/releases/42 -f make_latest=true',
+  );
+  expect(existingCore.ghCalls).not.toContain('release create');
+
+  const existingOther = runReleaseInIsolation(
+    createStep.run,
+    'existing',
+    '@fokink/mud-storage-postgres@0.2.0',
+  );
+  expect(existingOther.exitCode, existingOther.stderr).toBe(0);
+  expect(existingOther.ghCalls).toContain(
+    'api --method PATCH repos/{owner}/{repo}/releases/42 -f make_latest=false',
+  );
+
+  const missingCore = runReleaseInIsolation(
+    createStep.run,
+    'missing',
+    '@fokink/mud-core@0.2.0',
+  );
+  expect(missingCore.exitCode, missingCore.stderr).toBe(0);
+  expect(missingCore.ghCalls).toContain(
+    'release create @fokink/mud-core@0.2.0 --generate-notes --verify-tag --latest=true',
+  );
+
+  const missingOther = runReleaseInIsolation(
+    createStep.run,
+    'missing',
+    '@fokink/mud-storage-sqlite@0.2.0',
+  );
+  expect(missingOther.exitCode, missingOther.stderr).toBe(0);
+  expect(missingOther.ghCalls).toContain(
+    'release create @fokink/mud-storage-sqlite@0.2.0 --generate-notes --verify-tag --latest=false',
+  );
+
+  const unexpectedError = runReleaseInIsolation(
+    createStep.run,
+    'error',
+    '@fokink/mud-core@0.2.0',
+  );
+  expect(unexpectedError.exitCode).not.toBe(0);
+  expect(unexpectedError.ghCalls).not.toContain('release create');
 });
 
 test('rejects workflow mutations that lose, mismatch, or hide a branch', async () => {
