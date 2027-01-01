@@ -41,8 +41,10 @@ export function portalStopFailed(outcome: PortalStopOutcome): boolean {
 export function combineCleanupFailures(
   primary: unknown,
   cleanup: readonly unknown[],
+  // A catch can distinguish `throw undefined` from a run that never failed.
+  hasPrimary = primary !== undefined,
 ): Error | undefined {
-  const failures = primary === undefined ? [...cleanup] : [primary, ...cleanup];
+  const failures = hasPrimary ? [primary, ...cleanup] : [...cleanup];
   if (failures.length === 0) return undefined;
   if (failures.length === 1) {
     const [failure] = failures;
@@ -50,7 +52,11 @@ export function combineCleanupFailures(
       ? failure
       : new Error(messageOf(failure), { cause: failure });
   }
-  return new AggregateError(failures, failures.map(messageOf).join('; '));
+  const message = failures
+    .map(messageOf)
+    .join('; ')
+    .replaceAll(/[\r\n\u2028\u2029]+/g, ' ');
+  return new AggregateError(failures, message);
 }
 
 /** Ownership passes to startPortal even when it never returns a handle. */
