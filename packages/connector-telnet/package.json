@@ -1,0 +1,43 @@
+{
+  "name": "@fokink/mud-connector-telnet",
+  "version": "0.1.0",
+  "description": "Telnet over TCP transport for the MUD framework",
+  "keywords": [
+    "bun",
+    "game-server",
+    "mud",
+    "mud-framework",
+    "multiplayer",
+    "realtime",
+    "tcp",
+    "telnet",
+    "transport",
+    "typescript"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fokink/mud.git",
+    "directory": "packages/connector-telnet"
+  },
+  "files": [
+    "src"
+  ],
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@fokink/mud-core": "workspace:^"
+  },
+  "devDependencies": {
+    "@fokink/mud-test-support": "workspace:*"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
+  }
+}
