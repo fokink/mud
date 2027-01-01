@@ -881,7 +881,9 @@ describe('ConnectionLayer refusal writes', () => {
       expect(sends).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
       expect(h.transport.closedWith('c1')).toBeUndefined();
 
-      // Await the transport's original promise, not the reply diagnostic chain.
+      // send() has returned the pending raw promise, so the layer subscribed first.
+      // Re-entering onMessage in resolve()'s stack still sees a full bound; await
+      // that original promise, not the reply diagnostic chain.
       sends[0].raw.resolve();
       await sends[0].raw.promise;
       expect(sends.filter(({ settled }) => !settled)).toHaveLength(
@@ -903,6 +905,64 @@ describe('ConnectionLayer refusal writes', () => {
       await h.layer.stop();
     }
     expect(h.controlled.finished).toEqual(['hang', 'work']);
+  });
+
+  test('one pending refusal rejected before timeout frees exactly one slot and warns once', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const held: HeldSends[] = [];
+    const refusals: Promise<void>[] = [];
+    try {
+      await holdRefusals(
+        h.transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        refusals,
+      );
+      const writes = h.layer['host'].refusals.get(connection);
+      expect(writes?.inFlight).toBe(MAX_REFUSALS_IN_FLIGHT);
+
+      held[0].fail(new Error('refusal write failed'));
+      // Let only the raw send's rejection handler run, not the diagnostic wait.
+      await Promise.resolve();
+      expect(writes?.inFlight).toBe(MAX_REFUSALS_IN_FLIGHT - 1);
+      expect(Bun.peek.status(refusals[0])).toBe('pending');
+
+      held.push(h.transport.holdSends('c1'));
+      refusals.push(h.transport.receive('c1', '{"id":"next","method":"work"}'));
+      expect(writes?.inFlight).toBe(MAX_REFUSALS_IN_FLIGHT);
+      expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
+      expect(lastFrame(h.transport, 'c1')).toMatchObject({
+        id: 'next',
+        ok: false,
+        error: { code: 'FRAMEWORK_QUEUE_FULL' },
+      });
+      await refusals[0];
+      expect(writes?.inFlight).toBe(MAX_REFUSALS_IN_FLIGHT);
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+    } finally {
+      for (const hold of held) hold.release();
+      h.controlled.release();
+      await Promise.all([running, queued, ...refusals]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
+    expect(refusalDisconnects(h.logs())).toEqual([]);
+    const failures = h
+      .logs()
+      .filter((line) => line.code === 'TRANSPORT_SEND_FAILED');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      level: 'warn',
+      connectionId: 'c1',
+      stage: 'send',
+      reason: 'refusal write failed',
+    });
   });
 
   test('refusal writes that settle free their place under the bound', async () => {

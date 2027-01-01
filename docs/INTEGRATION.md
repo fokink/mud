@@ -55,6 +55,7 @@ Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/RE
 - 同一连接的回调必须使用同一个 `TransportConnection` 对象。`id` 须为非空字符串，且在整个 `ConnectionLayer` 实例生命周期内唯一，断开后也不能复用。
 - 即使 `transport.start()` 失败，`transport.stop()` 也必须能清理已取得的资源。此时[连接层](../packages/core/src/portal/connection-layer.ts)会调用 `transport.stop()` 并缓存清理操作的 Promise，后续 `layer.stop()` 复用它。WebSocket 和 Telnet 绑定监听端口失败时没有资源需要释放，重复调用 `transport.stop()` 均成功；从未调用过 `start()` 的空闲实例仍会拒绝 `stop()`。
 - 允许同连接并发 `send()`，写出失败时拒绝 Promise。出站缓冲必须有界，耗尽时显式失败并终止连接。
+- [队外拒绝写出](#容量健康与部署)按连接计数。若 `send()` 返回的 Promise 已兑现且沿用原生 `then`，连接层立即归还名额；若返回时仍为 pending，则要等结算回调执行才归还。已有 64 条在途时，若传输对其中一条调用 `resolve()` 后在同一调用栈内通过 `onMessage` 触发第 65 条拒绝，结算微任务还没运行，连接层仍按满额处理，不写该条并以 `refusal-backlog` 请求断开。只有在 `send()` 已返回、连接层已订阅原始 Promise 后再等待它（例如传输在 `resolve()` 后才等待），才会看到 63→64 放行；若传输在返回前内部先 `await`，恢复微任务会先于连接层执行，仍见 64 并请求断开。
 - 将 `close(reason)` 的[语义原因](PROTOCOL.md#错误码语义)映射为传输动作。关闭生效或传输决定断开后不得再调用 `onMessage`。`onDisconnect` 可在 `close()` 内或之后上报实际断开原因。
 
 ## 存储
