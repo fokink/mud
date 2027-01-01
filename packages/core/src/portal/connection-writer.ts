@@ -11,27 +11,122 @@ import type {
   UnfinishedWrite,
 } from './event-write.ts';
 
-// Bun also reports non-promises as fulfilled. Fall back to the normal bound
-// unless `then` is inherited unchanged, including through Promise subclasses.
+// Methods and the constructor link are writable; name, length and the tag
+// are not. Only the constructor's own `prototype` is also non-configurable.
+function builtinValue(
+  descriptor: PropertyDescriptor | undefined,
+  kind: 'member' | 'metadata' | 'prototype',
+): unknown {
+  return descriptor &&
+    Object.hasOwn(descriptor, 'value') &&
+    descriptor.enumerable === false &&
+    descriptor.writable === (kind === 'member') &&
+    descriptor.configurable === (kind !== 'prototype')
+    ? descriptor.value
+    : undefined;
+}
+
+// Never use whatever was installed at import time as the native reference.
+// Reject unknown Bun representations, accessors and proxies without calling them.
+function looksBuiltin(
+  value: unknown,
+  name: 'Promise' | 'then',
+): value is Function {
+  if (typeof value !== 'function' || isProxy(value)) return false;
+  const ownName = Object.getOwnPropertyDescriptor(value, 'name');
+  const length = Object.getOwnPropertyDescriptor(value, 'length');
+  return (
+    builtinValue(ownName, 'metadata') === name &&
+    builtinValue(length, 'metadata') === (name === 'then' ? 2 : 1) &&
+    Function.prototype.toString.call(value) ===
+      `function ${name}() { [native code] }`
+  );
+}
+
+// A subclass can point a renamed bound constructor back at its prototype.
+// The intrinsic holder sits directly above Object.prototype and owns the
+// Promise tag itself; a subclass only inherits it until detached.
+function isRealmPromisePrototype(owner: object, ctor: Function): boolean {
+  try {
+    // `bind` reads the target's `length` and `name`; the bound function's
+    // [[Prototype]] comes from the target's [[GetPrototypeOf]] (the foreign
+    // Function.prototype), not from the target's own `prototype` property.
+    const bound: unknown = Function.prototype.bind.call(ctor, null);
+    if (typeof bound !== 'function') return false;
+    // GetPrototypeFromConstructor reads the bound function's `prototype`,
+    // which would otherwise walk that inherited chain. Keep the candidate's
+    // prototype out of the private allocation.
+    const descriptor = { __proto__: null, value: null };
+    Object.defineProperty(bound, 'prototype', descriptor);
+    // The executor is trusted, does not retain its capabilities, and the
+    // unresolved sample never escapes this check. `newTarget` is the only
+    // input-derived value used by the allocation.
+    const sample: unknown = Reflect.construct(Promise, [(): void => {}], bound);
+    if (typeof sample !== 'object' || sample === null) return false;
+    return Object.getPrototypeOf(sample) === owner;
+  } catch {
+    // Non-constructible or otherwise unsupported candidates are untrusted.
+    return false;
+  }
+}
+
+// Only the local or identity-verified realm intrinsic is trusted as a holder.
+// Instances, self-built holders, own subclass overrides, accessors, proxies and
+// unknown shapes remain pending. A same-shape replacement of a real realm's
+// `then` cannot be recovered, so this check only reads its internal status.
+function isPromisePrototype(owner: object): boolean {
+  if (owner === Promise.prototype) return true;
+  const parent = Reflect.getPrototypeOf(owner);
+  if (
+    parent === null ||
+    isProxy(parent) ||
+    Reflect.getPrototypeOf(parent) !== null ||
+    Object.hasOwn(parent, 'then')
+  )
+    return false;
+  const tag = Object.getOwnPropertyDescriptor(owner, Symbol.toStringTag);
+  if (builtinValue(tag, 'metadata') !== 'Promise') return false;
+  const ctor = builtinValue(
+    Object.getOwnPropertyDescriptor(owner, 'constructor'),
+    'member',
+  );
+  if (
+    !looksBuiltin(ctor, 'Promise') ||
+    builtinValue(
+      Object.getOwnPropertyDescriptor(ctor, 'prototype'),
+      'prototype',
+    ) !== owner
+  )
+    return false;
+  return isRealmPromisePrototype(owner, ctor);
+}
+
+// Never call a candidate: a binding can ignore our receiver and subscribe to a
+// real write or run user code. On Bun a renamed binding on Promise.prototype
+// itself can match the intrinsic name, length, descriptors and native source.
+// Such an indistinguishable global replacement still gets the raw status.
 export function sendStatus(
   pending: Promise<void>,
 ): 'pending' | 'fulfilled' | 'rejected' {
-  if (!isPromise(pending)) return 'pending';
+  // Bun.peek also reports non-promises as fulfilled.
+  if (!isPromise(pending) || isProxy(pending)) return 'pending';
   const status = Bun.peek.status(pending);
   if (status === 'pending') return status;
   // Don't read a custom `then` getter before the bound observes the send.
-  let current: object | null = pending;
-  while (current !== Promise.prototype) {
-    if (
-      current === null ||
-      isProxy(current) ||
-      Object.hasOwn(current, 'then')
-    ) {
-      return 'pending';
+  if (Object.hasOwn(pending, 'then')) return 'pending';
+  let current = Reflect.getPrototypeOf(pending);
+  while (current !== null) {
+    if (isProxy(current)) return 'pending';
+    const then = Object.getOwnPropertyDescriptor(current, 'then');
+    if (then !== undefined) {
+      return isPromisePrototype(current) &&
+        looksBuiltin(builtinValue(then, 'member'), 'then')
+        ? status
+        : 'pending';
     }
     current = Reflect.getPrototypeOf(current);
   }
-  return status;
+  return 'pending';
 }
 
 interface RequestWork {
