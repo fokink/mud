@@ -155,13 +155,29 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         'server switch failed; the previous server keeps serving',
       );
       // The exit record can beat its async handler; do not flush a generation
-      // that is already dead while the slot still says it is switching.
+      // that is already dead while the slot still says it is switching. The
+      // accessor belongs to the spawn and may synchronously re-enter close(),
+      // so snapshot its advisory result before checking the live slot again.
+      let exitObserved = false;
+      if (
+        previous !== undefined &&
+        this.deps.slot.status === 'switching' &&
+        this.deps.slot.server === previous &&
+        !previous.exited
+      ) {
+        try {
+          exitObserved = previous.lastExit()?.observed === true;
+        } catch {
+          // Diagnostics must not strand a switch. An unreadable exit record is
+          // equivalent to an unobserved one until the live-state check below.
+        }
+      }
       if (
         previous !== undefined &&
         this.deps.slot.status === 'switching' &&
         this.deps.slot.server === previous &&
         !previous.exited &&
-        previous.lastExit()?.observed !== true
+        !exitObserved
       ) {
         this.deps.slot.resumeServing();
         this.deps.pump();

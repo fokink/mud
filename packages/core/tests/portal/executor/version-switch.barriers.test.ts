@@ -9,6 +9,7 @@ import { isServerSwitchError } from '../../../src/portal/executor/switch-failure
 import {
   flushMicrotasks,
   flushUntil,
+  failureOf,
   harness,
   preparedMessage,
   readyMessage,
@@ -204,6 +205,135 @@ describe('executor handshake and switch barriers', () => {
     expect(requestIds(recovered)).toEqual(['during-recovery', 'after']);
     recovered.send(successMessage('after', 2, 'recovered'));
     expect(await outcome).toEqual({ ok: true, result: 'recovered' });
+    await h.executor.close();
+  });
+
+  test.each([true, false])(
+    'a lastExit close re-entry cannot restore readiness or deliver requests (closeChannelOnExit=%s)',
+    async (closeChannelOnExit) => {
+      const h = harness({
+        readyOnActivate: true,
+        holdRequests: true,
+        closeChannelOnExit,
+      });
+      const old = await started(h);
+      const originalLastExit = old.handle.lastExit.bind(old.handle);
+      let closing: Promise<void> | undefined;
+      let reads = 0;
+      Object.defineProperty(old.handle, 'lastExit', {
+        configurable: true,
+        value: () => {
+          reads += 1;
+          if (reads === 1) closing = h.executor.close();
+          return originalLastExit();
+        },
+      });
+
+      const failure = rejectionOf(
+        h.executor.switchTo({
+          spawn: () => {
+            throw new Error('factory unavailable');
+          },
+        }),
+      );
+      const duringClose = h.executor.execute(
+        request({ requestId: 'during-close' }),
+      );
+      await failure;
+      expect(reads).toBe(1);
+      expect(closing).toBeDefined();
+      expect(failureOf(await duringClose)).toMatchObject({
+        code: 'FRAMEWORK_SHUTDOWN',
+      });
+      await closing;
+      expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+      expect(requestIds(old)).not.toContain('during-close');
+    },
+  );
+
+  test('a throwing lastExit settles the switch, serves queued work and allows retry', async () => {
+    const h = harness({ readyOnActivate: true });
+    const old = await started(h);
+    const originalLastExit = old.handle.lastExit.bind(old.handle);
+    let reads = 0;
+    Object.defineProperty(old.handle, 'lastExit', {
+      configurable: true,
+      value: () => {
+        reads += 1;
+        if (reads === 1) throw new Error('exit record unavailable');
+        return originalLastExit();
+      },
+    });
+
+    const switching = h.executor.switchTo({
+      spawn: () => {
+        throw new Error('factory unavailable');
+      },
+    });
+    const duringSwitch = h.executor.execute(
+      request({ requestId: 'during-switch' }),
+    );
+    const secondDuringSwitch = h.executor.execute(
+      request({ requestId: 'second-during-switch' }),
+    );
+    const error = await rejectionOf(switching);
+    await flushUntil(
+      () =>
+        requestIds(old).includes('during-switch') &&
+        requestIds(old).includes('second-during-switch'),
+    );
+    old.send(successMessage('during-switch', 1, 'still-old'));
+    old.send(successMessage('second-during-switch', 2, 'still-old'));
+    expect(await duringSwitch).toEqual({
+      ok: true,
+      result: 'still-old',
+    });
+    expect(await secondDuringSwitch).toEqual({
+      ok: true,
+      result: 'still-old',
+    });
+    expect(reads).toBe(1);
+    expect(error.message).toContain('factory unavailable');
+    expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+
+    await h.executor.switchTo({
+      spawn: () => h.makeServer({ readyOnActivate: true }),
+    });
+    await h.executor.close();
+  });
+
+  // An `observed: false` record is not proof of death. Keep the old server
+  // serving; this is the existing defensive boundary for an unconfirmed exit.
+  test('an unobserved lastExit record keeps the old server serving', async () => {
+    const h = harness({ readyOnActivate: true });
+    const old = await started(h);
+    const originalLastExit = old.handle.lastExit.bind(old.handle);
+    let reads = 0;
+    Object.defineProperty(old.handle, 'lastExit', {
+      configurable: true,
+      value: () => {
+        reads += 1;
+        if (reads === 1) {
+          return { code: null, signal: null, observed: false };
+        }
+        return originalLastExit();
+      },
+    });
+
+    const switching = h.executor.switchTo({
+      spawn: () => {
+        throw new Error('factory unavailable');
+      },
+    });
+    const duringSwitch = h.executor.execute(
+      request({ requestId: 'during-unobserved' }),
+    );
+    await rejectionOf(switching);
+    await flushUntil(() => requestIds(old).includes('during-unobserved'));
+    old.send(successMessage('during-unobserved', 1, 'still-old'));
+    expect(await duringSwitch).toEqual({ ok: true, result: 'still-old' });
+    expect(reads).toBe(1);
+    expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
     await h.executor.close();
   });
 
