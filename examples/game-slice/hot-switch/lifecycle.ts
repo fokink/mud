@@ -127,6 +127,8 @@ export interface CleanupOptions {
   readonly portal: RunningPortal | undefined;
   readonly process?: PortalProcessHandle;
   readonly dataDirectory: string;
+  /** Normal cleanup of a failed startup requires an unforced zero exit. */
+  readonly startupFailure?: boolean;
 }
 
 /**
@@ -136,6 +138,7 @@ export interface CleanupOptions {
  */
 export async function cleanUp(options: CleanupOptions): Promise<string[]> {
   const problems: string[] = [];
+  let cleanExit = true;
   let exitsConfirmed =
     options.portal === undefined && options.process === undefined;
   if (options.portal === undefined && options.process !== undefined) {
@@ -143,11 +146,17 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       const spawned = options.process;
       spawned.killNow();
       const exited = await spawned.waitExited(FORCE_EXIT_TIMEOUT_MS);
+      const exitCode = spawned.child.exitCode;
       const survivors = await waitForServerExits(
         spawned.logPids,
         Date.now() + SERVER_EXIT_TIMEOUT_MS,
       );
       exitsConfirmed = exited && survivors.length === 0;
+      // A signal leaves exitCode null. Even a real zero exit can hide a Server
+      // that awaitPortalReady already had to kill before finish ran.
+      if (options.startupFailure) {
+        cleanExit = exitCode === 0 && !spawned.forcedServerCleanup;
+      }
     } catch (error) {
       problems.push(
         `cleanup: could not stop the starting Portal: ${messageOf(error)}`,
@@ -165,6 +174,7 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       const exitCode =
         typeof result.exitCode === 'number' ? result.exitCode : undefined;
       exitsConfirmed = exitCode !== undefined && result.survivors.length === 0;
+      cleanExit = exitCode === 0 && !result.forced;
       const exit = exitCode === undefined ? 'no exit code' : `code ${exitCode}`;
       const pids =
         result.pids.length === 0 ? 'none seen' : result.pids.join(', ');
@@ -197,10 +207,9 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       );
     }
   }
-  if (!exitsConfirmed) {
-    problems.push(
-      `cleanup: exits unconfirmed; preserved ${options.dataDirectory}`,
-    );
+  if (!exitsConfirmed || !cleanExit) {
+    const reason = exitsConfirmed ? 'unclean shutdown' : 'exits unconfirmed';
+    problems.push(`cleanup: ${reason}; preserved ${options.dataDirectory}`);
     return problems;
   }
   try {
@@ -252,6 +261,10 @@ export async function finish(options: FinishOptions): Promise<void> {
       portal: options.portal,
       process: options.process,
       dataDirectory: options.dataDirectory,
+      startupFailure:
+        run === undefined && options.portal === undefined
+          ? options.preRunFailure !== undefined
+          : false,
     });
   } catch (error) {
     problems = [`cleanup threw: ${messageOf(error)}`];

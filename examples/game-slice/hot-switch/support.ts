@@ -70,11 +70,12 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function killQuietly(pid: number): void {
+export function killQuietly(pid: number): boolean {
   try {
-    process.kill(pid, 'SIGKILL');
+    return process.kill(pid, 'SIGKILL');
   } catch {
-    // Already gone between the liveness check and the kill.
+    // A PID already gone did not require forced cleanup.
+    return false;
   }
 }
 

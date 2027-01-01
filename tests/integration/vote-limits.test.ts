@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
+import { join } from 'node:path';
 
 import { read } from '@fokink/mud-core';
 import type { ExecutorOutcome, WorkOutcome } from '@fokink/mud-core';
@@ -8,6 +9,42 @@ import { openVoteBackend } from '../../examples/vote/backend.ts';
 import { VOTE_WORK_LIMITS, voteExtension } from '../../examples/vote/vote.ts';
 import { requestOutcome } from '../../packages/core/src/server/request-runner.ts';
 import { ServerStartup } from '../../packages/core/src/server/server-startup.ts';
+
+test('vote signal shutdown reports both stop failures without leaking rejections', async () => {
+  // Isolate signal handlers and the real entry point's process.exitCode.
+  const child = Bun.spawn({
+    cmd: [
+      process.execPath,
+      '-e',
+      `
+      import { ConnectionLayer } from '@fokink/mud-core';
+      import { WsTransport } from '@fokink/mud-connector-ws';
+      Bun.serve = () => ({ port: 123, stop: async () => { throw new Error('first'); } });
+      Object.defineProperty(WsTransport.prototype, 'port', { get: () => 456 });
+      ConnectionLayer.prototype.start = async () => {
+        setImmediate(() => process.emit('SIGTERM', 'SIGTERM'));
+      };
+      ConnectionLayer.prototype.stop = async () => { throw new Error('second'); };
+      process.on('unhandledRejection', () => console.error('unhandled rejection'));
+      await import(process.argv[1]);
+    `,
+      join(import.meta.dir, '../../examples/vote/portal.ts'),
+    ],
+    env: { VOTE_DATABASE_PATH: ':memory:' },
+    stdout: 'ignore',
+    stderr: 'pipe',
+    timeout: 2000,
+    killSignal: 'SIGKILL',
+  });
+  const [code, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stderr).text(),
+  ]);
+  expect(stderr).toBe(
+    'vote portal: control shutdown failed: first\nvote portal: layer shutdown failed: second\n',
+  );
+  expect(code).toBe(1);
+});
 
 const MAX = Number.MAX_SAFE_INTEGER;
 const NOW = 1_800_000_000_000;

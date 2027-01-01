@@ -71,6 +71,11 @@ export function gameExtension(version: GameVersion = 'v1'): Extension {
           // rebinds this Session, and the Portal takes the route over from the
           // previous connection. Replay is an upsert.
           const sessionId = `player:${name}`;
+          if (ctx.sessionId !== undefined && ctx.sessionId !== sessionId) {
+            // Portal replaces the route on success. Retire the old identity in
+            // this same transaction, unless another connection has taken it.
+            await releaseSession(ctx, ctx.sessionId);
+          }
           const player = await upsertPlayerLogin(
             ctx.storage,
             name,
@@ -90,17 +95,8 @@ export function gameExtension(version: GameVersion = 'v1'): Extension {
       registrar.register(
         'game.logout',
         async (ctx) => {
-          const player = await currentPlayer(ctx);
+          const cleared = await releaseSession(ctx, currentSession(ctx));
           ctx.unbindSession();
-          // A same-name login on another connection may have committed after
-          // this request entered the framework. Only the current holder may
-          // clear the online marker; the stale connection still unbinds its
-          // own route, but must not strand the new holder.
-          const cleared = await clearPlayerSessionIfHolder(
-            ctx.storage,
-            player.name,
-            ctx.connectionId,
-          );
           return cleared
             ? { loggedOut: true }
             : { loggedOut: false, superseded: true };
@@ -120,8 +116,8 @@ export function gameExtension(version: GameVersion = 'v1'): Extension {
         const player = await currentPlayer(ctx);
 
         // Replay keeps the committed move but re-queries current room members.
-        // Best-effort event ids are stable for the same membership and emission
-        // order; membership changes can shift a recipient's emission index.
+        // A broadcast shares one event id. An empty departure list emits
+        // nothing, so it can shift the arrival broadcast's index on replay.
         const applied = await findAppliedMove(ctx.storage, ctx.requestId);
         if (applied !== undefined) {
           await emitMoveEvents(ctx, applied);
@@ -308,13 +304,31 @@ function readItemTerm(payload: unknown): string {
   return term;
 }
 
-async function currentPlayer(ctx: RequestContext): Promise<PlayerRow> {
+function currentSession(ctx: RequestContext): string {
   const sessionId = ctx.sessionId;
   if (sessionId === undefined || sessionId.length === 0) {
     // `access: 'session'` already refused this request; the guard is a
     // framework-invariant check, not a business refusal.
     throw new Error('game handler ran without a session');
   }
+  return sessionId;
+}
+
+async function releaseSession(
+  ctx: RequestContext,
+  sessionId: string,
+): Promise<boolean> {
+  // A committed logout can lose its result. The marker is already gone, but
+  // Portal still needs a successful unbind. Never clear a successor's marker.
+  const player = await findPlayerBySession(ctx.storage, sessionId);
+  return (
+    player === undefined ||
+    clearPlayerSessionIfHolder(ctx.storage, player.name, ctx.connectionId)
+  );
+}
+
+async function currentPlayer(ctx: RequestContext): Promise<PlayerRow> {
+  const sessionId = currentSession(ctx);
   const player = await findPlayerBySession(ctx.storage, sessionId);
   if (player === undefined) {
     throw new BusinessError(
@@ -343,12 +357,8 @@ async function emitMoveEvents(
   const toSessions =
     entering ??
     (await listOtherSessions(ctx.storage, move.to_room, move.player));
-  for (const sessionId of fromSessions) {
-    ctx.emitToSession(sessionId, 'room.left', payload);
-  }
-  for (const sessionId of toSessions) {
-    ctx.emitToSession(sessionId, 'room.entered', payload);
-  }
+  ctx.emitToSessions(fromSessions, 'room.left', payload);
+  ctx.emitToSessions(toSessions, 'room.entered', payload);
 }
 
 async function emitItemEvent(
@@ -367,9 +377,7 @@ async function emitItemEvent(
     item: viewOf(item),
     room: player.room_id,
   };
-  for (const sessionId of listeners) {
-    ctx.emitToSession(sessionId, event, payload);
-  }
+  ctx.emitToSessions(listeners, event, payload);
 }
 
 function viewOf(item: ItemRow | ItemView): ItemView {

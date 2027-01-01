@@ -13,7 +13,7 @@ export interface ShutdownSteps {
   readonly stopHealth: () => Promise<void>;
 }
 
-export type ShutdownTarget = 'layer' | 'health';
+export type ShutdownTarget = 'layer' | 'health' | 'control';
 
 export interface ShutdownFailure {
   readonly target: ShutdownTarget;
@@ -23,23 +23,29 @@ export interface ShutdownFailure {
 export interface ShutdownOutcome {
   /** 0 only when both stops succeeded. */
   readonly exitCode: 0 | 1;
-  /** Failed stops in stop order; a layer error precedes a health error. */
+  /** Failed stops in stop order. */
   readonly failures: readonly ShutdownFailure[];
 }
 
-export async function shutdownPortal(
-  steps: ShutdownSteps,
+export function shutdownPortal(steps: ShutdownSteps): Promise<ShutdownOutcome> {
+  return shutdownInOrder([
+    ['layer', steps.stopLayer],
+    ['health', steps.stopHealth],
+  ]);
+}
+
+/** The vote Portal stops its control endpoint before the layer instead. */
+export async function shutdownInOrder(
+  steps: readonly [ShutdownTarget, () => Promise<void>][],
 ): Promise<ShutdownOutcome> {
   const failures: ShutdownFailure[] = [];
-  try {
-    await steps.stopLayer();
-  } catch (error) {
-    failures.push({ target: 'layer', error });
-  }
-  try {
-    await steps.stopHealth();
-  } catch (error) {
-    failures.push({ target: 'health', error });
+  for (const [target, stop] of steps) {
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each Portal defines its shutdown order
+      await stop();
+    } catch (error) {
+      failures.push({ target, error });
+    }
   }
   return {
     exitCode: failures.length === 0 ? 0 : 1,

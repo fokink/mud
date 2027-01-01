@@ -1,14 +1,19 @@
-import { expect, spyOn, test } from 'bun:test';
+import { expect, spyOn, test, vi } from 'bun:test';
 
-import { emptyStats } from '../../hot-switch/clients.ts';
+import { rejectionOf } from '@fokink/mud-test-support';
+
+import { emptyStats, sayCommand } from '../../hot-switch/clients.ts';
+import { CONTROL_TIMEOUT_MS } from '../../hot-switch/config.ts';
 import { createRun } from '../../hot-switch/lifecycle.ts';
+import { startLoops } from '../../hot-switch/loops.ts';
 import * as support from '../../hot-switch/support.ts';
-import { runSwitch } from '../../hot-switch/switch.ts';
+import { requestSwitch, runSwitch } from '../../hot-switch/switch.ts';
 import type { DrillClient, Run } from '../../hot-switch/types.ts';
+import { GameClientError } from '../../src/client-lib.ts';
 import type { GameClient, GameEvent } from '../../src/client-lib.ts';
 
 interface WindowCalls {
-  readonly call?: () => Promise<unknown>;
+  readonly call?: (method: string) => Promise<unknown>;
   readonly nextEvent?: () => Promise<GameEvent>;
 }
 
@@ -41,6 +46,96 @@ function switchRun(): Run {
     killNow: () => undefined,
   });
 }
+
+test.each([
+  ['anchor', 'game.look'],
+  ['anchor', 'game.say'],
+  ['fleet', 'game.look'],
+  ['fleet', 'game.move'],
+])(
+  'counts an in-flight %s %s failure during shutdown without sending again',
+  async (target, method) => {
+    using errors = spyOn(support, 'writeError').mockReturnValue(undefined);
+    const run = switchRun();
+    const late: string[] = [];
+    const clients = ['anchor', 'watcher', 'fleet'].map((name) =>
+      drillClient(name, {
+        call(command) {
+          if (run.stopping) late.push(command);
+          if (name === target && command === method) {
+            run.stopping = true;
+            return Promise.reject(
+              new GameClientError('BAD_REQUEST', 'final command'),
+            );
+          }
+          return Promise.resolve({ room: { id: 'square', you: name } });
+        },
+      }),
+    );
+    await Promise.all(startLoops(run, clients));
+    expect(
+      clients.find((client) => client.name === target)?.stats.failures,
+    ).toBe(1);
+    expect(run.failures).toEqual([
+      expect.stringContaining('BAD_REQUEST: final command'),
+    ]);
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(late).toEqual([]);
+  },
+);
+
+test('shutdown skips queued commands that have not reached the wire', async () => {
+  const run = switchRun();
+  const anchor = drillClient('anchor', {});
+  const gate = Promise.withResolvers<void>();
+  const busy = anchor.queue.run(() => gate.promise);
+  const loops = startLoops(run, [anchor, drillClient('watcher', {})]);
+  const queued = sayCommand(run, anchor, 'queued', 'id', 'queued');
+  run.stopping = true;
+  gate.resolve();
+  await Promise.all([busy, ...loops]);
+  expect(await queued).toBe(false);
+  expect(anchor.stats.attempts).toBe(0);
+  expect(run.anchorSendTimes.size).toBe(0);
+  expect(run.failures).toEqual([]);
+});
+
+test('a successful final say still counts towards expected observations', async () => {
+  const run = switchRun();
+  const anchor = drillClient('anchor', {
+    call() {
+      run.stopping = true;
+      return Promise.resolve({ said: true });
+    },
+  });
+  await sayCommand(run, anchor, 'last', 'id', 'last');
+  expect([...run.anchorExpected]).toEqual(['last']);
+});
+
+test('control deadline aborts fetch even after headers while reading a stalled body', async () => {
+  const body = Promise.withResolvers<string>();
+  const reading = Promise.withResolvers<void>();
+  const response = new Response();
+  using text = spyOn(response, 'text').mockImplementation(() => {
+    reading.resolve();
+    return body.promise;
+  });
+  using fetch = spyOn(globalThis, 'fetch').mockResolvedValue(response);
+  vi.useFakeTimers();
+  try {
+    const failure = rejectionOf(requestSwitch(switchRun(), 'v2'));
+    await reading.promise;
+    vi.advanceTimersByTime(CONTROL_TIMEOUT_MS);
+    body.resolve('invalid fallback');
+    expect((await failure).message).toContain(
+      `timed out after ${CONTROL_TIMEOUT_MS}ms`,
+    );
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(text).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 test('a switch request refused during the cross-probe delay is reported as an ordinary switch failure', async () => {
   using errors = spyOn(support, 'writeError').mockReturnValue(undefined);

@@ -35,12 +35,16 @@ export interface PortalStopResult {
 /** The handle available immediately after `Bun.spawn`, before readiness. */
 export interface PortalProcessHandle {
   readonly child: Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
+  /** All seen pids, including candidates that were never granted. */
   readonly logPids: Set<number>;
+  readonly grantedPid: number | undefined;
   readonly ready: Promise<{
     readonly url: string;
     readonly controlUrl: string;
   }>;
   readonly pump: Promise<void>;
+  /** Remains true across the readiness failure and the subsequent cleanup. */
+  readonly forcedServerCleanup: boolean;
   killNow(): void;
   /** True when the Portal exited and inherited stdout reached EOF within the bound. */
   waitExited(timeoutMs: number): Promise<boolean>;
@@ -63,7 +67,7 @@ type PortalProcess = Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
 async function waitForExit(
   child: PortalProcess,
   timeoutMs: number,
-): Promise<number | undefined> {
+): Promise<number | null | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => {
@@ -71,18 +75,13 @@ async function waitForExit(
     }, timeoutMs);
   });
   try {
-    return await Promise.race([child.exited, timeout]);
+    const exited = await Promise.race([child.exited, timeout]);
+    // Bun resolves `exited` to 128 + signal even when there was no exit code.
+    return exited === undefined ? undefined : child.exitCode;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
     }
-  }
-}
-
-function killChildAndPids(child: PortalProcess, pids: Iterable<number>): void {
-  child.kill('SIGKILL');
-  for (const pid of pids) {
-    killQuietly(pid);
   }
 }
 
@@ -109,6 +108,8 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
   });
 
   const logPids = new Set<number>();
+  let forcedServerCleanup = false;
+  let grantedPid: number | undefined;
   const ready = Promise.withResolvers<{
     readonly url: string;
     readonly controlUrl: string;
@@ -123,13 +124,12 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
     for (;;) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- reading the next chunk is the operation itself
       const chunk = await reader.read();
-      if (chunk.done) {
-        stdoutEnded = true;
-        break;
-      }
-      pending += decoder.decode(chunk.value, { stream: true });
+      pending += chunk.done
+        ? decoder.decode()
+        : decoder.decode(chunk.value, { stream: true });
       const parts = pending.split('\n');
-      pending = parts.pop() ?? '';
+      // EOF also terminates a final PID line without a trailing newline.
+      pending = chunk.done ? '' : (parts.pop() ?? '');
       for (const part of parts) {
         const line = parsePortalLine(part);
         if (line === undefined) {
@@ -137,6 +137,7 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
         }
         if (line.kind === 'server-pid') {
           logPids.add(line.pid);
+          if (line.granted) grantedPid = line.pid;
         } else if (line.kind === 'listening') {
           url = line.url;
         } else {
@@ -145,6 +146,10 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
         if (url !== undefined && controlUrl !== undefined) {
           ready.resolve({ url, controlUrl });
         }
+      }
+      if (chunk.done) {
+        stdoutEnded = true;
+        break;
       }
     }
     // The Portal's JSON log stream is parsed, not echoed: the report is the
@@ -159,10 +164,19 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
   return {
     child,
     logPids,
+    get grantedPid() {
+      return grantedPid;
+    },
     ready: ready.promise,
     pump,
+    get forcedServerCleanup() {
+      return forcedServerCleanup;
+    },
     killNow: () => {
-      killChildAndPids(child, logPids);
+      child.kill('SIGKILL');
+      for (const pid of logPids) {
+        if (killQuietly(pid)) forcedServerCleanup = true;
+      }
     },
     waitExited: async (timeoutMs) => {
       try {
@@ -199,11 +213,11 @@ export async function awaitPortalReady(
   // The first switch has no previous `toPid` to compare against, so the
   // initial Server's pid is required, not best-effort.
   const pidDeadline = Date.now() + SERVER_PID_TIMEOUT_MS;
-  while (handle.logPids.size === 0 && Date.now() < pidDeadline) {
+  while (handle.grantedPid === undefined && Date.now() < pidDeadline) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- bounded wait for the initial pid
     await sleep(POLL_INTERVAL_MS);
   }
-  const initialPid = handle.logPids.values().next().value;
+  const initialPid = handle.grantedPid;
   if (initialPid === undefined) {
     handle.killNow();
     await handle.waitExited(FORCE_EXIT_TIMEOUT_MS);
@@ -224,6 +238,9 @@ export async function awaitPortalReady(
         child.kill('SIGKILL');
         exitCode = await waitForExit(child, FORCE_EXIT_TIMEOUT_MS);
       }
+      // Exit may precede a final Server pid still buffered in stdout. Reuse
+      // the bounded EOF barrier so a missing or failed read preserves the data.
+      const drained = await handle.waitExited(2000);
       for (const pid of handle.logPids) {
         if (isProcessAlive(pid)) {
           // A Server outliving the Portal must not become an orphan writer.
@@ -240,9 +257,8 @@ export async function awaitPortalReady(
         await sleep(POLL_INTERVAL_MS);
       }
       const survivors = [...handle.logPids].filter(isProcessAlive);
-      await Promise.race([handle.pump, sleep(2000)]);
       return {
-        exitCode,
+        exitCode: drained ? exitCode : undefined,
         forced,
         pids: [...handle.logPids],
         survivors,

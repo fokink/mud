@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { GameClient } from './client-lib.ts';
 import type { GameEvent } from './client-lib.ts';
 import { resolveUrl } from './client-url.ts';
+import { V2_SAY_PREFIX } from './game.ts';
+import type { RoomMoveEvent } from './game.ts';
 import type { ItemView, RoomSnapshot } from './world.ts';
 
 /**
@@ -65,11 +67,43 @@ function assert(condition: unknown, message: string): asserts condition {
   }
 }
 
-function payloadOf(event: GameEvent): Record<string, unknown> {
-  if (!isRecord(event.payload)) {
-    throw new Error(`${event.event} payload is not an object`);
-  }
-  return event.payload;
+// The demo shares its rooms with other players. Match the whole action before
+// consuming the event, including when it arrived before the command response.
+export function greetingFrom(player: string) {
+  return ({ event, payload }: GameEvent): boolean => {
+    if (
+      event !== 'room.say' ||
+      !isRecord(payload) ||
+      payload.from !== player ||
+      typeof payload.text !== 'string'
+    ) {
+      return false;
+    }
+    const text = payload.text.startsWith(V2_SAY_PREFIX)
+      ? payload.text.slice(V2_SAY_PREFIX.length)
+      : payload.text;
+    return text === 'hello bob';
+  };
+}
+
+function moveEvent(kind: 'room.left' | 'room.entered', move: RoomMoveEvent) {
+  return ({ event, payload }: GameEvent): boolean =>
+    event === kind &&
+    isRecord(payload) &&
+    payload.player === move.player &&
+    payload.direction === move.direction &&
+    payload.from === move.from &&
+    payload.to === move.to;
+}
+
+function breadEvent(kind: 'item.taken' | 'item.dropped', player: string) {
+  return ({ event, payload }: GameEvent): boolean =>
+    event === kind &&
+    isRecord(payload) &&
+    payload.player === player &&
+    payload.room === 'market' &&
+    isRecord(payload.item) &&
+    payload.item.id === 'bread';
 }
 
 function step(label: string): void {
@@ -114,27 +148,20 @@ async function main(): Promise<void> {
     );
 
     step('alice says hello; bob receives room.say');
-    const bobSawSay = bob.nextEvent(
-      (event) => event.event === 'room.say',
-      EVENT_TIMEOUT_MS,
-    );
-    const [sayResult, sayEvent] = await Promise.all([
+    const bobSawSay = bob.nextEvent(greetingFrom(aliceName), EVENT_TIMEOUT_MS);
+    const [sayResult] = await Promise.all([
       alice.call<{ said: boolean }>('game.say', { text: 'hello bob' }),
       bobSawSay,
     ]);
     assert(sayResult.said, 'game.say did not report success');
-    const sayPayload = payloadOf(sayEvent);
-    assert(
-      sayPayload.from === aliceName && sayPayload.text === 'hello bob',
-      `unexpected room.say payload: ${JSON.stringify(sayEvent.payload)}`,
-    );
 
     step('alice moves north; bob receives room.left');
+    const north = { direction: 'north', from: 'square', to: 'market' };
     const bobSawLeave = bob.nextEvent(
-      (event) => event.event === 'room.left',
+      moveEvent('room.left', { player: aliceName, ...north }),
       EVENT_TIMEOUT_MS,
     );
-    const [aliceMoved, leftEvent] = await Promise.all([
+    const [aliceMoved] = await Promise.all([
       alice.call<MoveResult>('game.move', { direction: 'north' }),
       bobSawLeave,
     ]);
@@ -142,21 +169,13 @@ async function main(): Promise<void> {
       aliceMoved.room.id === 'market',
       `expected alice in market, got ${aliceMoved.room.id}`,
     );
-    const leftPayload = payloadOf(leftEvent);
-    assert(
-      leftPayload.player === aliceName &&
-        leftPayload.direction === 'north' &&
-        leftPayload.from === 'square' &&
-        leftPayload.to === 'market',
-      `unexpected room.left payload: ${JSON.stringify(leftPayload)}`,
-    );
 
     step('bob moves north; alice receives room.entered');
     const aliceSawEnter = alice.nextEvent(
-      (event) => event.event === 'room.entered',
+      moveEvent('room.entered', { player: bobName, ...north }),
       EVENT_TIMEOUT_MS,
     );
-    const [bobMoved, enteredEvent] = await Promise.all([
+    const [bobMoved] = await Promise.all([
       bob.call<MoveResult>('game.move', { direction: 'north' }),
       aliceSawEnter,
     ]);
@@ -164,35 +183,20 @@ async function main(): Promise<void> {
       bobMoved.room.id === 'market',
       `expected bob in market, got ${bobMoved.room.id}`,
     );
-    const enteredPayload = payloadOf(enteredEvent);
-    assert(
-      enteredPayload.player === bobName &&
-        enteredPayload.from === 'square' &&
-        enteredPayload.to === 'market',
-      `unexpected room.entered payload: ${JSON.stringify(enteredPayload)}`,
-    );
 
     step('alice takes the bread; bob receives item.taken');
     const bobSawTake = bob.nextEvent(
-      (event) => event.event === 'item.taken',
+      breadEvent('item.taken', aliceName),
       EVENT_TIMEOUT_MS,
     );
     breadHolder = alice;
-    const [takeResult, takenEvent] = await Promise.all([
+    const [takeResult] = await Promise.all([
       alice.call<TakeResult>('game.take', { item: 'bread' }),
       bobSawTake,
     ]);
     assert(
       takeResult.item.id === 'bread' && !takeResult.alreadyOwned,
       `unexpected take result: ${JSON.stringify(takeResult)}`,
-    );
-    const takePayload = payloadOf(takenEvent);
-    assert(
-      takePayload.player === aliceName &&
-        takePayload.room === 'market' &&
-        isRecord(takePayload.item) &&
-        takePayload.item.id === 'bread',
-      `unexpected item.taken payload: ${JSON.stringify(takePayload)}`,
     );
 
     step('alice inventory contains the bread');
@@ -204,10 +208,10 @@ async function main(): Promise<void> {
 
     step('alice puts the bread back; bob receives item.dropped');
     const bobSawDrop = bob.nextEvent(
-      (event) => event.event === 'item.dropped',
+      breadEvent('item.dropped', aliceName),
       EVENT_TIMEOUT_MS,
     );
-    const [dropResult, droppedEvent] = await Promise.all([
+    const [dropResult] = await Promise.all([
       alice.call<DropResult>('game.drop', { item: 'bread' }),
       bobSawDrop,
     ]);
@@ -216,34 +220,24 @@ async function main(): Promise<void> {
       dropResult.item.id === 'bread' && !dropResult.alreadyHere,
       `unexpected drop result: ${JSON.stringify(dropResult)}`,
     );
-    const dropPayload = payloadOf(droppedEvent);
-    assert(
-      dropPayload.player === aliceName &&
-        dropPayload.room === 'market' &&
-        isRecord(dropPayload.item) &&
-        dropPayload.item.id === 'bread',
-      `unexpected item.dropped payload: ${JSON.stringify(dropPayload)}`,
-    );
 
     step('alice moves east; bob receives room.left');
     const bobSawLeaveAgain = bob.nextEvent(
-      (event) => event.event === 'room.left',
+      moveEvent('room.left', {
+        player: aliceName,
+        direction: 'east',
+        from: 'market',
+        to: 'smithy',
+      }),
       EVENT_TIMEOUT_MS,
     );
-    const [smithy, leftAgainEvent] = await Promise.all([
+    const [smithy] = await Promise.all([
       alice.call<MoveResult>('game.move', { direction: 'east' }),
       bobSawLeaveAgain,
     ]);
     assert(
       smithy.room.id === 'smithy',
       `expected alice in smithy, got ${smithy.room.id}`,
-    );
-    const leaveAgain = payloadOf(leftAgainEvent);
-    assert(
-      leaveAgain.player === aliceName &&
-        leaveAgain.from === 'market' &&
-        leaveAgain.to === 'smithy',
-      `unexpected second room.left payload: ${JSON.stringify(leaveAgain)}`,
     );
 
     step('alice looks around the smithy');
@@ -268,9 +262,11 @@ async function main(): Promise<void> {
   write('demo: all assertions passed');
 }
 
-try {
-  await main();
-} catch (error) {
-  writeError(`demo failed: ${messageOf(error)}`);
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    writeError(`demo failed: ${messageOf(error)}`);
+    process.exitCode = 1;
+  }
 }

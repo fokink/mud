@@ -13,7 +13,9 @@ bun run examples/minimal/src/client.ts
 
 Portal 自动启动 Server，不单独运行 `src/server.ts`；`Ctrl+C` 或 `SIGTERM` 停止 Portal，正常关闭退出码为 0。
 
-客户端依次调用 `player.login`、`player.whoami`、`player.logout`、`player.whoami`，最后一次返回 `AUTH_REQUIRED`。[登录示例](src/server.ts)只检查名字非空，不验证凭据；[Session 访问检查](../../docs/INTEGRATION.md#handler-与-session)不能代替身份认证。
+客户端依次调用 `player.login`、`player.whoami`、`player.logout`、`player.whoami`，并核对登录名与 Session；最后一次返回 `AUTH_REQUIRED`。同名玩家共用 `player:<name>`，新连接登录成功后接管 Session，旧连接再调用 `player.whoami` 会收到 `AUTH_REQUIRED`。同时运行多个客户端时请分别设置不同的 `PLAYER_NAME`。
+
+[登录示例](src/server.ts)只检查名字非空，不验证凭据；[Session 访问检查](../../docs/INTEGRATION.md#handler-与-session)不能代替身份认证。
 
 | 环境变量      | 用途                                             |
 | ------------- | ------------------------------------------------ |

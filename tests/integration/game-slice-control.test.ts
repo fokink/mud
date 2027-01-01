@@ -42,7 +42,7 @@ const SILENT_WATCHDOG_MS = 500;
 interface PortalRun {
   readonly listeningUrl: string;
   readonly controlUrl: string | undefined;
-  readonly pids: readonly number[];
+  readonly grantedPids: readonly number[];
   stop(failure?: unknown, remove?: () => void): Promise<void>;
 }
 
@@ -71,6 +71,7 @@ async function startPortal(
   options: { command?: string[]; readyTimeoutMs?: number } = {},
 ): Promise<PortalRun> {
   const pids: number[] = [];
+  const grantedPids: number[] = [];
   const output = new AbortController();
   const ready = Promise.withResolvers<string>();
   let child: Bun.Subprocess<'ignore', 'pipe', 'inherit'> | undefined;
@@ -183,7 +184,8 @@ async function startPortal(
         for (const part of parts) {
           const line = parsePortalLine(part);
           if (line?.kind === 'server-pid') {
-            pids.push(line.pid);
+            if (!pids.includes(line.pid)) pids.push(line.pid);
+            if (line.granted) grantedPids.push(line.pid);
           } else if (line?.kind === 'listening') {
             listeningUrl = line.url;
           } else if (line?.kind === 'control') {
@@ -213,7 +215,7 @@ async function startPortal(
       'Portal listening/control addresses',
     );
     handedOff = true;
-    return { listeningUrl: url, controlUrl, pids, stop };
+    return { listeningUrl: url, controlUrl, grantedPids, stop };
   } catch (error) {
     failure = error;
     throw error;
@@ -399,7 +401,7 @@ describe('game-slice control endpoint', () => {
       try {
         portal = await startPortal(dataDirectory, false);
         expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
-        expect(portal.pids.length).toBeGreaterThan(0);
+        expect(portal.grantedPids.length).toBeGreaterThan(0);
         expect(portal.controlUrl).toBeUndefined();
       } catch (error) {
         failure = error;
@@ -506,7 +508,7 @@ describe('game-slice control endpoint', () => {
           error: 'switch failed',
           [duration]: expect.any(Number),
           ...(entry === PORTAL
-            ? { fromPid: portal.pids[0], toPid: portal.pids[0] }
+            ? { fromPid: portal.grantedPids[0], toPid: portal.grantedPids[0] }
             : {}),
         });
       } finally {

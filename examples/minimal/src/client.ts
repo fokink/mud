@@ -102,6 +102,10 @@ function requireOk(response: WireResponse, method: string): OkResponse {
 }
 
 async function main(): Promise<void> {
+  const playerName = PLAYER_NAME.trim();
+  if (playerName.length === 0) {
+    throw new Error('PLAYER_NAME must be a non-empty string');
+  }
   const port = readPort('PORTAL_PORT');
   const url = `ws://127.0.0.1:${port}/`;
   const socket = new WebSocket(url);
@@ -115,9 +119,24 @@ async function main(): Promise<void> {
     pending.clear();
   };
 
-  const closed = new Promise<void>((resolve) => {
-    socket.addEventListener('close', () => resolve(), { once: true });
-  });
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const fail = (error: Error): void => {
+    opened.reject(error);
+    rejectPending(error);
+  };
+  socket.addEventListener('open', () => opened.resolve(), { once: true });
+  socket.addEventListener(
+    'close',
+    () => {
+      fail(new Error('WebSocket connection closed'));
+      closed.resolve();
+    },
+    { once: true },
+  );
+  socket.addEventListener('error', () =>
+    fail(new Error(`WebSocket error at ${url}`)),
+  );
 
   socket.addEventListener('message', (event) => {
     const response = parseResponse(event.data);
@@ -132,14 +151,14 @@ async function main(): Promise<void> {
     clearTimeout(request.timer);
     request.resolve(response);
   });
-  socket.addEventListener('error', () => {
-    rejectPending(new Error('WebSocket error'));
-  });
 
   const request = (
     method: string,
     payload?: unknown,
   ): Promise<WireResponse> => {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('WebSocket connection closed'));
+    }
     const id = randomUUID();
     return new Promise<WireResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -152,26 +171,34 @@ async function main(): Promise<void> {
   };
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      socket.addEventListener('open', () => resolve(), { once: true });
-      socket.addEventListener(
-        'error',
-        () => reject(new Error(`could not connect to ${url}`)),
-        { once: true },
+    const timer = setTimeout(() => {
+      opened.reject(
+        new Error(`could not connect to ${url} within ${REQUEST_TIMEOUT_MS}ms`),
       );
-    });
+    }, REQUEST_TIMEOUT_MS);
+    try {
+      await opened.promise;
+    } finally {
+      clearTimeout(timer);
+    }
     write(`client: connected to ${url}`);
 
     const login = requireOk(
-      await request('player.login', { name: PLAYER_NAME }),
+      await request('player.login', { name: playerName }),
       'player.login',
     );
     const sessionId = readResultString(login.result, 'sessionId');
+    if (readResultString(login.result, 'player') !== playerName) {
+      throw new Error('player.login reported a different player');
+    }
     write(`client: login -> ${show(login.result)}`);
 
     const whoami = requireOk(await request('player.whoami'), 'player.whoami');
     if (readResultString(whoami.result, 'sessionId') !== sessionId) {
       throw new Error('player.whoami reported a different Session id');
+    }
+    if (readResultString(whoami.result, 'player') !== playerName) {
+      throw new Error('player.whoami reported a different player');
     }
     write(`client: whoami -> ${show(whoami.result)}`);
 
@@ -204,7 +231,7 @@ async function main(): Promise<void> {
       const timeout = Promise.withResolvers<void>();
       const timer = setTimeout(timeout.resolve, 1000);
       try {
-        await Promise.race([closed, timeout.promise]);
+        await Promise.race([closed.promise, timeout.promise]);
       } finally {
         clearTimeout(timer);
       }

@@ -38,15 +38,31 @@ export async function requestSwitch(
   run: Run,
   target: GameVersion,
 ): Promise<ControlReply> {
-  const response = await withDeadline(
-    fetch(run.portal.controlUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ version: target }),
-    }),
-    CONTROL_TIMEOUT_MS,
-    `POST /switch {version:"${target}"}`,
-  );
+  // Receiving headers does not finish the exchange. Share one timer across
+  // fetch and body consumption, and release a stalled request on timeout.
+  const controller = new AbortController();
+  try {
+    return await withDeadline(
+      exchangeSwitch(run.portal.controlUrl, target, controller.signal),
+      CONTROL_TIMEOUT_MS,
+      `POST /switch {version:"${target}"}`,
+    );
+  } finally {
+    controller.abort();
+  }
+}
+
+async function exchangeSwitch(
+  url: string,
+  target: GameVersion,
+  signal: AbortSignal,
+): Promise<ControlReply> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ version: target }),
+    signal,
+  });
   const text = await response.text();
   let parsed: unknown;
   try {

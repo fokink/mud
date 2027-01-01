@@ -76,6 +76,27 @@ async function runLoop(
   }
 }
 
+async function lookForLoop(
+  run: Run,
+  state: DrillClient,
+  seq: number,
+): Promise<boolean> {
+  const looked = await command(
+    run,
+    state,
+    'game.look',
+    undefined,
+    `${state.name}:look:${seq}`,
+  );
+  if (looked.attempts === 0) return false;
+  if (!looked.ok) {
+    fail(run, `${state.name}: look failed (${looked.code}: ${looked.message})`);
+    return false;
+  }
+  state.room = readRoom(looked.result).id;
+  return !run.stopping;
+}
+
 async function lookSayCycle(
   run: Run,
   state: DrillClient,
@@ -89,24 +110,7 @@ async function lookSayCycle(
   if (wakeNow) {
     clearWindowWake(run);
   } else {
-    const looked = await command(
-      run,
-      state,
-      'game.look',
-      undefined,
-      `${state.name}:look:${seq}`,
-    );
-    if (run.stopping) {
-      return false;
-    }
-    if (!looked.ok) {
-      fail(
-        run,
-        `${state.name}: look failed (${looked.code}: ${looked.message})`,
-      );
-      return false;
-    }
-    state.room = readRoom(looked.result).id;
+    if (!(await lookForLoop(run, state, seq))) return false;
     await pause(run, markerSay);
     if (run.stopping) {
       return false;
@@ -131,7 +135,7 @@ async function lookSayCycle(
         sayId,
         undefined,
       );
-  if (!said) {
+  if (!said || run.stopping) {
     return false;
   }
   await pause(run, markerSay);
@@ -182,21 +186,7 @@ async function fleetCycle(
   state: DrillClient,
   seq: number,
 ): Promise<boolean> {
-  const looked = await command(
-    run,
-    state,
-    'game.look',
-    undefined,
-    `${state.name}:look:${seq}`,
-  );
-  if (run.stopping) {
-    return false;
-  }
-  if (!looked.ok) {
-    fail(run, `${state.name}: look failed (${looked.code}: ${looked.message})`);
-    return false;
-  }
-  state.room = readRoom(looked.result).id;
+  if (!(await lookForLoop(run, state, seq))) return false;
   await sleep(INTERVAL_MS);
   if (run.stopping) {
     return false;
@@ -208,7 +198,7 @@ async function fleetCycle(
     `${state.name}:say:${seq}`,
     undefined,
   );
-  if (!said) {
+  if (!said || run.stopping) {
     return false;
   }
   await sleep(INTERVAL_MS);
@@ -224,12 +214,14 @@ async function fleetCycle(
       { direction },
       `${state.name}:move:${seq}`,
     );
-    if (run.stopping) {
-      return false;
-    }
+    if (moved.attempts === 0) return false;
     if (moved.ok) {
       state.room = readRoom(moved.result).id;
-    } else if (moved.code === 'NO_EXIT' && moved.attempts > 1) {
+    } else if (
+      !run.stopping &&
+      moved.code === 'NO_EXIT' &&
+      moved.attempts > 1
+    ) {
       if (!(await recoverMove(run, state, direction, seq))) {
         return false;
       }
@@ -241,6 +233,7 @@ async function fleetCycle(
       return false;
     }
   }
+  if (run.stopping) return false;
   await sleep(INTERVAL_MS);
   return !run.stopping;
 }
