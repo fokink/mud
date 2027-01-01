@@ -8,6 +8,12 @@ import { sqliteContract } from '../support/sqlite-contract.ts';
 /** Each child-process fixture violates only one declared guarantee. */
 const defects = new Map<string, (backend: StorageBackend) => StorageBackend>([
   ['lock conflicts lose their driver error', losesConflictError],
+  ['close skips the queued callback', (backend) => brokenDrain(backend, true)],
+  [
+    'active commit rejects during close',
+    (backend) => brokenDrain(backend, false),
+  ],
+  ['rollback fails before the first insert', failsBeforeInsert],
   ['second entity autocommits', secondEntityAutocommits],
   ['second entity loses its writes', secondEntityLosesWrites],
   ['UNIQUE constraints are not enforced', uniqueConstraintsUnenforced],
@@ -21,6 +27,44 @@ if (wrap === undefined) {
 }
 
 sqliteContract(`SqliteBackend whose ${defect}`, wrap);
+
+function brokenDrain(backend: StorageBackend, early: boolean): StorageBackend {
+  const pending = new Set<Promise<unknown>>();
+  let active: Promise<unknown> | undefined;
+  let closing: Promise<void> | undefined;
+  return {
+    capabilities: () => backend.capabilities(),
+    transaction<T>(fn: (tx: StorageTransaction) => Promise<T>): Promise<T> {
+      const result = backend.transaction(fn);
+      pending.add(result);
+      const remove = () => pending.delete(result);
+      void result.then(remove, remove);
+      return result.then((value) => {
+        if (!early && active === result)
+          throw new Error('commit misreported as failed');
+        return value;
+      });
+    },
+    close() {
+      if (!closing) {
+        active = pending.values().next().value;
+        const drained = backend.close();
+        closing = early && active ? active.then(() => undefined) : drained;
+      }
+      return closing;
+    },
+  };
+}
+
+function failsBeforeInsert(backend: StorageBackend): StorageBackend {
+  return routed(backend, (tx) => ({
+    ...tx,
+    execute(sql, params) {
+      if (params?.[1] === 'rolled back') throw new Error('insert never ran');
+      return tx.execute(sql, params);
+    },
+  }));
+}
 
 function routed(
   backend: StorageBackend,
