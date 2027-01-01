@@ -508,14 +508,20 @@ describe('hot-switch drill lifecycle', () => {
             'startup stderr',
           );
           expect(code).toBe(130);
-          if (stderr.includes('aborting the drill')) {
-            expect(stderr).toContain('interrupted by SIGINT');
-          }
+          // Bun reports 130 both for a default SIGINT before handler registration
+          // and for the drill's explicit exit after reporting the interruption.
+          expect(stderr).toMatch(
+            child.signalCode === 'SIGINT'
+              ? /^$/
+              : /^FAIL interrupted by SIGINT; aborting (?:the drill|before directory creation)$/m,
+          );
           expect(taggedProcesses(tag)).toEqual([]);
-          // SIGINT must not wait for a listener to become ready here.
+          // SIGINT must not wait for readiness, so there may be no ports to probe.
+          const openPorts: number[] = [];
           for (const port of listeningPorts(stdout)) {
-            expect(await portOpen(port)).toBe(false);
+            if (await portOpen(port)) openPorts.push(port);
           }
+          expect(openPorts).toEqual([]);
           expectNoLifecycleLeftovers(dirsBefore, tag, sandbox);
         } catch (error) {
           failure = error;
