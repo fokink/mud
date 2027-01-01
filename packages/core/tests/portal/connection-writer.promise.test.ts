@@ -82,6 +82,103 @@ function delegatedThen(override: (typeof overrides)[number]) {
   return { gate, counts, descriptor };
 }
 
+function copyDescriptors(
+  source: object,
+  target: object,
+  replacements: ReadonlyMap<PropertyKey, PropertyDescriptor> = new Map(),
+): void {
+  for (const key of Reflect.ownKeys(source)) {
+    const descriptor =
+      replacements.get(key) ?? Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor !== undefined)
+      Object.defineProperty(target, key, descriptor);
+  }
+}
+
+function forgedCopy(
+  realm: 'local' | 'foreign',
+  state: 'fulfilled' | 'rejected',
+  complete: boolean,
+) {
+  const P: PromiseConstructor =
+    realm === 'local' ? Promise : vm.runInNewContext('Promise');
+  const send =
+    state === 'fulfilled'
+      ? P.resolve()
+      : P.reject<void>(new Error('raw forged rejection'));
+  if (state === 'rejected') void send.catch(() => undefined);
+
+  const realOwner = P.prototype;
+  const owner = Object.create(Object.getPrototypeOf(realOwner)) as object;
+  const { gate, counts, descriptor } = delegatedThen(
+    'renamed same-name custom',
+  );
+  const thenDescriptor: PropertyDescriptor = {
+    ...descriptor,
+    configurable: true,
+    enumerable: false,
+    writable: true,
+  };
+  const ctor = P.bind(null);
+  const prototypeDescriptor = Object.getOwnPropertyDescriptor(P, 'prototype');
+  if (prototypeDescriptor === undefined)
+    throw new Error('missing Promise prototype');
+
+  const constructorDescriptor = Object.getOwnPropertyDescriptor(
+    realOwner,
+    'constructor',
+  );
+  const tagDescriptor = Object.getOwnPropertyDescriptor(
+    realOwner,
+    Symbol.toStringTag,
+  );
+  if (constructorDescriptor === undefined || tagDescriptor === undefined) {
+    throw new Error('missing Promise metadata');
+  }
+  const ownerOverrides = new Map<PropertyKey, PropertyDescriptor>([
+    ['constructor', { ...constructorDescriptor, value: ctor }],
+    ['then', thenDescriptor],
+  ]);
+  if (complete) {
+    copyDescriptors(realOwner, owner, ownerOverrides);
+  } else {
+    Object.defineProperty(owner, 'constructor', {
+      ...constructorDescriptor,
+      value: ctor,
+    });
+    Object.defineProperty(owner, Symbol.toStringTag, tagDescriptor);
+    // oxlint-disable-next-line unicorn/no-thenable -- forge the Promise prototype holder
+    Object.defineProperty(owner, 'then', thenDescriptor);
+  }
+
+  if (complete) {
+    const nameDescriptor = Object.getOwnPropertyDescriptor(P, 'name');
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(P, 'length');
+    if (nameDescriptor === undefined || lengthDescriptor === undefined) {
+      throw new Error('missing Promise constructor metadata');
+    }
+    copyDescriptors(
+      P,
+      ctor,
+      new Map<PropertyKey, PropertyDescriptor>([
+        ['name', { ...nameDescriptor, value: 'Promise' }],
+        ['prototype', { ...prototypeDescriptor, value: owner }],
+      ]),
+    );
+  } else {
+    Object.defineProperty(ctor, 'name', {
+      value: 'Promise',
+      configurable: true,
+    });
+    Object.defineProperty(ctor, 'prototype', {
+      ...prototypeDescriptor,
+      value: owner,
+    });
+  }
+
+  Object.setPrototypeOf(send, owner);
+  return { send, gate, counts };
+}
 function boundSend(
   options: SendCase,
   realm: 'local' | 'foreign',
@@ -482,4 +579,98 @@ describe('connection writer promise status', () => {
       );
     },
   );
+
+  for (const realm of ['local', 'foreign'] as const) {
+    for (const state of ['fulfilled', 'rejected'] as const) {
+      for (const complete of [false, true] as const) {
+        const copy = complete ? 'complete' : 'sparse';
+        test(`${realm} ${state} ${copy} Promise graph fails the realm identity check`, () => {
+          const forged = forgedCopy(realm, state, complete);
+          expect(sendStatus(forged.send)).toBe('pending');
+          expect(forged.counts).toEqual({ accesses: 0, subscriptions: 0 });
+          forged.gate.resolve();
+        });
+
+        test(`${realm} ${state} ${copy} Promise graph keeps the refusal limit`, () =>
+          expectRefusalLimit(forgedCopy(realm, state, complete)));
+
+        test(`${realm} ${state} ${copy} Promise graph reports ordered failures`, () =>
+          expectOrderedFailure(forgedCopy(realm, state, complete)));
+      }
+    }
+  }
+
+  test('identity probing does not read constructor name, length or bind accessors', () => {
+    const context = vm.createContext({});
+    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
+    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+    if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
+    const originals = new Map<PropertyKey, PropertyDescriptor | undefined>();
+    let reads = 0;
+    for (const key of ['name', 'length', 'bind'] as const) {
+      const original = Object.getOwnPropertyDescriptor(ctor, key);
+      originals.set(key, original);
+      Object.defineProperty(ctor, key, {
+        configurable: true,
+        get() {
+          reads += 1;
+          throw new Error(`read ${key}`);
+        },
+      });
+    }
+    try {
+      expect(sendStatus(send)).toBe('pending');
+      expect(reads).toBe(0);
+    } finally {
+      for (const [key, descriptor] of originals) {
+        if (descriptor === undefined) Reflect.deleteProperty(ctor, key);
+        else Object.defineProperty(ctor, key, descriptor);
+      }
+    }
+  });
+
+  test('identity probing ignores an inherited prototype getter on its private binding', () => {
+    const probe = `
+      const vm = process.getBuiltinModule('node:vm');
+      const context = vm.createContext({});
+      const send = vm.runInContext('Promise.resolve()', context);
+      let reads = 0;
+      Object.defineProperty(Function.prototype, 'prototype', {
+        configurable: true,
+        get() { reads += 1; throw new Error('prototype getter'); },
+      });
+      const { sendStatus } = require('../../src/portal/connection-writer.ts');
+      console.log(sendStatus(send), reads);
+    `;
+    const result = Bun.spawnSync({
+      cmd: [process.execPath, '-e', probe],
+      cwd: import.meta.dir,
+    });
+    expect(result.stderr.toString()).toBe('');
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString().trim()).toBe('fulfilled 0');
+  });
+
+  test('a foreign intrinsic remains accepted after its then is restored', () => {
+    const context = vm.createContext({});
+    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
+    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const original = Object.getOwnPropertyDescriptor(owner, 'then');
+    if (original === undefined) throw new Error('missing foreign then');
+    let reads = 0;
+    // oxlint-disable-next-line unicorn/no-thenable -- replace the foreign intrinsic for the isolation check
+    Object.defineProperty(owner, 'then', {
+      get() {
+        reads += 1;
+        throw new Error('unexpected then getter');
+      },
+    });
+    expect(sendStatus(send)).toBe('pending');
+    expect(reads).toBe(0);
+    // oxlint-disable-next-line unicorn/no-thenable -- restore the foreign intrinsic after the isolation check
+    Object.defineProperty(owner, 'then', original);
+    expect(sendStatus(send)).toBe('fulfilled');
+    expect(reads).toBe(0);
+  });
 });

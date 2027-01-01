@@ -28,7 +28,10 @@ function builtinValue(
 
 // Never use whatever was installed at import time as the native reference.
 // Reject unknown Bun representations, accessors and proxies without calling them.
-function looksBuiltin(value: unknown, name: 'Promise' | 'then'): boolean {
+function looksBuiltin(
+  value: unknown,
+  name: 'Promise' | 'then',
+): value is Function {
   if (typeof value !== 'function' || isProxy(value)) return false;
   const ownName = Object.getOwnPropertyDescriptor(value, 'name');
   const length = Object.getOwnPropertyDescriptor(value, 'length');
@@ -43,6 +46,33 @@ function looksBuiltin(value: unknown, name: 'Promise' | 'then'): boolean {
 // A subclass can point a renamed bound constructor back at its prototype.
 // The intrinsic holder sits directly above Object.prototype and owns the
 // Promise tag itself; a subclass only inherits it until detached.
+function isRealmPromisePrototype(owner: object, ctor: Function): boolean {
+  try {
+    // `bind` reads the target's prototype, length and name. All three are
+    // data properties on the already-validated, non-proxy constructor.
+    const bound: unknown = Function.prototype.bind.call(ctor, null);
+    if (typeof bound !== 'function') return false;
+    // Do not let the candidate's prototype participate in GetPrototypeFrom-
+    // Constructor: a bound function otherwise inherits the target's prototype
+    // and could make a forged holder appear to be the realm intrinsic.
+    const descriptor = { __proto__: null, value: null };
+    Object.defineProperty(bound, 'prototype', descriptor);
+    // The executor is trusted, does not retain its capabilities, and the
+    // unresolved sample never escapes this check. `newTarget` is the only
+    // input-derived value used by the allocation.
+    const sample: unknown = Reflect.construct(Promise, [(): void => {}], bound);
+    if (typeof sample !== 'object' || sample === null) return false;
+    return Object.getPrototypeOf(sample) === owner;
+  } catch {
+    // Non-constructible or otherwise unsupported candidates are untrusted.
+    return false;
+  }
+}
+
+// Only the local or identity-verified realm intrinsic is trusted as a holder.
+// Instances, self-built holders, own subclass overrides, accessors, proxies and
+// unknown shapes remain pending. A same-shape replacement of a real realm's
+// `then` cannot be recovered, so this check only reads its internal status.
 function isPromisePrototype(owner: object): boolean {
   if (owner === Promise.prototype) return true;
   const parent = Reflect.getPrototypeOf(owner);
@@ -59,13 +89,15 @@ function isPromisePrototype(owner: object): boolean {
     Object.getOwnPropertyDescriptor(owner, 'constructor'),
     'member',
   );
-  return (
-    looksBuiltin(ctor, 'Promise') &&
+  if (
+    !looksBuiltin(ctor, 'Promise') ||
     builtinValue(
       Object.getOwnPropertyDescriptor(ctor, 'prototype'),
       'prototype',
-    ) === owner
-  );
+    ) !== owner
+  )
+    return false;
+  return isRealmPromisePrototype(owner, ctor);
 }
 
 // Never call a candidate: a binding can ignore our receiver and subscribe to a
