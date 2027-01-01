@@ -179,16 +179,21 @@ describe('SendQueue', () => {
       const { sink, written } = fakeSink([queued ? -1 : 1, 0, 4]);
       const queue = new SendQueue('c1', 1000, limits(), sink);
       const detached = new Uint8Array(1);
+      const detachedBytes = payloadBytes(detached);
+      expect(detachedBytes).toBe(1);
       detached.buffer.transfer();
       const buffer = new ArrayBuffer(1, { maxByteLength: 2 });
       const outOfBounds = new Uint8Array(buffer, 0, 1);
       const tracking = new Uint8Array(buffer);
+      const outOfBoundsBytes = payloadBytes(outOfBounds);
+      expect(outOfBoundsBytes).toBe(1);
       buffer.resize(0);
 
       const head = queue.send('a');
-      const invalid = [detached, outOfBounds].map((view) =>
-        tracked(queue.send(view, payloadBytes(view))),
-      );
+      const invalid = [
+        tracked(queue.send(detached, detachedBytes)),
+        tracked(queue.send(outOfBounds, outOfBoundsBytes)),
+      ];
       await Promise.resolve();
       for (const sent of invalid) {
         expect(sent.error()).toBeInstanceOf(TypeError);
@@ -202,6 +207,47 @@ describe('SendQueue', () => {
       queue.drain();
       await Promise.all([head, empty, next]);
       expect(written).toEqual(['a', new Uint8Array(0), 'next']);
+      expect(queue.depth).toBe(0);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
+
+  test.each([false, true])(
+    'ignores an overridden byteLength for valid and invalid views (queued: %p)',
+    async (queued) => {
+      class MisreportingView extends Uint8Array {
+        override get byteLength(): number {
+          return 1;
+        }
+      }
+      const { sink, written } = fakeSink([queued ? -1 : 1]);
+      const queue = new SendQueue('c1', 1000, limits(), sink);
+      const head = queue.send('a');
+      const buffer = new ArrayBuffer(2, { maxByteLength: 4 });
+      const view = new MisreportingView(buffer, 0, 2);
+      const viewBytes = payloadBytes(view);
+      expect(viewBytes).toBe(2);
+      buffer.resize(0);
+      const outOfBounds = tracked(queue.send(view, viewBytes));
+      buffer.transfer();
+      const detached = tracked(queue.send(view, viewBytes));
+      await Promise.resolve();
+
+      for (const sent of [outOfBounds, detached]) {
+        expect(sent.error()).toBeInstanceOf(TypeError);
+        expect(sent.error()?.message).toContain('detached or out-of-bounds');
+      }
+      expect(written).toEqual(['a']);
+
+      const valid = new MisreportingView([7, 8]);
+      const bytes = payloadBytes(valid);
+      expect(bytes).toBe(2);
+      const sent = queue.send(valid, bytes);
+      expect(queue.queuedBytes).toBe(queued ? 3 : 0);
+      queue.drain();
+      await Promise.all([head, sent]);
+      expect(written).toEqual(['a', new Uint8Array([7, 8])]);
+      expect(queue.depth).toBe(0);
       expect(queue.queuedBytes).toBe(0);
     },
   );
