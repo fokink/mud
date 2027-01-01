@@ -32,7 +32,10 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
    - **Allowed actions**：勾选 `npm publish`，仅允许 `npm stage publish` 不够
 4. 每个新配置都必须在创建后 **48 小时内**成功通过 OIDC 发布一次，否则需删除过期配置并重建。建议在下一次版本发布时验证每个包的 OIDC 授权；验证成功后，可将该包的 **Settings → Publishing access** 设为 **Require two-factor authentication and disallow tokens**。
 
-首版 `0.1.0` 由维护者在本机手动发布，当时不创建 release tag，也不会自动创建 GitHub Release。维护者需在另行获授权并确认对应 tag 已指向首版提交后，逐包手动补建 GitHub Release，例如 `gh release create "<tag>" --generate-notes --verify-tag`。
+首版 `0.1.0` 由维护者在本机手动发布，当时未创建 release tag，也没有自动创建 GitHub Release。维护者需另行获授权并确认对应 tag 已指向首版提交，再按包手动补建 GitHub Release：
+
+- `@fokink/mud-core`：`gh release create "<tag>" --generate-notes --verify-tag --latest=true`。
+- 其他公开包：`gh release create "<tag>" --generate-notes --verify-tag --latest=false`。
 
 ## 每次发版
 
@@ -56,8 +59,16 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
    多包发版时只为实际更新的包打 tag，并按 `core`、`connector-ws`、`storage-sqlite`、`storage-postgres` 的依赖顺序逐个创建和推送。建议等前一个包的发布工作流开始运行后再推送下一个 tag；若下一个包依赖前一个包的新版本，则等前一个包发布成功后再推送。禁止移动、删除后重建或重指已经使用过的 tag；同名同版本不能覆盖或重发，内容有误时只提升受影响包的版本。
 
 4. 每个符合 `@fokink/*@*` 的 release tag 都会触发[发布工作流](../.github/workflows/publish.yml)。工作流先在 `test` job 安装依赖并运行含 PostgreSQL 的完整门禁，再由 `publish` job 校验 tag、清单和 `origin/main` 可达性，查询该包的精确版本，仅在版本不存在时打包并发布。发布组使用 `queue: max` 串行排队，最多允许 100 个 pending；队列满时，后续触发可能被取消，需等队列消化后重新触发。GitHub Actions 的并发队列按开始等待时间而非触发时间先进先出（FIFO），几乎同时触发的运行可能互换顺序。npm 经 OIDC 换取短期令牌；不要配置 `NPM_TOKEN` 或 `NODE_AUTH_TOKEN`。从公开仓库以 OIDC 发布公开包时，npm 自动生成 provenance。
-5. 无论由推送 release tag 触发，还是手动选择符合规则的 tag 运行，只有该 tag 所指提交的工作流包含 `release` job，才会在 `publish` 成功后自动处理 GitHub Release。即使 npm 上已有该版本、`publish` 输出 `Skip`，`release` 仍会查询该 tag 的 Release：已有则跳过，只有明确返回 HTTP 404 时才创建并由 GitHub 自动生成发布说明（release notes）。其他查询错误或创建失败会使工作流失败；排除故障后可重跑，无需重发 npm 包。
+5. 无论推送 release tag 还是手动选择 tag 运行，只有该 tag 所指提交的工作流包含 `release` job，才会在 `publish` 成功后自动处理 GitHub Release。即使 npm 上已有该版本、`publish` 输出 `Skip`，`release` 仍会按 tag 查询 Release。新版工作流按 [Latest 约定](#github-release-的-latest-约定) 更新或创建 Release，创建时由 GitHub 自动生成发布说明（release notes）。查询、同步或创建失败会使工作流失败；排除故障后可重跑，无需重发 npm 包。
 6. 发布完成后按[发布验证](#发布验证)冒烟。任一步失败都会中止，已发布的包不会自动撤回；如包内容有误，只能提升版本并重新发布，不能重发同名同版本。
+
+### GitHub Release 的 Latest 约定
+
+`@fokink/mud-core@*` 对应的 GitHub Release 显式设为 Latest（API 字段 `make_latest=true`）；其余公开包 `@fokink/mud-connector-ws@*`、`@fokink/mud-storage-sqlite@*` 和 `@fokink/mud-storage-postgres@*` 显式设为非 Latest（`make_latest=false`）。因此，其他包即使发布得更晚，也不会取代 core 成为 Latest。
+
+只有 tag 所指提交的 `publish.yml` 包含这套 Latest 逻辑时，该约定才会生效。新规则不会追溯旧 Release 或旧 tag。重跑旧 tag 仍使用原工作流，旧版工作流创建的 Release 不会被自动修正。
+
+`release` job 按 tag 查询 Release。查询成功且返回 HTTP 200 时，重跑或手动补建不会直接跳过，而是通过 PATCH 同步 `make_latest`。只有查询失败且明确返回 HTTP 404 时，工作流才会创建 Release 并显式传入 `--latest`。其他查询结果（包括意外的 2xx 响应）均会使工作流失败。
 
 ### 手动运行工作流
 
