@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { rejectionOf } from '@fokink/mud-test-support';
 
 import { GameClient } from '../../../../examples/game-slice/src/client-lib.ts';
+import { portalData } from '../../../game/cleanup.ts';
 import { roomSay } from '../../../game/say.ts';
 import { startPortal } from '../../../game/support.ts';
 import { stopSwitchPortal } from '../../../game/switch/shutdown.ts';
@@ -76,7 +77,7 @@ test.each([
     const dataDirectory = mkdtempSync(join(tmpdir(), 'mud-bench-protocol-'));
     const portal = await startPortal({
       entry,
-      dataDirectory,
+      data: portalData(dataDirectory),
       requestTimeoutMs: 5000,
       readyTimeoutMs: 10000,
       extraEnv: { GAME_SLICE_CONTROL: '1', GAME_SLICE_SERVER_ENTRY: '' },
@@ -123,8 +124,9 @@ test.each([
         exitCode: 0,
         forced: false,
         survivors: [],
+        dataCleanup: `removed data dir ${dataDirectory}`,
       });
-      rmSync(dataDirectory, { recursive: true, force: true });
+      expect(existsSync(dataDirectory)).toBe(false);
     }
   },
   30_000,

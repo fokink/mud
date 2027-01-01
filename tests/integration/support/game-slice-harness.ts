@@ -195,6 +195,14 @@ export async function cleanupPortal(
       new Error(`Server exits unconfirmed: ${survivors.join(', ')}`),
     );
   }
+  finishCleanup(dataDirectory, problems, options);
+}
+
+function finishCleanup(
+  dataDirectory: string,
+  problems: unknown[],
+  options: { failure?: unknown; remove?: () => void },
+): void {
   if (problems.length === 0) {
     try {
       options.remove?.();
@@ -225,17 +233,24 @@ export async function startPortal(
     remove: () => void;
   },
 ): Promise<RunningPortal> {
-  const child = Bun.spawn({
-    cmd: options.command ?? [process.execPath, 'run', PORTAL_ENTRY],
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-    env: {
-      ...process.env,
-      PORTAL_PORT: '0',
-      GAME_SLICE_DATA_DIR: dataDirectory,
-    },
-  });
+  let child: RunningPortal['process'];
+  try {
+    child = Bun.spawn({
+      cmd: options.command ?? [process.execPath, 'run', PORTAL_ENTRY],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {
+        ...process.env,
+        PORTAL_PORT: '0',
+        GAME_SLICE_DATA_DIR: dataDirectory,
+      },
+    });
+  } catch (failure) {
+    // No process was created, so there are no exits to confirm.
+    finishCleanup(dataDirectory, [], { failure, remove: options.remove });
+    throw failure;
+  }
 
   const lines: string[] = [];
   const serverPids: number[] = [];

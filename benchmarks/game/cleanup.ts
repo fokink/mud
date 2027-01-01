@@ -1,56 +1,97 @@
+import { rmSync } from 'node:fs';
+
 import { messageOf } from '../../packages/core/src/shared/validation.ts';
 import { write, writeError } from './support.ts';
-import type { PortalHandle } from './support.ts';
+import type { PortalData, PortalHandle, PortalStopOutcome } from './support.ts';
 
 /**
  * Cleanup decision shared by the benchmarks that create their own data
  * directory. A surviving Portal or Server may still have the SQLite file open,
  * so deleting the directory before every process is confirmed gone both hides
  * the failure scene and can unlink a database a live writer still uses.
- */
-
-export interface PortalStopSummary {
-  /** Stopping threw, exited non-zero, was forced, or never confirmed an exit. */
-  readonly stopFailed: boolean;
-  /** Child pids still alive after the bounded stop wait. */
-  readonly survivors: readonly number[];
-}
-
-export interface DataDirCleanupState extends PortalStopSummary {
-  /** The directory is user-owned or the user asked to keep it. */
-  readonly keep: boolean;
-}
-
-export function shouldRemoveDataDir(state: DataDirCleanupState): boolean {
-  return !state.keep && !state.stopFailed && state.survivors.length === 0;
-}
-
-export interface PortalStopOutcome {
-  /** From the child exit event; undefined means the bounded wait saw no exit. */
-  readonly exitCode: number | null | undefined;
-  /** The SIGKILL fallback ran, or an orphaned Server had to be reaped. */
-  readonly forced: boolean;
-  /** Child pids still alive after the bounded stop wait. */
-  readonly survivors: readonly number[];
-}
-
-/**
- * Whether the Portal stop was too abnormal to remove the data directory.
+ * The same reasons drive both retention and the benchmark exit status.
  *
  * A signal exit (`exitCode === null`) is not an orderly exit: its cause is
  * unknown even when no child survives, so the scene is retained conservatively.
  */
-export function portalStopFailed(outcome: PortalStopOutcome): boolean {
-  return (
-    outcome.forced || outcome.exitCode !== 0 || outcome.survivors.length > 0
-  );
+function stopProblems(stop: PortalStopOutcome): string[] {
+  const problems: string[] = [];
+  if (stop.forced) problems.push('forced stop or incomplete stdout drain');
+  if (stop.exitCode !== 0) {
+    const exit =
+      stop.exitCode === null ? 'by signal' : (stop.exitCode ?? 'unconfirmed');
+    problems.push(`Portal exit ${exit}`);
+  }
+  if (stop.survivors.length > 0) {
+    problems.push(`Server pid(s) still alive: ${stop.survivors.join(', ')}`);
+  }
+  return problems;
 }
 
-/** Each benchmark retains its own external-URL and directory retention rules. */
+export function portalStopFailed(outcome: PortalStopOutcome): boolean {
+  return stopProblems(outcome).length > 0;
+}
+
+/**
+ * Preserve the run failure when a later cleanup operation also fails. A single
+ * cleanup failure remains the original error so callers do not lose its type;
+ * two or more failures are rendered on one line for the benchmark CLI and kept
+ * as individual AggregateError causes for programmatic callers.
+ */
+export function combineCleanupFailures(
+  primary: unknown,
+  cleanup: readonly unknown[],
+): Error | undefined {
+  const failures = primary === undefined ? [...cleanup] : [primary, ...cleanup];
+  if (failures.length === 0) return undefined;
+  if (failures.length === 1) {
+    const [failure] = failures;
+    return failure instanceof Error
+      ? failure
+      : new Error(messageOf(failure), { cause: failure });
+  }
+  return new AggregateError(failures, failures.map(messageOf).join('; '));
+}
+
+/** Ownership passes to startPortal even when it never returns a handle. */
+export function portalData(
+  directory: string,
+  options: {
+    /** The load run owns the scratch tree, never a separate LOAD_DATA_DIR. */
+    readonly scratchDirectory?: string;
+    readonly keepReason?: () => string | undefined;
+    /** Load counters are written during shutdown and must be read before removal. */
+    readonly afterStop?: () => void;
+  } = {},
+): PortalData {
+  const target = options.scratchDirectory ?? directory;
+  const label =
+    options.scratchDirectory === undefined ? `data dir ${directory}` : target;
+  return {
+    directory,
+    cleanup(stop) {
+      const reasons = stop === 'not spawned' ? [] : stopProblems(stop);
+      try {
+        if (stop !== 'not spawned') options.afterStop?.();
+        const keep = options.keepReason?.();
+        if (keep !== undefined) reasons.push(keep);
+        if (reasons.length > 0) return `kept ${label} (${reasons.join('; ')})`;
+        rmSync(target, { recursive: true, force: true });
+      } catch (cause) {
+        throw new Error(
+          `cleanup failed for ${label}: ${messageOf(cause)}; kept ${label}`,
+          { cause },
+        );
+      }
+      return `removed ${label}`;
+    },
+  };
+}
+
 export async function stopAndReport(
   portal: PortalHandle,
   benchmark: 'game' | 'load' | 'switch',
-): Promise<PortalStopSummary> {
+): Promise<void> {
   try {
     const result = await portal.stop();
     const exit =
@@ -65,24 +106,21 @@ export async function stopAndReport(
       result.survivors.length === 0
         ? 'all gone'
         : `still alive: ${result.survivors.join(', ')}`;
+    const status =
+      result.exitCode === undefined ? 'exit unconfirmed' : 'exited';
     write(
-      `cleanup: portal exited (${exit}${result.forced ? ', forced' : ''}); Server pid(s) ${pids}: ${state}`,
+      `cleanup: portal ${status} (${exit}${result.forced ? ', forced' : ''}); Server pid(s) ${pids}: ${state}`,
     );
-    const stopFailed = portalStopFailed(result);
-    if (stopFailed) {
-      const exitNote =
-        result.exitCode === undefined ? ' (exit not confirmed)' : '';
+    if (portalStopFailed(result)) {
       writeError(
-        `${benchmark} benchmark cleanup failed: ${state}; portal exit ${exit}${exitNote}`,
+        `${benchmark} benchmark cleanup failed: ${result.dataCleanup}`,
       );
       process.exitCode = 1;
+    } else {
+      write(`cleanup: ${result.dataCleanup}`);
     }
-    return { stopFailed, survivors: result.survivors };
   } catch (error) {
-    writeError(
-      `${benchmark} benchmark cleanup failed: could not stop the Portal: ${messageOf(error)}`,
-    );
+    writeError(`${benchmark} benchmark cleanup failed: ${messageOf(error)}`);
     process.exitCode = 1;
-    return { stopFailed: true, survivors: [] };
   }
 }

@@ -1,14 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';
 import { environmentLine } from '../../environment.ts';
-import { shouldRemoveDataDir } from '../cleanup.ts';
-import type { PortalStopSummary } from '../cleanup.ts';
+import {
+  combineCleanupFailures,
+  portalData,
+  stopAndReport,
+} from '../cleanup.ts';
 import { integerText, write, writeError } from '../support.ts';
-import type { PortalHandle } from '../support.ts';
+import type { PortalData, PortalHandle } from '../support.ts';
 import { healthProbe, startBacklogSampling } from './backlog.ts';
+import type { BacklogReport } from './backlog.ts';
 import {
   collectResults,
   planGenerators,
@@ -17,10 +21,9 @@ import {
   spawnGenerator,
   startLoadPortal,
   stopGenerators,
-  stopPortal,
   waitForReady,
 } from './orchestrator.ts';
-import type { GeneratorHandle } from './orchestrator.ts';
+import type { GeneratorHandle, LoadPortalOptions } from './orchestrator.ts';
 import {
   aggregateResults,
   buildSummary,
@@ -31,6 +34,7 @@ import {
   printServerStats,
 } from './report.ts';
 import { ResourceSampler } from './resources.ts';
+import type { ResourceReport } from './resources.ts';
 import { readServerStatsFile } from './server-stats.ts';
 import type { ServerStatsRead } from './server-stats.ts';
 import {
@@ -96,45 +100,6 @@ function prepareDirectories(config: MainConfig): Directories {
   return { scratchDir, dataDir, resultsDir, userDataDir: false };
 }
 
-function cleanupDirectories(
-  dirs: Directories,
-  stop: PortalStopSummary,
-  keep: boolean,
-): void {
-  if (dirs.userDataDir && dirs.dataDir !== undefined) {
-    write(
-      `cleanup: kept data dir ${dirs.dataDir} (LOAD_DATA_DIR is user-owned)`,
-    );
-  }
-  // Results and the scratch data directory stay together: removing them while
-  // a Portal or Server may still be alive hides the failure scene and can
-  // unlink a SQLite file a live writer still has open.
-  if (
-    !shouldRemoveDataDir({
-      stopFailed: stop.stopFailed,
-      survivors: stop.survivors,
-      keep,
-    })
-  ) {
-    const why = keep
-      ? 'LOAD_KEEP=1'
-      : stop.stopFailed
-        ? 'Portal stop was not graceful or not confirmed'
-        : `Server pid(s) still alive: ${stop.survivors.join(', ')}`;
-    write(`cleanup: kept ${dirs.scratchDir} (${why})`);
-    return;
-  }
-  try {
-    rmSync(dirs.scratchDir, { recursive: true, force: true });
-    write(`cleanup: removed ${dirs.scratchDir}`);
-  } catch (error) {
-    writeError(
-      `load benchmark cleanup failed: could not remove ${dirs.scratchDir}: ${messageOf(error)}`,
-    );
-    process.exitCode = 1;
-  }
-}
-
 async function main(): Promise<void> {
   const config = readMainConfig();
   const thinkMs = effectiveThinkMs(config.shared);
@@ -151,15 +116,30 @@ async function main(): Promise<void> {
   );
 
   let portal: PortalHandle | undefined;
-  let dirs: Directories | undefined;
+  let unclaimed: PortalData | undefined;
   let sampler: ResourceSampler | undefined;
   let finishBacklog: ReturnType<typeof startBacklogSampling> | undefined;
   let serverStatsFile: string | undefined;
   let serverStats: ServerStatsRead | undefined;
   const generators: GeneratorHandle[] = [];
   let summary: string | undefined;
+  let primaryFailure: unknown;
+  let hasPrimaryFailure = false;
+  const cleanupFailures: unknown[] = [];
   try {
-    dirs = prepareDirectories(config);
+    const dirs = prepareDirectories(config);
+    unclaimed = portalData(dirs.dataDir ?? dirs.scratchDir, {
+      scratchDirectory: dirs.scratchDir,
+      keepReason: () => (config.keep ? 'LOAD_KEEP=1' : undefined),
+      afterStop() {
+        if (dirs.userDataDir)
+          write(
+            `cleanup: kept data dir ${dirs.dataDir} (LOAD_DATA_DIR is user-owned)`,
+          );
+        if (serverStatsFile !== undefined)
+          serverStats = readServerStatsFile(serverStatsFile);
+      },
+    });
     const plans = planGenerators(config, dirs.resultsDir);
     write(
       `data dir: ${dirs.dataDir ?? 'not used (external Portal)'}${dirs.userDataDir ? ' (LOAD_DATA_DIR; never removed)' : ''}`,
@@ -173,23 +153,16 @@ async function main(): Promise<void> {
         `portal: reusing ${url}; spawn, Server pid sampling, Server stats and cleanup are skipped`,
       );
     } else {
-      if (dirs.dataDir === undefined) {
-        throw new Error('internal: spawn path has no data directory');
-      }
+      let options: LoadPortalOptions = { serverStats: false };
       if (config.serverStats) {
         serverStatsFile = join(dirs.resultsDir, 'server-stats.json');
         const senderSessionsFile = join(dirs.resultsDir, 'sender-sessions.txt');
         writeFileSync(senderSessionsFile, senderSessionIds(plans).join('\n'));
-        portal = await startLoadPortal(dirs.dataDir, config.shared, {
-          serverStats: true,
-          serverStatsFile,
-          senderSessionsFile,
-        });
-      } else {
-        portal = await startLoadPortal(dirs.dataDir, config.shared, {
-          serverStats: false,
-        });
+        options = { serverStats: true, serverStatsFile, senderSessionsFile };
       }
+      const data = unclaimed;
+      unclaimed = undefined;
+      portal = await startLoadPortal(data, config.shared, options);
       url = portal.url;
       write(`portal: spawned pid ${portal.pid}, listening on ${url}`);
     }
@@ -230,41 +203,71 @@ async function main(): Promise<void> {
     const aggregate = aggregateResults(results);
     printAggregate(aggregate, config);
     summary = buildSummary(aggregate, config);
+  } catch (error) {
+    primaryFailure = error;
+    hasPrimaryFailure = true;
   } finally {
+    const captureCleanup = async (
+      operation: () => void | Promise<void>,
+    ): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    };
+    let resources: ResourceReport | undefined;
+    let backlog: BacklogReport | undefined;
+
     // Keep release polling out of the existing resource measurement.
-    const resources = sampler?.stop();
-    await stopGenerators(generators);
-    const backlog = await finishBacklog?.();
-    const portalStop = await stopPortal(
-      portal,
-      config.shared.externalUrl !== undefined,
-    );
-    // The Server writes its counters as it shuts down, so read them after the
-    // Portal stop and before cleanup removes the result directory.
-    if (serverStatsFile !== undefined) {
-      serverStats = readServerStatsFile(serverStatsFile);
-    }
-    if (dirs !== undefined) {
-      cleanupDirectories(dirs, portalStop, config.keep);
-    }
-    if (backlog !== undefined || config.shared.externalUrl !== undefined) {
-      printBacklog(backlog);
-    }
-    if (resources !== undefined) {
-      printResources(resources);
-    }
-    if (config.shared.externalUrl !== undefined) {
-      write(
-        'server ipc/handler stats: skipped (LOAD_URL reuses an external Portal that does not run the benchmark Server entry)',
-      );
-    } else if (!config.serverStats) {
-      write(
-        'server ipc/handler stats: server-stats disabled (the production Server entry ran without the benchmark counting channel)',
-      );
-    } else if (serverStats !== undefined) {
-      printServerStats(serverStats, config.senders);
-    }
+    await captureCleanup(() => {
+      resources = sampler?.stop();
+    });
+    await captureCleanup(() => stopGenerators(generators));
+    await captureCleanup(async () => {
+      backlog = await finishBacklog?.();
+    });
+    await captureCleanup(async () => {
+      if (portal !== undefined) {
+        await stopAndReport(portal, 'load');
+      } else if (unclaimed !== undefined) {
+        // An external Portal or a setup error before spawn has no local writer.
+        write(`cleanup: ${unclaimed.cleanup('not spawned')}`);
+      }
+    });
+    await captureCleanup(() => {
+      if (backlog !== undefined || config.shared.externalUrl !== undefined) {
+        printBacklog(backlog);
+      }
+    });
+    await captureCleanup(() => {
+      if (resources !== undefined) {
+        printResources(resources);
+      }
+    });
+    await captureCleanup(() => {
+      if (config.shared.externalUrl !== undefined) {
+        write(
+          'server ipc/handler stats: skipped (LOAD_URL reuses an external Portal that does not run the benchmark Server entry)',
+        );
+      } else if (!config.serverStats) {
+        write(
+          'server ipc/handler stats: server-stats disabled (the production Server entry ran without the benchmark counting channel)',
+        );
+      } else if (serverStats !== undefined) {
+        printServerStats(serverStats, config.senders);
+      }
+    });
   }
+
+  if (cleanupFailures.length > 0) {
+    const combined = combineCleanupFailures(
+      hasPrimaryFailure ? primaryFailure : undefined,
+      cleanupFailures,
+    );
+    if (combined !== undefined) throw combined;
+  }
+  if (hasPrimaryFailure) throw primaryFailure;
 
   if (summary !== undefined) {
     write(summary);

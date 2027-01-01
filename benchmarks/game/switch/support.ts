@@ -1,27 +1,21 @@
-import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
+import { withDeadline } from '@fokink/mud-test-support';
 
 import {
   isRecord,
   MAX_TIMER_DELAY_MS,
   messageOf,
 } from '../../../packages/core/src/shared/validation.ts';
-import { shouldRemoveDataDir, stopAndReport } from '../cleanup.ts';
 import {
-  abortPortalStart,
-  createPortalStop,
   integerText,
   latencyStats,
   latencyText,
   portalStopBudgetMs,
-  pumpLines,
-  serverReadyFromLine,
-  write,
+  startPortal,
   writeError,
 } from '../support.ts';
-import type { LatencyStats, PortalHandle } from '../support.ts';
+import type { LatencyStats, PortalData, PortalHandle } from '../support.ts';
 import {
   parsePortalCloseBudgetMs,
   resolveExecutorCloseBudget,
@@ -338,7 +332,6 @@ export interface SwitchPortal extends PortalHandle {
   readonly executorCloseBudgetMs: number;
   /** False when the Portal never printed its budget and the snapshot was used. */
   readonly closeBudgetReported: boolean;
-  serverPids(): readonly number[];
   logCount(msg: string): number;
 }
 
@@ -360,83 +353,22 @@ function logMessageOf(line: string): string | undefined {
 
 export async function startSwitchPortal(options: {
   readonly entry: string;
-  readonly dataDirectory: string;
+  readonly data: PortalData;
   readonly requestTimeoutMs: number;
 }): Promise<SwitchPortal> {
-  const child = Bun.spawn({
-    cmd: [process.execPath, 'run', options.entry],
-    stdin: 'ignore',
-    stdout: 'pipe',
-    // Inherited so Server and Portal diagnostics stay visible without a pump.
-    stderr: 'inherit',
-    env: {
-      ...process.env,
-      PORTAL_PORT: '0',
-      GAME_SLICE_DATA_DIR: options.dataDirectory,
-      REQUEST_TIMEOUT_MS: String(options.requestTimeoutMs),
-    },
-  });
-
-  const serverPids = new Set<number>();
-  let newestServerPid: number | undefined;
   let reportedCloseBudgetMs: number | undefined;
   const logCounts = new Map<string, number>();
-  const listening = Promise.withResolvers<string>();
-  const control = Promise.withResolvers<string>();
-  const stdoutPump = pumpLines(child.stdout, (line) => {
-    const ready = serverReadyFromLine(line);
-    if (ready !== undefined) {
-      serverPids.add(ready.pid);
-      if (ready.authorized) newestServerPid = ready.pid;
-    }
-    const closeBudgetMs = parsePortalCloseBudgetMs(line);
-    if (closeBudgetMs !== undefined) {
-      reportedCloseBudgetMs = closeBudgetMs;
-    }
-    const msg = logMessageOf(line);
-    if (msg !== undefined) {
-      logCounts.set(msg, (logCounts.get(msg) ?? 0) + 1);
-    }
-    const url = /^portal: listening on (ws:\/\/\S+)$/.exec(line)?.[1];
-    if (url !== undefined) {
-      listening.resolve(url);
-    }
-    const controlUrl = /^portal: control on (http:\/\/\S+)$/.exec(line)?.[1];
-    if (controlUrl !== undefined) {
-      control.resolve(controlUrl);
-    }
+  const portal = await startPortal({
+    ...options,
+    readyTimeoutMs: PORTAL_READY_TIMEOUT_MS,
+    extraEnv: { GAME_SLICE_CONTROL: '1' },
+    onLine(line) {
+      const closeBudgetMs = parsePortalCloseBudgetMs(line);
+      if (closeBudgetMs !== undefined) reportedCloseBudgetMs = closeBudgetMs;
+      const msg = logMessageOf(line);
+      if (msg !== undefined) logCounts.set(msg, (logCounts.get(msg) ?? 0) + 1);
+    },
   });
-  void stdoutPump.catch((error: unknown) => {
-    const wrapped = error instanceof Error ? error : new Error(String(error));
-    listening.reject(wrapped);
-    control.reject(wrapped);
-  });
-
-  let url: string;
-  let controlUrl: string;
-  try {
-    [url, controlUrl] = await Promise.all([
-      withDeadline(
-        listening.promise,
-        PORTAL_READY_TIMEOUT_MS,
-        'portal listening line',
-      ),
-      withDeadline(
-        control.promise,
-        PORTAL_READY_TIMEOUT_MS,
-        'portal control line',
-      ),
-    ]);
-  } catch (error) {
-    await abortPortalStart(child, serverPids);
-    throw new Error(messageOf(error), { cause: error });
-  }
-
-  const liveServerPid = (): number | undefined =>
-    newestServerPid !== undefined && isProcessAlive(newestServerPid)
-      ? newestServerPid
-      : undefined;
-
   const resolved = resolveExecutorCloseBudget(reportedCloseBudgetMs);
   if (!resolved.reported) {
     writeError(
@@ -445,65 +377,9 @@ export async function startSwitchPortal(options: {
   }
 
   return {
-    url,
-    controlUrl,
-    pid: child.pid,
+    ...portal,
     executorCloseBudgetMs: resolved.closeBudgetMs,
     closeBudgetReported: resolved.reported,
-    serverPids: () => [...serverPids],
-    liveServerPid,
     logCount: (msg) => logCounts.get(msg) ?? 0,
-    stop: createPortalStop(child, serverPids, stdoutPump),
   };
-}
-
-export interface SwitchCleanupOptions {
-  readonly portal: SwitchPortal | undefined;
-  readonly dataDirectory: string | undefined;
-  readonly userDataDirectory: boolean;
-  readonly keep: boolean;
-  /** Cleanup still runs, but the scene is kept for inspection. */
-  readonly failed: boolean;
-}
-
-/**
- * Stops the Portal, confirms its Servers are gone, then removes the temporary
- * data directory only when the run was clean. A failed run keeps the directory
- * so the scene can be inspected.
- */
-export async function cleanupSwitchRun(
-  options: SwitchCleanupOptions,
-): Promise<void> {
-  const { stopFailed, survivors } =
-    options.portal === undefined
-      ? { stopFailed: options.dataDirectory !== undefined, survivors: [] }
-      : await stopAndReport(options.portal, 'switch');
-
-  if (options.dataDirectory === undefined) {
-    return;
-  }
-  const keep =
-    options.userDataDirectory || options.keep || options.failed || stopFailed;
-  if (!shouldRemoveDataDir({ stopFailed, survivors, keep })) {
-    const why = options.userDataDirectory
-      ? 'SWITCH_DATA_DIR'
-      : options.keep
-        ? 'SWITCH_KEEP=1'
-        : options.failed
-          ? 'the run failed'
-          : stopFailed
-            ? 'Portal stop was not graceful or not confirmed'
-            : `Server pid(s) still alive: ${survivors.join(', ')}`;
-    write(`cleanup: kept data dir ${options.dataDirectory} (${why})`);
-    return;
-  }
-  try {
-    rmSync(options.dataDirectory, { recursive: true, force: true });
-    write(`cleanup: removed data dir ${options.dataDirectory}`);
-  } catch (error) {
-    writeError(
-      `switch benchmark cleanup failed: could not remove ${options.dataDirectory}: ${messageOf(error)}`,
-    );
-    process.exitCode = 1;
-  }
 }
