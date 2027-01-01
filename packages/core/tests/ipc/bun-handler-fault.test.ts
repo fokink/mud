@@ -82,7 +82,7 @@ describe('real process handler faults', () => {
         if (child.exitCode === null) {
           child.kill();
         }
-        await child.exited;
+        await Promise.allSettled([child.exited, stdout, stderr]);
       }
     },
   );
