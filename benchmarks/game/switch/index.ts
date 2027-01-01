@@ -10,6 +10,7 @@ import {
 } from '../../../examples/game-slice/src/client-lib.ts';
 import type { GameEvent } from '../../../examples/game-slice/src/client-lib.ts';
 import { environmentLine } from '../../environment.ts';
+import { roomSay } from '../say.ts';
 import { integerText, write, writeError } from '../support.ts';
 import {
   BASELINE_MS,
@@ -47,7 +48,8 @@ const PORTAL_ENTRY = join(import.meta.dir, 'portal.ts');
 const RUN_TAG = `${process.pid.toString(36)}${Date.now().toString(36).slice(-6)}`;
 const EVENT_DRAIN_MS = 1000;
 const LOGOUT_TIMEOUT_MS = 1000;
-const EVENT_PREFIX = 'switchevent';
+const EVENT_PREFIX = `switchevent|${RUN_TAG}|`;
+const EVENT_SENDER = `sw-${RUN_TAG}-s`;
 
 function writeSection(heading: string, ...lines: readonly string[]): void {
   write(`\n${heading}\n  ${lines.join('\n  ')}`);
@@ -148,20 +150,8 @@ interface EventProbeResult {
   readonly gaps: number;
   readonly duplicates: number;
   readonly gapsByPhase: Record<Phase, number>;
-  readonly duplicatesByPhase: Record<Phase, number>;
+  readonly unparsed: number;
   readonly senderDisconnected: boolean;
-}
-
-function eventText(payload: unknown): string | undefined {
-  if (
-    typeof payload !== 'object' ||
-    payload === null ||
-    !('text' in payload) ||
-    typeof payload.text !== 'string'
-  ) {
-    return undefined;
-  }
-  return payload.text;
 }
 
 /**
@@ -185,49 +175,40 @@ async function runEventProbe(
     gaps: 0,
     duplicates: 0,
     gapsByPhase: emptyPhases(),
-    duplicatesByPhase: emptyPhases(),
+    unparsed: 0,
     senderDisconnected: false,
   };
-  let lastSeq = -1;
-  let nextSeq = 0;
-  const prefix = `${EVENT_PREFIX}|`;
+  const seen = new Set<number>();
+  const accepted: Phase[] = [];
   const unsubscribe = receiver.onEvent((event: GameEvent) => {
-    if (event.event !== 'room.say') {
+    if (event.event !== 'room.say') return;
+    const say = roomSay(event.payload);
+    const suffix = say?.text.startsWith(EVENT_PREFIX)
+      ? say.text.slice(EVENT_PREFIX.length)
+      : '';
+    const seq = Number(suffix);
+    if (
+      say?.from !== EVENT_SENDER ||
+      !/^\d+$/.test(suffix) ||
+      seq > accepted.length
+    ) {
+      result.unparsed += 1;
       return;
     }
-    const text = eventText(event.payload);
-    if (!text?.startsWith(prefix)) {
-      return;
-    }
-    const seq = Number(text.slice(prefix.length));
-    if (!Number.isInteger(seq) || seq < 0) {
-      return;
-    }
-    const arrivedAt = Bun.nanoseconds();
-    const phase = phaseAt(arrivedAt, markers);
     result.received += 1;
-    if (seq > lastSeq + 1) {
-      const gap = seq - lastSeq - 1;
-      result.gaps += gap;
-      result.gapsByPhase[phase] += gap;
-    } else if (seq <= lastSeq) {
-      result.duplicates += 1;
-      result.duplicatesByPhase[phase] += 1;
-    }
-    if (seq > lastSeq) {
-      lastSeq = seq;
-    }
+    if (seen.has(seq)) result.duplicates += 1;
+    seen.add(seq);
   });
 
   try {
     while (Bun.nanoseconds() < markers.endNs) {
       const startNs = Bun.nanoseconds();
-      const seq = nextSeq;
+      const seq = accepted.length;
       result.attempted += 1;
       try {
         // oxlint-disable-next-line eslint/no-await-in-loop -- one in-flight say per sender is the measured model
-        await sender.call('game.say', { text: `${prefix}${seq}` });
-        nextSeq += 1;
+        await sender.call('game.say', { text: `${EVENT_PREFIX}${seq}` });
+        accepted.push(phaseAt(startNs, markers));
         result.sent += 1;
       } catch (error) {
         result.failed += 1;
@@ -246,6 +227,14 @@ async function runEventProbe(
     await sleep(EVENT_DRAIN_MS);
   } finally {
     unsubscribe();
+  }
+  // Reconcile after drain, so reordering fills a hole and trailing or total
+  // silence is visible. The missing frame has no arrival phase.
+  for (const [seq, phase] of accepted.entries()) {
+    if (!seen.has(seq)) {
+      result.gaps += 1;
+      result.gapsByPhase[phase] += 1;
+    }
   }
   return result;
 }
@@ -296,7 +285,7 @@ async function runScenario(
       );
       sender = await connectAndLogin(
         url,
-        `sw-${RUN_TAG}-s`,
+        EVENT_SENDER,
         config.requestTimeoutMs,
       );
     }
@@ -391,9 +380,12 @@ function report(
       ? markers.windowEndNs - markers.triggerNs
       : 0;
 
+  const duration = result.reply.ok
+    ? `${(result.reply.durationNs / 1e6).toFixed(1)} ms`
+    : 'n/a';
   writeSection(
-    'switch timing:',
-    `server-measured trigger -> switchTo resolve: ${(result.reply.durationNs / 1e6).toFixed(1)} ms`,
+    'switch timing (target v2):',
+    `server-measured trigger -> switchTo resolve: ${duration}`,
     `POST /switch round trip: ${(result.controlRoundtripNs / 1e6).toFixed(1)} ms (control hop included)`,
     `switch window (trigger -> resolve + margin): ${(phaseSpanNs / 1e6).toFixed(1)} ms; margin ${WINDOW_MARGIN_MS} ms`,
     `scheduled run: duration ${config.durationSec} s, warmup ${config.warmupSec} s, look interval ${config.intervalMs} ms, look clients ${result.clientCount}, event probe ${config.events ? 'on' : 'off'}`,
@@ -409,7 +401,7 @@ function report(
   );
 
   writeSection(
-    'connections and failures:',
+    'connections and failures (whole run, including warmup):',
     `look clients ${config.clients}, disconnected during run ${integerText(disconnected)}`,
     `errors by wire code: ${errorCounts(samples).length === 0 ? 'none' : errorCounts(samples).join(', ')}`,
     `portal log: request replayed ${integerText(portal?.logCount('request replayed') ?? 0)}, request timed out ${integerText(portal?.logCount('request timed out') ?? 0)}, server switch completed ${integerText(portal?.logCount('server switch completed') ?? 0)}`,
@@ -443,9 +435,9 @@ function report(
       `recovery ${integerText(events.gapsByPhase.recovery)}`,
     ].join(', ');
     writeSection(
-      'room.say event probe:',
-      `attempted ${integerText(events.attempted)}, accepted ${integerText(events.sent)}, failed ${integerText(events.failed)}; received ${integerText(events.received)}`,
-      `within-epoch sequence gaps ${integerText(events.gaps)} (by arrival phase: ${gapPhases}); duplicates ${integerText(events.duplicates)} (a retried timed-out say, ambiguous with double delivery, not loss)`,
+      'room.say event probe (whole run, including warmup and drain):',
+      `attempted ${integerText(events.attempted)}, accepted ${integerText(events.sent)}, failed ${integerText(events.failed)}; received ${integerText(events.received)}, unparsed ${integerText(events.unparsed)}`,
+      `observed sequence gaps ${events.sent === 0 ? 'n/a' : integerText(events.gaps)} (by send phase: ${events.sent === 0 ? 'n/a' : gapPhases}); duplicates ${integerText(events.duplicates)} (a retried timed-out say, ambiguous with double delivery, not loss)`,
       `sender disconnected ${events.senderDisconnected ? 'yes' : 'no'}`,
     );
   }
@@ -453,9 +445,9 @@ function report(
   const eventSummary =
     result.events === undefined
       ? 'event probe off'
-      : `event gaps ${integerText(result.events.gaps)}, duplicates ${integerText(result.events.duplicates)}`;
+      : `observed sequence gaps ${result.events.sent === 0 ? 'n/a' : integerText(result.events.gaps)} (including warmup), duplicates ${integerText(result.events.duplicates)}`;
   const summary =
-    `summary: switch ${(result.reply.durationNs / 1e6).toFixed(1)} ms; ` +
+    `summary: switch ${duration}; ` +
     `window ${integerText(window.requests)} requests, ${phaseText(window)}; ` +
     `baseline ${phaseText(baseline)}; ` +
     `failures ${integerText(window.failed)} timeout ${integerText(window.timeouts)} (client ${integerText(window.clientTimeouts)}, framework ${integerText(window.frameworkTimeouts)}) disconnected ${integerText(window.disconnected)} in window, ${integerText(disconnected)} look clients detached; ` +

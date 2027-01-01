@@ -10,8 +10,10 @@ import {
 import type { GameEvent } from '../../../examples/game-slice/src/client-lib.ts';
 import {
   isRecord,
+  MAX_TIMER_DELAY_MS,
   messageOf,
 } from '../../../packages/core/src/shared/validation.ts';
+import { roomSay } from '../say.ts';
 import { write, writeError } from '../support.ts';
 import {
   recordWindowedEvent,
@@ -26,6 +28,7 @@ import {
 import type { SaySequence, SenderArrivals } from './sequence.ts';
 import {
   Histogram,
+  ROOM_IDS,
   clientName,
   effectiveThinkMs,
   envIntegerRequired,
@@ -38,6 +41,7 @@ import {
 import type {
   CommandName,
   CommandResultJson,
+  Disconnects,
   EventResultJson,
   LoadResultJson,
   SharedLoadConfig,
@@ -113,6 +117,7 @@ function readGeneratorConfig(): GeneratorConfig {
 interface ClientRuntime {
   readonly client: GameClient;
   readonly name: string;
+  readonly listener: boolean;
   room: string;
   /** Incremented on every room change; part of the say token. */
   epoch: number;
@@ -120,6 +125,10 @@ interface ClientRuntime {
   readonly saySequence: SaySequence;
   /** Last (epoch, seq) seen per sender, for within-epoch gap detection. */
   readonly seenBySender: Map<string, SenderArrivals>;
+  /** The first lifecycle phase in which this connection closed. */
+  closedStage: keyof Disconnects | undefined;
+  roomSinceMs: number;
+  readonly roomMs: Record<string, number>;
 }
 
 interface CommandAccumulator {
@@ -134,6 +143,10 @@ interface EventAccumulator {
   saysFailed: number;
   received: number;
   gaps: number;
+  comparisons: number;
+  listenerUnique: number;
+  listenerGaps: number;
+  readonly saysByRoom: Record<string, number>;
   duplicates: number;
   staleRoom: number;
   lateEpoch: number;
@@ -147,6 +160,8 @@ interface GeneratorStats {
   readonly commands: Record<CommandName, CommandAccumulator>;
   readonly events: EventAccumulator;
   readonly errors: Record<string, number>;
+  readonly initialRooms: Record<string, number>;
+  readonly roomMs: Record<string, number>;
   readonly rooms: Record<string, number>;
 }
 
@@ -161,6 +176,12 @@ const measurement = {
   untilMs: Number.POSITIVE_INFINITY,
 };
 
+// Another generator can read go and broadcast before our stdin callback.
+// Keep only this barrier interval; both the send and arrival clocks survive it.
+let beforeGo:
+  | { runtime: ClientRuntime; event: GameEvent; arrivedAtMs: number }[]
+  | undefined;
+
 function roomIdOf(result: unknown): string | undefined {
   if (!isRecord(result) || !isRecord(result.room)) {
     return undefined;
@@ -168,15 +189,8 @@ function roomIdOf(result: unknown): string | undefined {
   return typeof result.room.id === 'string' ? result.room.id : undefined;
 }
 
-function eventTextOf(payload: unknown): string | undefined {
-  if (!isRecord(payload) || typeof payload.text !== 'string') {
-    return undefined;
-  }
-  return payload.text;
-}
-
 function isDigits(value: string): boolean {
-  return /^\d+$/.test(value);
+  return /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
 interface SayToken {
@@ -198,12 +212,14 @@ function sayTokenOf(text: string): SayToken | undefined {
   }
   const [, runTag, sender, epochText, seqText, sentText, room] = parts;
   if (
-    runTag === undefined ||
+    !runTag ||
     sender === undefined ||
+    !/^load-\d+-\d+$/.test(sender) ||
     epochText === undefined ||
     seqText === undefined ||
     sentText === undefined ||
     room === undefined ||
+    !ROOM_IDS.some((id) => id === room) ||
     !isDigits(epochText) ||
     !isDigits(seqText) ||
     !isDigits(sentText)
@@ -225,22 +241,25 @@ function handleEvent(
   config: SharedLoadConfig,
   stats: GeneratorStats,
   event: GameEvent,
+  arrivedAtMs: number,
 ): void {
   if (event.event !== 'room.say') {
     return;
   }
-  const text = eventTextOf(event.payload);
-  const token = text === undefined ? undefined : sayTokenOf(text);
-  if (token === undefined) {
-    if (measurement.active) {
+  if (!measurement.active) {
+    beforeGo?.push({ runtime, event, arrivedAtMs });
+    return;
+  }
+  const say = roomSay(event.payload);
+  const token = say === undefined ? undefined : sayTokenOf(say.text);
+  if (token === undefined || say?.from !== token.sender) {
+    // Without a trustworthy token there is no send time. Use arrival time.
+    if (withinMeasuredWindow(arrivedAtMs, measurement)) {
       stats.events.unparsed += 1;
     }
     return;
   }
   if (token.runTag !== config.runTag || token.sender === runtime.name) {
-    return;
-  }
-  if (!measurement.active) {
     return;
   }
   if (!withinMeasuredWindow(token.sentAtMs, measurement)) {
@@ -255,7 +274,7 @@ function handleEvent(
     stats.events.staleRoom += 1;
   }
 
-  const latencyNs = Math.max(0, Date.now() - token.sentAtMs) * 1e6;
+  const latencyNs = Math.max(0, arrivedAtMs - token.sentAtMs) * 1e6;
   stats.events.received += 1;
   stats.events.histogram.record(latencyNs);
   // The send timestamp, not the arrival, fixes the window: a late event still
@@ -273,8 +292,10 @@ function handleEvent(
     return;
   }
 
-  // A successful seq only skips a number when the event itself never arrived;
-  // rejected say attempts never consume a seq, so they cannot fake a gap here.
+  // Rejected attempts never consume a seq. A later arrival may still fill
+  // a hole; only the net count after drain is reported.
+  const sameEpoch =
+    runtime.seenBySender.get(token.sender)?.epoch === token.epoch;
   const arrival = observeArrival(
     runtime.seenBySender,
     token.sender,
@@ -282,6 +303,11 @@ function handleEvent(
     token.seq,
   );
   stats.events.gaps += arrival.gap;
+  if (runtime.listener && !arrival.duplicate) {
+    stats.events.listenerUnique += 1;
+    stats.events.listenerGaps += arrival.gap;
+  }
+  if (sameEpoch && !arrival.duplicate) stats.events.comparisons += 1;
   if (arrival.duplicate) {
     stats.events.duplicates += 1;
   }
@@ -290,10 +316,23 @@ function handleEvent(
   }
 }
 
+/** Integrate observed room occupancy, clipping setup, warmup and drain. */
+function accountRoom(runtime: ClientRuntime): void {
+  if (!measurement.active) return;
+  const until = Math.min(Date.now(), measurement.untilMs);
+  const elapsed = Math.max(
+    0,
+    until - Math.max(measurement.fromMs, runtime.roomSinceMs),
+  );
+  runtime.roomMs[runtime.room] = (runtime.roomMs[runtime.room] ?? 0) + elapsed;
+  runtime.roomSinceMs = until;
+}
+
 function updateRoom(runtime: ClientRuntime, roomId: string | undefined): void {
   if (roomId === undefined || roomId === runtime.room) {
     return;
   }
+  accountRoom(runtime);
   runtime.room = roomId;
   runtime.epoch += 1;
   runtime.seenBySender.clear();
@@ -379,6 +418,10 @@ function emptyStats(): GeneratorStats {
       saysFailed: 0,
       received: 0,
       gaps: 0,
+      comparisons: 0,
+      listenerUnique: 0,
+      listenerGaps: 0,
+      saysByRoom: {},
       duplicates: 0,
       staleRoom: 0,
       lateEpoch: 0,
@@ -387,6 +430,8 @@ function emptyStats(): GeneratorStats {
       windows: new Map(),
     },
     errors: {},
+    initialRooms: {},
+    roomMs: {},
     rooms: {},
   };
 }
@@ -431,13 +476,31 @@ async function setupClient(
   const runtime: ClientRuntime = {
     client,
     name,
+    listener: index >= config.senders,
     room: '',
     epoch: 0,
     saySequence: { nextSeq: 0 },
     seenBySender: new Map(),
+    closedStage: undefined,
+    roomSinceMs: 0,
+    roomMs: stats.roomMs,
   };
+  // GameClient has no close subscription. A never-matching waiter is rejected
+  // on close even for idle listeners and senders currently thinking. It does
+  // not consume an event and is cancelled by the normal shutdown below.
+  void client
+    .nextEvent(() => false, MAX_TIMER_DELAY_MS)
+    .catch((error: unknown) => {
+      if (isClosedError(error) && Date.now() < measurement.untilMs) {
+        runtime.closedStage ??= !measurement.active
+          ? 'setup'
+          : Date.now() < measurement.fromMs
+            ? 'warmup'
+            : 'measurement';
+      }
+    });
   client.onEvent((event) => {
-    handleEvent(runtime, config.shared, stats, event);
+    handleEvent(runtime, config.shared, stats, event, Date.now());
   });
   try {
     const login = await client.call('game.login', { name });
@@ -466,7 +529,9 @@ async function setupClient(
     return runtime;
   } catch (error) {
     await client.close();
-    throw error;
+    throw new Error(`setup failed for ${name}: ${messageOf(error)}`, {
+      cause: error,
+    });
   }
 }
 
@@ -477,8 +542,9 @@ async function executeCommand(
   shared: SharedLoadConfig,
   stats: GeneratorStats,
   command: CommandName,
-  measured: boolean,
+  sentAtMs: number,
 ): Promise<CommandOutcome> {
+  const measured = sentAtMs >= measurement.fromMs;
   const startedNs = Bun.nanoseconds();
   try {
     switch (command) {
@@ -496,7 +562,6 @@ async function executeCommand(
         break;
       }
       case 'say': {
-        const sentAtMs = Date.now();
         // Reserve without advancing: a rejected attempt must leave no seq hole
         // for the receiver, which only sees the accepted (broadcast) says.
         const seq = beginSaySequence(runtime.saySequence);
@@ -508,6 +573,8 @@ async function executeCommand(
         commitSaySequence(runtime.saySequence, seq);
         if (measured) {
           stats.events.saysSent += 1;
+          const byRoom = stats.events.saysByRoom;
+          byRoom[runtime.room] = (byRoom[runtime.room] ?? 0) + 1;
         }
         break;
       }
@@ -551,13 +618,21 @@ async function clientLoop(
       config.shared,
       stats,
       command,
-      measured,
+      issueAtMs,
     );
     if (outcome === 'closed') {
+      runtime.closedStage ??= measured ? 'measurement' : 'warmup';
       return;
     }
     if (thinkMs > 0) {
-      const delay = Math.round(thinkMs * (0.5 + Math.random()));
+      const remainingMs = endsAtMs - Date.now();
+      if (remainingMs <= 0) {
+        return;
+      }
+      const delay = Math.min(
+        remainingMs,
+        Math.round(thinkMs * (0.5 + Math.random())),
+      );
       // oxlint-disable-next-line eslint/no-await-in-loop -- the pause is the simulated player think time
       await sleep(delay);
     }
@@ -625,6 +700,10 @@ function eventJson(
     saysFailed: accumulator.saysFailed,
     received: accumulator.received,
     gaps: accumulator.gaps,
+    comparisons: accumulator.comparisons,
+    listenerUnique: accumulator.listenerUnique,
+    listenerGaps: accumulator.listenerGaps,
+    saysByRoom: accumulator.saysByRoom,
     duplicates: accumulator.duplicates,
     staleRoom: accumulator.staleRoom,
     lateEpoch: accumulator.lateEpoch,
@@ -637,10 +716,25 @@ function eventJson(
 function resultJson(
   config: GeneratorConfig,
   stats: GeneratorStats,
+  clients: readonly ClientRuntime[],
   setupMs: number,
   measuredFromMs: number,
   measuredUntilMs: number,
 ): LoadResultJson {
+  const senderDisconnects = { setup: 0, warmup: 0, measurement: 0 };
+  const listenerDisconnects = { setup: 0, warmup: 0, measurement: 0 };
+  for (const runtime of clients) {
+    if (runtime.closedStage !== undefined) {
+      const counts = runtime.listener ? listenerDisconnects : senderDisconnects;
+      counts[runtime.closedStage] += 1;
+    }
+  }
+  const measurementValid =
+    clients.every((runtime) => runtime.closedStage === undefined) &&
+    (config.senders === 0 ||
+      Object.values(stats.commands).some(
+        (command) => command.count + command.errors > 0,
+      ));
   return {
     version: 1,
     generator: config.generator,
@@ -649,6 +743,10 @@ function resultJson(
     setupMs,
     measuredFromMs,
     measuredUntilMs,
+    senderDisconnects,
+    listenerDisconnects,
+    roomMs: stats.roomMs,
+    measurementValid,
     commands: {
       look: commandJson(stats.commands.look),
       who: commandJson(stats.commands.who),
@@ -657,6 +755,7 @@ function resultJson(
     },
     events: eventJson(stats.events, measuredFromMs),
     errors: { ...stats.errors },
+    initialRooms: { ...stats.initialRooms },
     rooms: { ...stats.rooms },
   };
 }
@@ -675,6 +774,11 @@ async function runGenerator(config: GeneratorConfig): Promise<void> {
       clients.push(runtime);
     }
     setupMs = Date.now() - setupStartedMs;
+    for (const runtime of clients) {
+      stats.initialRooms[runtime.room] =
+        (stats.initialRooms[runtime.room] ?? 0) + 1;
+    }
+    beforeGo = [];
     write('ready');
 
     // The barrier is the single release point for measurement. Its timestamp
@@ -691,37 +795,53 @@ async function runGenerator(config: GeneratorConfig): Promise<void> {
     measurement.fromMs = measuredFromMs;
     measurement.untilMs = measuredUntilMs;
     measurement.active = true;
+    for (const { runtime, event, arrivedAtMs } of beforeGo) {
+      handleEvent(runtime, config.shared, stats, event, arrivedAtMs);
+    }
+    beforeGo = undefined;
 
     await Promise.all(
-      clients.map((runtime, index) =>
-        index < config.senders
-          ? clientLoop(
-              runtime,
-              config,
-              stats,
-              measuredUntilMs,
-              effectiveThinkMs(config.shared),
-            )
-          : lingerUntil(measuredUntilMs),
-      ),
+      clients
+        .slice(0, config.senders)
+        .map((runtime) =>
+          clientLoop(
+            runtime,
+            config,
+            stats,
+            measuredUntilMs,
+            effectiveThinkMs(config.shared),
+          ),
+        ),
     );
+    // Even when every sender disconnected during warmup, the generator must
+    // hold the nominal measurement window so an empty result cannot masquerade
+    // as a completed run.
+    await lingerUntil(measuredUntilMs);
     // The window is the nominal duration: trailing think time and a last
     // in-flight request may finish after it but must not stretch the
     // denominator. Tokens are filtered by send timestamp, so the drain below
     // only lets already-sent events land.
     await sleep(EVENT_DRAIN_MS);
-    measurement.active = false;
     for (const runtime of clients) {
+      accountRoom(runtime);
       stats.rooms[runtime.room] = (stats.rooms[runtime.room] ?? 0) + 1;
     }
   } finally {
+    measurement.active = false;
     await shutdownClients(clients);
   }
 
   writeFileSync(
     config.resultFile,
     JSON.stringify(
-      resultJson(config, stats, setupMs, measuredFromMs, measuredUntilMs),
+      resultJson(
+        config,
+        stats,
+        clients,
+        setupMs,
+        measuredFromMs,
+        measuredUntilMs,
+      ),
     ),
   );
   write('done');

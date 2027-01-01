@@ -91,6 +91,10 @@ function loadResult(options: {
       saysFailed: 0,
       received: windowSamples,
       gaps: 0,
+      comparisons: 0,
+      listenerUnique: 0,
+      listenerGaps: 0,
+      saysByRoom: {},
       duplicates: 0,
       staleRoom: 0,
       lateEpoch: 0,
@@ -99,6 +103,11 @@ function loadResult(options: {
       windows: options.windows,
     },
     errors: {},
+    senderDisconnects: { setup: 0, warmup: 0, measurement: 0 },
+    listenerDisconnects: { setup: 0, warmup: 0, measurement: 0 },
+    measurementValid: true,
+    initialRooms: { square: 2 },
+    roomMs: {},
     rooms: { square: 2 },
   };
 }

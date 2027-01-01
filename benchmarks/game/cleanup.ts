@@ -37,23 +37,12 @@ export interface PortalStopOutcome {
 /**
  * Whether the Portal stop was too abnormal to remove the data directory.
  *
- * `forced` is non-graceful by definition: the Portal needed SIGKILL, or a
- * Server outlived it and had to be reaped. Keeping the scene is the point, so
- * it counts even when nothing survived. A signal exit (`exitCode === null`)
- * with no survivors is still an observed exit — the bounded wait saw the
- * process go — and is treated as gone; only an exit the wait never observed
- * (`undefined`), a non-zero code, or a survivor keeps the directory.
+ * A signal exit (`exitCode === null`) is not an orderly exit: its cause is
+ * unknown even when no child survives, so the scene is retained conservatively.
  */
 export function portalStopFailed(outcome: PortalStopOutcome): boolean {
-  const badExit =
-    outcome.exitCode !== undefined &&
-    outcome.exitCode !== null &&
-    outcome.exitCode !== 0;
   return (
-    outcome.forced ||
-    outcome.exitCode === undefined ||
-    badExit ||
-    outcome.survivors.length > 0
+    outcome.forced || outcome.exitCode !== 0 || outcome.survivors.length > 0
   );
 }
 

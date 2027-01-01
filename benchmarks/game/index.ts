@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
 
 import { GameClient } from '../../examples/game-slice/src/client-lib.ts';
-import type { GameEvent } from '../../examples/game-slice/src/client-lib.ts';
 import { messageOf } from '../../packages/core/src/shared/validation.ts';
 import { environmentLine } from '../environment.ts';
 import { shouldRemoveDataDir, stopAndReport } from './cleanup.ts';
@@ -16,6 +15,7 @@ import {
   restartSection,
 } from './restart.ts';
 import type { RestartOutcome } from './restart.ts';
+import { roomSay } from './say.ts';
 import {
   envInt,
   envIntList,
@@ -239,19 +239,6 @@ async function runMove(url: string, config: Config): Promise<LatencyStats> {
   });
 }
 
-function eventText(event: GameEvent): string | undefined {
-  const payload = event.payload;
-  if (
-    typeof payload !== 'object' ||
-    payload === null ||
-    !('text' in payload) ||
-    typeof payload.text !== 'string'
-  ) {
-    return undefined;
-  }
-  return payload.text;
-}
-
 /**
  * The event time comes from the delivery callback, not from awaiting the
  * sender's response: the two connections have no ordering guarantee.
@@ -259,12 +246,14 @@ function eventText(event: GameEvent): string | undefined {
 async function sayRound(
   sender: GameClient,
   receiver: GameClient,
+  senderName: string,
   text: string,
   timeoutMs: number,
 ): Promise<{ responseNs: number; eventNs: number }> {
   const arrival = Promise.withResolvers<number>();
   const unsubscribe = receiver.onEvent((event) => {
-    if (event.event === 'room.say' && eventText(event) === text) {
+    const say = event.event === 'room.say' ? roomSay(event.payload) : undefined;
+    if (say?.from === senderName && say.text === text) {
       arrival.resolve(Bun.nanoseconds());
     }
   });
@@ -284,7 +273,8 @@ async function sayRound(
 }
 
 async function runSay(url: string, config: Config) {
-  const names = [`bench-say-a-${RUN_TAG}`, `bench-say-b-${RUN_TAG}`];
+  const senderName = `bench-say-a-${RUN_TAG}`;
+  const names = [senderName, `bench-say-b-${RUN_TAG}`];
   return withClients(url, names, config.requestTimeoutMs, async (clients) => {
     const [sender, receiver] = clients;
     if (sender === undefined || receiver === undefined) {
@@ -292,7 +282,7 @@ async function runSay(url: string, config: Config) {
     }
 
     const send = (text: string) =>
-      sayRound(sender, receiver, text, config.requestTimeoutMs);
+      sayRound(sender, receiver, senderName, text, config.requestTimeoutMs);
     await runCalls(config.warmup, (index) => send(`bench-warmup-${index}`));
     const rounds = await runCalls(config.requests, (index) =>
       send(`bench-say-${index}`),

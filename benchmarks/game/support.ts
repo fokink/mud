@@ -170,13 +170,16 @@ async function waitForExit(
   }
 }
 
-type PortalProcess = Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
+type PortalProcess = Pick<
+  Bun.Subprocess<'ignore', 'pipe', 'inherit'>,
+  'exited' | 'kill'
+>;
 
 export interface PortalHandle {
   readonly url: string;
   readonly controlUrl?: string;
   readonly pid: number;
-  /** The newest Server pid from the Portal's log, while it is still alive. */
+  /** The newest authorised Server pid from the Portal's log, while it is still alive. */
   liveServerPid(): number | undefined;
   stop(): Promise<PortalStopResult>;
 }
@@ -189,26 +192,25 @@ export interface PortalStopResult {
   readonly survivors: readonly number[];
 }
 
-/**
- * The Portal prints the listening line; the Server logs its own pid through
- * the inherited stdout, so one pump covers both.
- */
-export function serverPidFromLine(line: string): number | undefined {
-  if (!line.startsWith('{')) {
-    return undefined;
-  }
+/** Server activation is evidence for cleanup, not proof of a grant. */
+export function serverReadyFromLine(
+  line: string,
+): { pid: number; authorized: boolean } | undefined {
+  if (!line.startsWith('{')) return undefined;
   try {
     const parsed: unknown = JSON.parse(line);
+    if (!isRecord(parsed)) return undefined;
+    const { pid, msg } = parsed;
+    const authorized =
+      msg === 'server ready' || msg === 'replacement server ready';
     if (
-      !isRecord(parsed) ||
-      (parsed.msg !== 'server process ready' && parsed.msg !== 'server ready')
-    ) {
+      (!authorized && msg !== 'server process ready') ||
+      typeof pid !== 'number' ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 0
+    )
       return undefined;
-    }
-    const pid = parsed.pid;
-    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0
-      ? pid
-      : undefined;
+    return { pid, authorized };
   } catch {
     return undefined;
   }
@@ -248,10 +250,10 @@ export async function startPortal(options: {
       ? Promise.withResolvers<string>()
       : undefined;
   const stdoutPump = pumpLines(child.stdout, (line) => {
-    const pid = serverPidFromLine(line);
-    if (pid !== undefined) {
-      serverPids.add(pid);
-      newestServerPid = pid;
+    const ready = serverReadyFromLine(line);
+    if (ready !== undefined) {
+      serverPids.add(ready.pid);
+      if (ready.authorized) newestServerPid = ready.pid;
     }
     if (!line.startsWith('portal:')) return;
     const address = parsePortalLine(line);
@@ -260,7 +262,8 @@ export async function startPortal(options: {
     } else if (address?.kind === 'control') {
       control?.resolve(address.url);
     }
-  }).catch((error: unknown) => {
+  });
+  void stdoutPump.catch((error: unknown) => {
     const cause = error instanceof Error ? error : new Error(String(error));
     listening.reject(cause);
     control?.reject(cause);
@@ -323,6 +326,11 @@ export function createPortalStop(
         child.kill('SIGKILL');
         exitCode = await waitForExit(child, FORCE_EXIT_TIMEOUT_MS);
       }
+      // Child exit may beat the final log chunk. A Server sharing the pipe
+      // can also keep it open; bound the drain and retain an uncertain scene.
+      await withDeadline(stdoutPump, 2000, 'Portal stdout drain').catch(() => {
+        forced = true;
+      });
       for (const pid of serverPids) {
         if (isProcessAlive(pid)) {
           // A Server outliving the Portal must not become an orphan writer;
@@ -340,7 +348,6 @@ export function createPortalStop(
         await sleep(POLL_INTERVAL_MS);
       }
       const survivors = [...serverPids].filter((pid) => isProcessAlive(pid));
-      await Promise.race([Promise.allSettled([stdoutPump]), sleep(2000)]);
       return { exitCode, forced, serverPids: [...serverPids], survivors };
     })();
     return stopped;

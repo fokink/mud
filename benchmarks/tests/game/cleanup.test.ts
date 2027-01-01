@@ -1,17 +1,23 @@
 import { describe, expect, test } from 'bun:test';
 
+import { sleep, withDeadline } from '@fokink/mud-test-support';
+
 import { portalStopFailed, shouldRemoveDataDir } from '../../game/cleanup.ts';
-import { serverPidFromLine } from '../../game/support.ts';
+import { createPortalStop, serverReadyFromLine } from '../../game/support.ts';
 
 describe('Server pids tracked for cleanup', () => {
-  test.each(['server process ready', 'server ready'])(
-    'tracks a positive integer pid from %s',
-    (msg) => {
-      for (const pid of [42, 1234]) {
-        expect(serverPidFromLine(JSON.stringify({ msg, pid }))).toBe(pid);
-      }
-    },
-  );
+  test.each([
+    'server process ready',
+    'server ready',
+    'replacement server ready',
+  ])('tracks a positive integer pid from %s', (msg) => {
+    for (const pid of [42, 1234]) {
+      expect(serverReadyFromLine(JSON.stringify({ msg, pid }))).toEqual({
+        pid,
+        authorized: msg !== 'server process ready',
+      });
+    }
+  });
 
   test('ignores unrelated logs, malformed lines and invalid pids', () => {
     for (const line of [
@@ -23,7 +29,7 @@ describe('Server pids tracked for cleanup', () => {
       '{"msg":"server ready","pid":-1}',
       '{"msg":"server ready","pid":1.5}',
     ]) {
-      expect(serverPidFromLine(line)).toBeUndefined();
+      expect(serverReadyFromLine(line)).toBeUndefined();
     }
   });
 });
@@ -89,11 +95,15 @@ describe('benchmark Portal stop classification', () => {
     ).toBe(true);
   });
 
-  test('a signal exit with no survivors is an observed exit', () => {
-    // The process is gone even though there is no exit code to report; no
-    // live writer holds the SQLite file, so the directory is safe to remove.
+  test('a signal exit with no survivors still keeps the directory', () => {
+    const stopFailed = portalStopFailed({
+      exitCode: null,
+      forced: false,
+      survivors: [],
+    });
+    expect(stopFailed).toBe(true);
     expect(
-      portalStopFailed({ exitCode: null, forced: false, survivors: [] }),
+      shouldRemoveDataDir({ stopFailed, survivors: [], keep: false }),
     ).toBe(false);
   });
 
@@ -108,4 +118,57 @@ describe('benchmark Portal stop classification', () => {
       portalStopFailed({ exitCode: 0, forced: false, survivors: [1234] }),
     ).toBe(true);
   });
+});
+
+test('the final PID from stdout is reaped before survivors are classified', async () => {
+  const orphan = Bun.spawn([
+    process.execPath,
+    '-e',
+    'setInterval(() => {}, 1000)',
+  ]);
+  const seen = new Set<number>();
+  const stdout = sleep(20).then(() => {
+    seen.add(orphan.pid);
+    return undefined;
+  });
+  try {
+    const stop = createPortalStop(
+      { kill: () => undefined, exited: Promise.resolve(0) },
+      seen,
+      stdout,
+    );
+    expect(await stop()).toEqual({
+      exitCode: 0,
+      forced: true,
+      serverPids: [orphan.pid],
+      survivors: [],
+    });
+  } finally {
+    if (orphan.exitCode === null) orphan.kill('SIGKILL');
+    await orphan.exited;
+  }
+});
+
+test('an immediate stop cancels the pending 2s drain timeout, allowing process exit', async () => {
+  const child = Bun.spawn([
+    process.execPath,
+    '-e',
+    `
+    import {createPortalStop} from './benchmarks/game/support.ts';
+    const stop = createPortalStop({kill(){}, exited:Promise.resolve(0)}, new Set(), Promise.resolve());
+    await stop();
+  `,
+  ]);
+  try {
+    expect(
+      await withDeadline(
+        child.exited,
+        1500,
+        'process exit after immediate drain',
+      ),
+    ).toBe(0);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  }
 });

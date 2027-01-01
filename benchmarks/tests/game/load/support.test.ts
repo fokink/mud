@@ -5,8 +5,13 @@ import {
   planGenerators,
   senderSessionIds,
 } from '../../../game/load/orchestrator.ts';
+import { aggregateResults } from '../../../game/load/report.ts';
+import { scanSenderSessions } from '../../../game/load/server-stats.ts';
 import {
   EVENT_WINDOW_MS,
+  measurementBudgetMs,
+  parseMix,
+  roomForIndex,
   Histogram,
   eventWindowIndex,
   goStartMsOf,
@@ -137,6 +142,10 @@ function loadResultFixture(): LoadResultFixture {
       saysFailed: 0,
       received: 0,
       gaps: 0,
+      comparisons: 0,
+      listenerUnique: 0,
+      listenerGaps: 0,
+      saysByRoom: {},
       duplicates: 0,
       staleRoom: 0,
       lateEpoch: 0,
@@ -145,6 +154,11 @@ function loadResultFixture(): LoadResultFixture {
       windows: [],
     },
     errors: {},
+    senderDisconnects: { setup: 0, warmup: 0, measurement: 0 },
+    listenerDisconnects: { setup: 0, warmup: 0, measurement: 0 },
+    measurementValid: true,
+    initialRooms: { square: 2 },
+    roomMs: {},
     rooms: { square: 2 },
   };
 }
@@ -421,7 +435,7 @@ describe('LOAD_SERVER_STATS', () => {
     const env = loadPortalExtraEnv({
       serverStats: true,
       serverStatsFile: '/tmp/server-stats.json',
-      senderSessions: ['player:load-0-0', 'player:load-0-1'],
+      senderSessionsFile: 'sender-sessions.txt',
     });
 
     expect(env.GAME_SLICE_CONTROL).toBe('health');
@@ -429,7 +443,7 @@ describe('LOAD_SERVER_STATS', () => {
       true,
     );
     expect(env.BENCH_SERVER_STATS).toBe('/tmp/server-stats.json');
-    expect(env.BENCH_SENDER_SESSIONS).toBe('player:load-0-0,player:load-0-1');
+    expect(env.BENCH_SENDER_SESSIONS_FILE).toBe('sender-sessions.txt');
   });
 
   test('off blanks the three benchmark Server variables', () => {
@@ -439,7 +453,7 @@ describe('LOAD_SERVER_STATS', () => {
       GAME_SLICE_CONTROL: 'health',
       GAME_SLICE_SERVER_ENTRY: '',
       BENCH_SERVER_STATS: '',
-      BENCH_SENDER_SESSIONS: '',
+      BENCH_SENDER_SESSIONS_FILE: '',
     });
   });
 
@@ -447,7 +461,7 @@ describe('LOAD_SERVER_STATS', () => {
     const keys = [
       'GAME_SLICE_SERVER_ENTRY',
       'BENCH_SERVER_STATS',
-      'BENCH_SENDER_SESSIONS',
+      'BENCH_SENDER_SESSIONS_FILE',
     ] as const;
     const previous = new Map(
       keys.map((key) => [key, process.env[key]] as const),
@@ -455,7 +469,7 @@ describe('LOAD_SERVER_STATS', () => {
     try {
       process.env.GAME_SLICE_SERVER_ENTRY = '/tmp/parent-bench-server.ts';
       process.env.BENCH_SERVER_STATS = '/tmp/parent-stats.json';
-      process.env.BENCH_SENDER_SESSIONS = 'player:load-9-9';
+      process.env.BENCH_SENDER_SESSIONS_FILE = 'player:load-9-9';
 
       const env = {
         ...process.env,
@@ -601,5 +615,138 @@ describe('measurement window', () => {
     expect(goStartMsOf('go')).toBeUndefined();
     expect(goStartMsOf('go abc')).toBeUndefined();
     expect(goStartMsOf('go -1')).toBeUndefined();
+  });
+});
+
+describe('load configuration bounds and fanout', () => {
+  test.each([
+    'look:,move:1',
+    'say:  ,look:1',
+    'say:0x10',
+    'look:1e2',
+    'say:1.2',
+    'say:-1',
+    'look:9007199254740991,say:1',
+  ])('rejects invalid weights %s', (text) => {
+    expect(() => parseMix(text)).toThrow('LOAD_MIX');
+  });
+
+  test('the generator deadline budgets in-flight requests plus bounded drain and cleanup', () => {
+    const { shared } = loadConfig(2, 1);
+    expect(measurementBudgetMs({ ...shared, requestTimeoutMs: 70000 })).toBe(
+      101000,
+    );
+    expect(() =>
+      measurementBudgetMs({
+        ...shared,
+        warmupSec: 1_000_000,
+        durationSec: 1_147_483,
+      }),
+    ).toThrow('timer limit');
+  });
+
+  test.each([
+    'LOAD_DURATION_SEC',
+    'LOAD_WARMUP_SEC',
+    'LOAD_THINK_MS',
+    'REQUEST_TIMEOUT_MS',
+  ])('rejects an overflowing %s before spawn', (key) => {
+    const previous = process.env[key];
+    try {
+      process.env[key] = key.endsWith('_SEC') ? '2147484' : '2147483648';
+      expect(() => readMainConfig()).toThrow(key);
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  });
+
+  test('8192 sender sessions round-trip across four partitions without a large environment variable', () => {
+    const plans = planGenerators(
+      { ...loadConfig(8192, 8192), generators: 4 },
+      'results',
+    );
+    const text = senderSessionIds(plans).join('\n');
+    expect(text.length).toBeGreaterThan(131072);
+    const env = loadPortalExtraEnv({
+      serverStats: true,
+      serverStatsFile: 'stats',
+      senderSessionsFile: 'sessions',
+    });
+    expect(
+      Math.max(...Object.values(env).map((value) => value.length)),
+    ).toBeLessThan(4096);
+    const sessions = scanSenderSessions(text);
+    expect(sessions.size).toBe(8192);
+    expect(sessions.has('player:load-0-0')).toBe(true);
+    expect(sessions.has('player:load-3-2047')).toBe(true);
+    expect(sessions.has('player:load-3-2048')).toBe(false);
+  });
+
+  test('size 10 is a cyclic group stride, not a room capacity', () => {
+    const rooms: Record<string, number> = {};
+    for (let index = 0; index < 50; index += 1) {
+      const room = roomForIndex(index, 10);
+      rooms[room] = (rooms[room] ?? 0) + 1;
+    }
+    expect(rooms).toEqual({ square: 20, market: 10, smithy: 10, tavern: 10 });
+  });
+});
+
+describe('load result count conservation', () => {
+  const result = parseLoadResultJson(loadResultFixture());
+  const { commands, events } = result;
+  test('rejects 100 successful operations with no samples both at parse and aggregate time', () => {
+    const bad = {
+      ...result,
+      commands: { ...commands, look: { ...commands.look, count: 100 } },
+    };
+    expect(() => parseLoadResultJson(bad)).toThrow('commands.look.count');
+    expect(() => aggregateResults([bad])).toThrow('commands.look.count');
+    expect(() => parseLoadResultJson(null)).toThrow('not an object');
+  });
+
+  test('rejects inconsistent error, event, say and window counts', () => {
+    expect(() =>
+      parseLoadResultJson({ ...result, errors: { CLIENT_TIMEOUT: 1 } }),
+    ).toThrow('command errors');
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: { ...events, saysAttempted: 1 },
+      }),
+    ).toThrow('saysAttempted');
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: { ...events, saysAttempted: 1, saysSent: 1 },
+      }),
+    ).toThrow('commands.say');
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: { ...events, saysAttempted: 1, saysFailed: 1 },
+      }),
+    ).toThrow('commands.say');
+    expect(() =>
+      parseLoadResultJson({ ...result, events: { ...events, received: 1 } }),
+    ).toThrow('events.received');
+    const histogram = new Histogram();
+    histogram.record(1000);
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: { ...events, received: 1, histogram: histogram.toJson() },
+      }),
+    ).toThrow('event windows');
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        senderDisconnects: { setup: 0, warmup: 1, measurement: 0 },
+      }),
+    ).toThrow('measurementValid');
+    expect(() =>
+      parseLoadResultJson({ ...result, initialRooms: { square: 1 } }),
+    ).toThrow('room counts');
   });
 });

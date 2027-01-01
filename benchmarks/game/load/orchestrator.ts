@@ -10,6 +10,7 @@ import { pumpLines, startPortal, write, writeError } from '../support.ts';
 import type { PortalHandle } from '../support.ts';
 import {
   clientSessionId,
+  measurementBudgetMs,
   mixText,
   parseLoadResultJson,
   senderClientsFor,
@@ -41,7 +42,6 @@ const PORTAL_ENTRY = join(
 
 const READY_TIMEOUT_MS = 15_000;
 const SETUP_TIMEOUT_MS = 180_000;
-const MEASUREMENT_SLACK_MS = 30_000;
 const GENERATOR_EXIT_TIMEOUT_MS = 10_000;
 const GENERATOR_TERM_WAIT_MS = 3000;
 const GENERATOR_KILL_WAIT_MS = 3000;
@@ -53,8 +53,8 @@ export type LoadPortalOptions =
       readonly serverStats: true;
       /** Benchmark-local Server writes its frame/handler counters here. */
       readonly serverStatsFile: string;
-      /** Session ids of the sender clients, for the handler duration filter. */
-      readonly senderSessions: readonly string[];
+      /** File containing sender Session ids, one per line. */
+      readonly senderSessionsFile: string;
     }
   | { readonly serverStats: false };
 
@@ -72,8 +72,8 @@ export function loadPortalExtraEnv(
     GAME_SLICE_CONTROL: 'health',
     GAME_SLICE_SERVER_ENTRY: options.serverStats ? BENCH_SERVER_ENTRY : '',
     BENCH_SERVER_STATS: options.serverStats ? options.serverStatsFile : '',
-    BENCH_SENDER_SESSIONS: options.serverStats
-      ? options.senderSessions.join(',')
+    BENCH_SENDER_SESSIONS_FILE: options.serverStats
+      ? options.senderSessionsFile
       : '',
   };
 }
@@ -278,8 +278,7 @@ export async function collectResults(
   generators: readonly GeneratorHandle[],
   shared: SharedLoadConfig,
 ): Promise<readonly LoadResultJson[]> {
-  const deadlineMs =
-    (shared.warmupSec + shared.durationSec) * 1000 + MEASUREMENT_SLACK_MS;
+  const deadlineMs = measurementBudgetMs(shared);
   return Promise.all(
     generators.map(async (handle) => {
       await withDeadline(

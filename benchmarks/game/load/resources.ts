@@ -161,7 +161,7 @@ export class ResourceSampler {
     const timestamp = Date.now();
     const portalSample = this.portalTrace.sample(this.portalPid);
     this.appendSample(timestamp, this.portalPid, portalSample);
-    // The Server logs `server process ready`; follow the newest live pid in
+    // Follow the newest authorised Server pid in
     // case a restart ever swaps it during the run.
     const pid = this.portal?.liveServerPid();
     if (pid !== undefined) {

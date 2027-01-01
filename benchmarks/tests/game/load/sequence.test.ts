@@ -91,3 +91,18 @@ describe('say sequence accounting', () => {
     expect(late).toEqual({ gap: 0, duplicate: false, lateEpoch: true });
   });
 });
+
+test('out-of-order arrivals fill holes, even before the first observed sequence', () => {
+  const seen = new Map<string, SenderArrivals>();
+  const arrivals = [3, 0, 2, 1, 1].map((seq) =>
+    observeArrival(seen, 'sender', 0, seq),
+  );
+  expect(arrivals.map((entry) => entry.gap)).toEqual([0, 2, -1, -1, 0]);
+  expect(arrivals.map((entry) => entry.duplicate)).toEqual([
+    false,
+    false,
+    false,
+    false,
+    true,
+  ]);
+});
