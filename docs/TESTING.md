@@ -1,0 +1,90 @@
+# 测试指南
+
+先用一句话写出用例名，说明**触发条件、操作和预期结果**。例如「没有收到 `close` 事件时，`client.close()` 应等到超时才完成」。只检查最终完成，会漏掉提前返回的错误，所以还要[在到期前做一次断言](#用假时钟验证超时边界)。
+
+写回归测试时，先在旧代码上复现问题，确认失败的是目标断言，再用同一用例验证修复。
+
+## 选择测试文件
+
+- 测一个包，在 `packages/<包>/tests/` 下按 `src/` 的模块层级放置用例。core 测试用[内存后端](../packages/core/tests/fixtures/memory-backend.ts)等替身，不依赖真实网络和数据库；要验证真实实现，就把测试放到对应的传输包或存储包。
+- 测跨包协作或完整进程链路，放在 [tests/integration/](../tests/integration/)；检查依赖边界、目录或发布规则，放在 [tests/architecture/](../tests/architecture/)。
+- 测示例，放在 `examples/<示例>/tests/`；测基准工具，放在 [benchmarks/tests/](../benchmarks/tests/)。
+
+运行时行为写在 `*.test.ts`，从 `bun:test` 导入 `test` 和 `expect`。只验证类型约束时用 `*.typecheck.ts`，由 TypeScript 检查，Bun 不执行。可参考[存储类型用例](../packages/core/tests/storage/types.typecheck.ts)，同时写出合法调用和预期编译失败的调用。
+
+在包内，把复用的装配逻辑和辅助函数放在 [tests/support/](../packages/core/tests/support/)，把替身、数据和子进程入口放在 [tests/fixtures/](../packages/core/tests/fixtures/)。集成套件有自己的 [support/](../tests/integration/support/) 和 [fixtures/](../tests/integration/fixtures/)。显式启动的夹具不要命名为 `*.test.ts`，否则 Bun 会自动执行它。
+
+跨包复用的辅助函数放在 [`@fokink/mud-test-support`](../packages/test-support/src/index.ts)，只以 `workspace:*` 声明在 `devDependencies` 中。生产代码和示例的非测试代码不得依赖测试目录、`bun:test` 或共享测试包。基准的非测试代码中，只有 [lint 规则](../.oxlintrc.json)列出的文件可按名静态导入指定工具。
+
+## 让每个用例都能单独运行
+
+每例创建自己的实例、连接、子进程和观察器。不要让前一个用例负责准备数据，也不要假设另一个文件还没开始运行。
+
+- **端口**：真实回环监听绑定 `127.0.0.1:0`，把监听器返回的实际端口传给客户端。不要先找一个空闲端口再重新绑定，期间别的用例可能抢先占用。
+- **文件和数据**：用 `mkdtemp` 为每例创建临时目录。SQLite 可直接用 [tempDatabase](../packages/test-support/src/temp-db.ts)，关库后调用 `remove()`。不要共享数据库表或结果目录。
+- **全局状态**：不要共享可变的模块变量、`process.env`、工作目录（`cwd`）、spy 或 mock。优先给子进程单独传 `env` 和 `cwd`。必须改全局状态时，保持串行并恢复原值；`beforeEach`、`afterEach` 只是钩子，不会隔离全局状态。
+
+取得资源后立即进入 `try`，在 `finally` 中移除监听器、清除定时器、关闭连接和进程，等清理完成再删除临时文件。成功、断言失败和等待超时都要走这条路径。为异步等待设定比测试本身更短的期限，给清理留出时间；[withDeadline](../packages/test-support/src/assertions.ts) 只限制等待，不会取消底层操作。
+
+## 控制异步操作的先后
+
+先注册监听器，再触发动作，最后 `await` 结果并断言。比如[等待 WebSocket 关闭](../packages/test-support/tests/ws-client.test.ts)时，先监听 `close` 再调用 `socket.close()`，否则可能错过事件。没有事件可等时，在期限内[检查具体条件](../packages/connector-ws/tests/support/ws-transport.ts)，不要靠固定的 `sleep` 猜测操作已经完成。
+
+### 用假时钟验证超时边界
+
+从 `@fokink/mud-test-support` 导入[时钟工具](../packages/test-support/src/timing.ts)。先启动操作，推进时间后再等它完成；如果一开始就 `await client.close()`，测试会卡在尚未触发的定时器上。
+
+下面复用[游戏客户端测试](../examples/game-slice/tests/client-lib.test.ts)中的导入和 `withClient` 夹具。让模拟的 WebSocket 不发出 `close` 事件，检查真实客户端在到期前一毫秒和到期时的状态：
+
+```ts
+test('close waits until its deadline without a close event', async () => {
+  await withFakeTimers(async () => {
+    await withClient(async (client) => {
+      const closing = client.close();
+      await advanceTimersByTime(CLOSE_WAIT_MS - 1);
+      expect(Bun.peek.status(closing)).toBe('pending');
+
+      await advanceTimersByTime(1);
+      expect(Bun.peek.status(closing)).toBe('fulfilled');
+      await closing;
+    });
+  });
+});
+```
+
+`advanceTimersByTime` 会给异步代码机会注册定时器并处理回调；只想让出一轮、不推进时间时用 `await nextTurn()`。
+
+假时钟是进程级共享状态。`withFakeTimers` 在退出时清理定时器并恢复真实时钟，互斥检查会拒绝重复接管。不要嵌套使用，也不要把假时钟用例标为并发。
+
+### 保留真实时间窗口
+
+如果测的就是[默认握手超时](../tests/integration/minimal-client.test.ts)或真实负载的测量与排空窗口，不要用假时钟代替，也不要为了提速缩短窗口或生产默认超时。优先让[彼此独立的场景](#判断能否并发)重叠运行。把默认值检查拆成配置断言和短超时用例前，先确认谁来验证真实调用链确实使用了这个默认值。
+
+## 测试真实进程和数据库
+
+### 子进程与信号
+
+- 子进程启动后就同时排空管道中的 stdout、stderr 并等待 `child.exited`，避免管道写满导致双方互等。可参考[最小客户端的 `runClient`](../tests/integration/minimal-client.test.ts)。失败或超时时，在 `finally` 中终止仍在运行的进程并确认退出；发出信号不等于进程已经退出。
+- 在 TTY 下，Bun 并行运行测试时可能设置 `FORCE_COLOR=1`。不要匹配 `console.log` 的彩色输出。用 [`process.stdout.write`](../packages/core/tests/ipc/bun-child.test.ts) 写出原始值，或在[子进程环境](../packages/storage-sqlite/tests/storage-contract.test.ts)中显式关闭颜色。
+- Linux 上验证进程回收时，复用[退出观察器](../tests/integration/support/process-exit.ts)。需要可读的 `/proc`，以及 `libc.so.6` 和内核支持的 `pidfd_open`。无法确认回收时应报错。[无房间表决](../examples/vote/README.md)等信号用例还需要 `SIGUSR2`；只向本例启动的目标进程发信号。
+
+### PostgreSQL 测试库
+
+将 `MUD_TEST_POSTGRES_URL` 设为专用 PostgreSQL 14+ 测试库地址，也可写进仓库根目录的 `.env.test`。会话默认隔离级别须为 `READ COMMITTED`，测试账号须能建表、删表和终止自身连接。不要使用业务库、提交真实配置或开启 `sh -x`、`set -x`。
+
+参考[后端测试的 `withTable`](../packages/storage-postgres/tests/postgres-backend.test.ts)：为每例生成唯一表名，在 `finally` 中删表，即使删表失败也要关闭连接池。本地未配置测试库时，跳过的用例不算通过；[CI 必跑这些用例](CONTRIBUTING.md#本地门禁)。
+
+## 判断能否并发
+
+默认写普通 `test`，不要全局启用 `--concurrent`。判断同一文件中的两例能否重叠时，先看它们在等什么、会改动什么：
+
+- **可以试并发（A 类）**：每例独占资源，主要等待独立 I/O，不共享可变状态或夹具，也不改全局时钟和环境。比如[独立负载场景](../benchmarks/tests/game/load/generator.test.ts)各用自己的端口、子进程和结果目录，测量窗口可以重叠。先选一小组改为 `test.concurrent` 或 `test.concurrent.each`，加 `--max-concurrency=2` 试跑，确认资源够用、失败能定位、退出能清理且确实省时。
+- **保持串行（C 类）**：只要用例使用假时钟、全局 spy/mock、进程级观察器或信号，修改环境或工作目录，或与其他用例共用夹具、数据库，就保留普通 `test`。对执行顺序、时序边界敏感的用例，以及测量窗口会受其他负载干扰的用例，也要串行。快照匹配器不支持并发测试。
+
+并发用例要 `await` 或返回所有异步断言。脱离测试 Promise 的拒绝可能只记为全局 `error`。成组并发时 JUnit 的逐例断言数也可能为 `0`，要同时核对控制台输出、退出码和失败项。
+
+## 提交前验证
+
+在仓库根目录先跑改动的文件，例如 `bun test ./examples/game-slice/tests/client-lib.test.ts --parallel`。全量用 `bun run test` 按文件并行；裸 `bun test` 默认串行执行文件。
+
+提交前运行 `sh scripts/ci.sh --skip-install`。环境准备、门禁和提交约定见[贡献指南](CONTRIBUTING.md)。
