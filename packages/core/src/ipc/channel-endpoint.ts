@@ -7,12 +7,6 @@ export interface EndpointChannelOptions {
   send: (message: IpcMessage) => void;
   /** Tears down the local end. Already disconnected is not a failure. */
   disconnect: () => void;
-  /**
-   * True when a close issued by this channel must never reach its own close
-   * handler, not even one registered afterwards. False lets that later handler
-   * observe the recorded reason, which is what `createProcessChannel` promises.
-   */
-  suppressNotifyOnLocalClose: boolean;
   /** Recorded when `close()` is called without one. */
   defaultCloseReason: string;
   /** Runs once when this side closes, before `disconnect`. */
@@ -39,9 +33,7 @@ export interface EndpointChannel extends IpcChannel {
 /**
  * One end of a process IPC link: close-at-most-once, inbound messages queued
  * until a handler registers, and a local close that is not reported back to the
- * closing side. The two Bun endpoints differ only in how they send and
- * disconnect and in whether a handler registered after a local close may still
- * observe it, so those are options rather than copies.
+ * closing side, even when its handler registers after the disconnect.
  */
 export function createEndpointChannel(
   options: EndpointChannelOptions,
@@ -59,7 +51,7 @@ export function createEndpointChannel(
     if (closedReason === undefined) {
       return;
     }
-    if (locallyClosed && options.suppressNotifyOnLocalClose) {
+    if (locallyClosed) {
       return;
     }
     closeNotified = true;

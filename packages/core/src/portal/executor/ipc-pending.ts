@@ -104,6 +104,7 @@ export class PendingBuffer {
     }
     const startedAt = performance.now();
     const pending: PendingRequest = {
+      // The executor already captured the identity used for duplicate detection.
       request,
       globalSeq: this.nextSeq(),
       startedAt,
@@ -117,7 +118,7 @@ export class PendingBuffer {
       },
       timer: undefined,
     };
-    this.pending.set(request.requestId, pending);
+    this.pending.set(pending.request.requestId, pending);
     return pending;
   }
 

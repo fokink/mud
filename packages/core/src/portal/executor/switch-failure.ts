@@ -1,3 +1,5 @@
+import { isRecord } from '../../shared/validation.ts';
+
 /**
  * The stage a failed switch stopped in. These are the switch's own phase
  * boundaries, not a second vocabulary: `preparing` is before the previous
@@ -60,12 +62,39 @@ export class ServerSwitchError extends Error {
 export function isServerSwitchError(
   error: unknown,
 ): error is ServerSwitchError {
-  return (
-    error instanceof ServerSwitchError ||
-    (error instanceof Error &&
-      error.name === 'ServerSwitchError' &&
-      'details' in error)
-  );
+  try {
+    if (
+      !(error instanceof Error) ||
+      error.name !== 'ServerSwitchError' ||
+      !('details' in error)
+    )
+      return false;
+    const details = error.details;
+    if (!isRecord(details)) return false;
+    const { stage, pendingExits, stderrTail } = details;
+    if (stderrTail !== undefined) {
+      if (!Array.isArray(stderrTail)) return false;
+      // Array.every would skip holes; those yield undefined to a caller.
+      for (const line of stderrTail) {
+        if (typeof line !== 'string') return false;
+      }
+    }
+    return (
+      (stage === 'preparing' ||
+        stage === 'retiring' ||
+        stage === 'activating') &&
+      typeof details.previousServing === 'boolean' &&
+      typeof details.rolledBack === 'boolean' &&
+      typeof details.promoted === 'boolean' &&
+      typeof details.closeAborted === 'boolean' &&
+      typeof pendingExits === 'number' &&
+      Number.isSafeInteger(pendingExits) &&
+      pendingExits >= 0
+    );
+  } catch {
+    // A foreign error's properties may be accessors.
+    return false;
+  }
 }
 
 /** Caps the stderr text one rejection message carries. */

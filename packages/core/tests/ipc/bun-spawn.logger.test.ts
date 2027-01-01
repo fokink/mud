@@ -48,6 +48,54 @@ type SpawnOptions = Bun.Spawn.BaseOptions<'ignore', 'inherit', 'inherit'> & {
 };
 
 describe('spawnBunServer', () => {
+  test.each([
+    ['no reply', 0, undefined],
+    ['no reply', 2, undefined],
+    ['malformed closed', 0, { type: 'closed' }],
+    ['closed', 2, { type: 'closed', reason: 'shutdown' }],
+  ] as const)(
+    'warns on disconnect after shutdown with %s (exit %i)',
+    async (_, exitCode, reply) => {
+      const entry = `
+        process.on('message', message => {
+          if (message.type !== 'shutdown') return;
+          const reply = ${JSON.stringify(reply)};
+          if (reply) process.send(reply);
+          process.disconnect();
+          setTimeout(() => process.exit(${String(exitCode)}), 30);
+        });
+      `;
+      const warns: WarnCall[] = [];
+      const server = spawnBunServer({
+        command: [process.execPath, '-e', entry],
+        logger: throwingLogger(warns),
+      });
+      const replies: unknown[] = [];
+      server.channel.onMessage((message) => {
+        replies.push(message);
+      });
+      try {
+        server.channel.send({ type: 'shutdown', timeoutMs: 1000 });
+        const exit = await withDeadline(
+          server.exited,
+          EXIT_TIMEOUT_MS,
+          'server.exited did not settle',
+        );
+        expect(exit).toEqual({ code: exitCode, signal: null, observed: true });
+        expect(replies).toEqual(reply === undefined ? [] : [reply]);
+        expect(warns).toHaveLength(1);
+        expect(warns[0]?.fields).toMatchObject({
+          code: 'IPC_SERVER_EXITED',
+          exitCode,
+          signal: null,
+          reason: DISCONNECT_REASON,
+        });
+      } finally {
+        server.kill();
+      }
+    },
+  );
+
   test('a throwing logger cannot change the exit path', async () => {
     // `onExit` and the awaited `exited` promise observe the same event, and in
     // this runtime the awaited continuation records first. `IPC_SERVER_EXITED`

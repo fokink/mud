@@ -50,9 +50,20 @@ export function safeLogger(logger: Logger): Logger {
   return safe;
 }
 
-function callQuietly(call: () => void): void {
+/** A callback typed `void` can still return a rejected promise at runtime. */
+export function ignoreLogRejection(result: unknown): void {
+  // Synchronous sinks commonly return a byte count or Array.push result.
+  if (
+    (typeof result === 'object' && result !== null) ||
+    typeof result === 'function'
+  ) {
+    void Promise.resolve(result).catch(() => undefined);
+  }
+}
+
+function callQuietly(call: () => unknown): void {
   try {
-    call();
+    ignoreLogRejection(call());
   } catch {
     // Logging is best effort: a failed log must not affect control flow.
   }

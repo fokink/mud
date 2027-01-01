@@ -207,6 +207,9 @@ export class ServerSupervisor {
     server.closed = true;
     server.closedSignal.resolve();
     this.clearGenerationTimer(server);
+    // A switch can take ownership of the loss, but only the current Server
+    // owns the stability window. A failed candidate must not cancel it.
+    if (this.slot.server === server) this.restart.clearStableClock();
     // A failed send or missing acknowledgement can leave a live link and a
     // granted writer. Disconnect before handing off to either recovery path:
     // the Server stops admission even if kill fails. Only exit lifts the gate.
@@ -219,12 +222,9 @@ export class ServerSupervisor {
     if (this.versionSwitch.onServerLost(server, reason)) {
       return;
     }
-    // A stable clock from the dead generation must not end the crash streak.
-    this.restart.clearStableClock();
-    if (server.retiring) {
-      // A switch retired this process but had already settled (promoted or
-      // rolled back) before its exit landed. Its exit is expected: no crash
-      // line and no restart beside the current Server.
+    if (server.shutdownSent || server.retiring) {
+      // Normal shutdown disconnects before the entry finishes. Wake the
+      // acknowledgement waiter; ensureExited owns the grace and any kill.
       this.resolveClosed(server);
       return;
     }
@@ -363,7 +363,9 @@ export class ServerSupervisor {
       }, this.startTimeoutMs),
     };
     attachServer(server, this.serverHandlers(server));
+    if (this.slot.isTerminal || server.closed) return;
     try {
+      server.handshakePhase = 'awaiting-prepared';
       server.channel.send({ type: 'hello' });
     } catch (error) {
       this.onServerLost(
@@ -419,19 +421,9 @@ export class ServerSupervisor {
     this.ledger.tightenDeadlines(this.ceilingMs);
   }
 
-  /**
-   * Delivers requests buffered during a handshake or switch once a granted
-   * Server can serve them. The hot path sends one request through the ledger.
-   *
-   * The switching gate lives here because it is executor state: while a
-   * replacement is being staged or the previous process is being retired,
-   * delivering now would send a request to a process the switch is draining.
-   */
-  pump(): void {
-    if (this.slot.status === 'switching') {
-      return;
-    }
-    this.ledger.flush(this.slot.server);
+  /** Open the delivery gate for the current Server, including its ready log. */
+  pump(announce?: () => void): void {
+    this.ledger.flush(announce);
   }
 
   clearRestartTimer(): void {
@@ -493,12 +485,13 @@ export class ServerSupervisor {
     // otherwise reset the backoff and restart immediately, forever.
     this.restart.startStableClock();
     this.adoptCeiling(server.declaredMaxDurationMs ?? this.portalTimeoutMs);
-    this.logger.info(
-      { pid: server.pid, effectiveTimeoutMs: this.ceilingMs },
-      'server ready',
-    );
-    this.resolveStart();
-    this.pump();
+    this.pump(() => {
+      this.logger.info(
+        { pid: server.pid, effectiveTimeoutMs: this.ceilingMs },
+        'server ready',
+      );
+      this.resolveStart();
+    });
   }
 
   private resolveStart(): void {

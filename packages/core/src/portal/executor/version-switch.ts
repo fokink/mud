@@ -59,11 +59,12 @@ export class VersionSwitch extends VersionSwitchRecovery {
       markComplete: completion.resolve,
       abortSignal: abortSignal.promise,
       abort: (error, byClose) => {
+        // Close can take ownership after a loss has already set the cause.
+        op.closeAborted ||= byClose;
         if (op.abortError !== undefined) {
           return;
         }
         op.abortError = error;
-        op.closeAborted = byClose;
         abortSignal.resolve();
       },
       abortError: undefined,
@@ -127,10 +128,10 @@ export class VersionSwitch extends VersionSwitchRecovery {
       // "lost" either — the switch asked it to stop.
       if (server.retiring || op.previousGone) {
         op.previousGone = true;
-        if (!server.exited) {
-          killQuietly(server, this.deps.logger);
-          this.recordPendingExit(op, server);
-        }
+        // The retiring path awaits the process separately from its link and
+        // only kills after that wait. A disconnect is not an exit.
+        this.deps.resolveClosed(server);
+        this.recordPendingExit(op, server);
         return true;
       }
       // It crashed before the switch retired it. The switch has no previous

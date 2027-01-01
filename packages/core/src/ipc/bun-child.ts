@@ -36,7 +36,8 @@ let processChannel: IpcChannel | undefined;
  * The `message` listener is attached at construction rather than at
  * `onMessage`, because the runtime drops a message that has no listener; the
  * buffer keeps the same "delivered at registration" contract the in-memory
- * pair gives (channel.ts).
+ * pair gives (channel.ts). Only peer disconnects and faults reach `onClose`,
+ * including when the handler is registered after a local `close()`.
  */
 export function createProcessChannel(
   options: ProcessChannelOptions = {},
@@ -83,7 +84,6 @@ export function createProcessChannel(
     disconnect: (): void => {
       process.disconnect?.();
     },
-    suppressNotifyOnLocalClose: false,
     defaultCloseReason: DEFAULT_CLOSE_REASON,
     onHandlerError: (error) => {
       const reason = messageOf(error);

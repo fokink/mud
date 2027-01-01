@@ -85,11 +85,12 @@ export interface SwitchDeps {
   grant(server: ServerState): void;
   lose(server: ServerState, reason: string): void;
   /** Delivers the buffered requests to the current generation. */
-  pump(): void;
+  pump(announce?: () => void): void;
   /** Wakes the `closed` wait a `close()` may be parked on, for that Server only. */
   resolveClosed(server: ServerState): void;
   clearRestartTimer(): void;
   startStableTimer(): void;
+  clearStableTimer(): void;
   adoptCeiling(declaredMaxDurationMs: number): void;
   /** Shares the crash path's bounded exit wait and late-exit recovery gate. */
   recoverAfterExits(): void;

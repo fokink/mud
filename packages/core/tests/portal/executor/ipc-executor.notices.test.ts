@@ -298,6 +298,69 @@ describe('IpcExecutor notice ingress', () => {
     );
   });
 
+  test.each(['success', 'throw'])(
+    'holds a synchronous notice behind grant send (%s), bounded by the window',
+    async (mode) => {
+      const h = harness({ maxPendingNotices: 1 });
+      await started(h);
+      let deliveredDuringSend = false;
+      const switching = h.executor.switchTo({
+        spawn: () => {
+          const handle = h.makeServer({ readyOnActivate: true });
+          const candidate = serverAt(h, 1);
+          const send = handle.channel.send.bind(handle.channel);
+          handle.channel.send = (message) => {
+            send(message);
+            if (message.type !== 'grant') return;
+            candidate.send(notice('first'));
+            candidate.send(notice('overflow'));
+            deliveredDuringSend =
+              h.notices.length > 0 || messagesTo(candidate).includes('credit');
+            if (mode === 'throw') throw new Error('uncertain grant');
+          };
+          return handle;
+        },
+      });
+      const next = serverAt(h, 1);
+      if (mode === 'throw') {
+        await rejectionOf(switching);
+        expect(h.notices).toEqual([]);
+        expect(messagesTo(next)).not.toContain('credit');
+        expect(h.logs()).toContainEqual(
+          expect.objectContaining({
+            code: 'EVENTS_DROPPED',
+            reason: 'notice-not-permitted',
+            workId: 'first',
+          }),
+        );
+      } else {
+        await switching;
+        expect(h.notices.map((batch) => batch.workId)).toEqual(['first']);
+        expect(messagesOf(next).filter((m) => m.type === 'credit')).toEqual([
+          { type: 'credit', generation: 2, workId: 'first' },
+        ]);
+      }
+      expect(deliveredDuringSend).toBe(false);
+      await h.executor.close();
+    },
+  );
+
+  test('malformed work with another id cannot gain credit while the window is full', async () => {
+    const h = harness({ readyOnActivate: true, maxPendingNotices: 1 });
+    const release = Promise.withResolvers<void>();
+    await h.executor.start(() => release.promise);
+    const server = serverAt(h, 0);
+    server.send(notice('held'));
+    server.sendRaw({ type: 'notice', workId: 'overflow', events: [] });
+    expect(messagesTo(server)).not.toContain('credit');
+    release.resolve();
+    await flushMicrotasks();
+    expect(messagesOf(server).filter((m) => m.type === 'credit')).toEqual([
+      { type: 'credit', generation: 1, workId: 'held' },
+    ]);
+    await h.executor.close();
+  });
+
   test('a grant send throwing after acknowledgement cannot release requests and retries only after exit', async () => {
     const h = harness({ killExits: false, startTimeoutMs: 10000 });
     const start = h.executor.start(h.receive);

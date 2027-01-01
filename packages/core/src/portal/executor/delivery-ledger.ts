@@ -18,8 +18,8 @@ interface DeliveryLedgerOptions {
   logger: Logger;
   /** Max replays of one request before it reaches a terminal state. */
   maxReplays: number;
-  /** True once no Server may receive work any more (shutdown, failed start). */
-  isTerminal: () => boolean;
+  /** Rechecked on every send, including after synchronous user callbacks. */
+  canDeliver: (server: ServerState) => boolean;
   /** The Server a cancel may be addressed to; `undefined` between generations. */
   currentServer: () => ServerState | undefined;
   /** A send failed: the owner decides whether that is a crash or a retirement. */
@@ -37,16 +37,16 @@ interface DeliveryLedgerOptions {
  * acceptance, and the one place a pending request's promise is resolved.
  *
  * Split from the executor because all of it is policy over the buffer and the
- * channel, none of it is the state machine: which Server may receive arrives as
- * an argument, whether the executor is shutting down and what a dead channel
- * means arrive as callbacks. `status`, `server` and `switching` are not visible
- * here, so delivery cannot start a restart or promote a generation on its own.
+ * channel, none of it is the state machine: callbacks supply the current Server,
+ * the live delivery gate and the response to a dead channel. The slot itself
+ * is not visible here, so delivery cannot start a restart or promote a generation.
  */
 export class DeliveryLedger {
   private readonly buffer: PendingBuffer;
   private readonly logger: Logger;
   private readonly maxReplays: number;
-  private readonly isTerminal: () => boolean;
+  private readonly canDeliver: (server: ServerState) => boolean;
+  private flushing?: PendingRequest[];
   private readonly currentServer: () => ServerState | undefined;
   private readonly onServerLost: (
     server: ServerState,
@@ -67,51 +67,41 @@ export class DeliveryLedger {
     this.buffer = options.buffer;
     this.logger = options.logger;
     this.maxReplays = options.maxReplays;
-    this.isTerminal = options.isTerminal;
+    this.canDeliver = options.canDeliver;
     this.currentServer = options.currentServer;
     this.onServerLost = options.onServerLost;
   }
 
-  /**
-   * Delivers everything `undelivered` reports for `server`, in the order it
-   * reports them.
-   *
-   * `server` is the caller's decision: a switch is executor state, and
-   * delivering to the process it is draining would race the retirement. Whether
-   * the executor is shutting down is read live through `isTerminal`.
-   *
-   * A request that keeps killing the process starves the later requests on its
-   * connection: until its replay budget runs out, every flush dies on the send
-   * that kills the process, so those requests wait for the next flush. Once the
-   * budget is exhausted the request is settled and the same flush continues;
-   * only a send that throws ends the flush. That is the necessary cost of the
-   * ordering guarantee, not a drop.
-   */
-  flush(server: ServerState | undefined): void {
-    // `ready` alone is not enough: during a rollback the slot can still name the
-    // generation the switch just retired. Sending there would race its exit and
-    // drop the request on a closed channel; it stays buffered for the restart
-    // instead.
-    if (
-      server === undefined ||
-      !server.ready ||
-      server.closed ||
-      server.exited
-    ) {
+  /** O(1) on a serving generation. Reentrant admissions join the active drain. */
+  submit(pending: PendingRequest): void {
+    if (this.flushing) {
+      this.flushing.push(pending);
       return;
     }
-    if (this.isTerminal()) {
-      return;
-    }
-    for (const pending of this.buffer.undelivered(server.generation)) {
-      if (!this.deliver(server, pending)) {
-        return;
+    const server = this.currentServer();
+    if (server) this.deliver(server, pending);
+  }
+
+  /** The ready log and each send can call back into execute, switchTo or close. */
+  flush(announce?: () => void): void {
+    const server = this.currentServer();
+    if (!server || !this.canDeliver(server) || this.flushing) return;
+    const queue = this.buffer.undelivered(server.generation);
+    this.flushing = queue;
+    try {
+      announce?.();
+      // Array iteration includes admissions appended by synchronous callbacks.
+      for (const pending of queue) {
+        if (!this.deliver(server, pending)) return;
       }
+    } finally {
+      this.flushing = undefined;
     }
   }
 
-  /** Returns false when the channel died and delivery must stop. */
-  deliver(server: ServerState, pending: PendingRequest): boolean {
+  /** False leaves the remaining requests buffered for the next serving generation. */
+  private deliver(server: ServerState, pending: PendingRequest): boolean {
+    if (!this.canDeliver(server)) return false;
     if (this.buffer.get(pending.request.requestId) !== pending) {
       return true;
     }
@@ -128,8 +118,6 @@ export class DeliveryLedger {
       return true;
     }
     const isReplay = pending.sentOn !== undefined;
-    // The count is only committed after a successful send: a send that dies on
-    // a closing channel did not reach any Server and must not burn budget.
     const replayCount = isReplay ? pending.replayCount + 1 : 0;
     if (replayCount > this.maxReplays) {
       // A request that keeps killing the process must stop being
@@ -158,18 +146,18 @@ export class DeliveryLedger {
         remaining,
         replayCount,
       );
-      // A reply can arrive inside send, even if send later throws. Record the
-      // possible recipient now, independently of the replay budget below.
+      // send can deliver and then throw, or re-enter with a result or a
+      // cancellation. All three must see the same attempt and replay budget.
       this.deliveries
         .getOrInsertComputed(server, () => new WeakSet<PendingRequest>())
         .add(pending);
+      pending.replayCount = replayCount;
+      pending.sentOn = server.generation;
       server.channel.send(message);
     } catch (error) {
       this.onServerLost(server, null, null, `send failed: ${messageOf(error)}`);
       return false;
     }
-    pending.replayCount = replayCount;
-    pending.sentOn = server.generation;
     if (isReplay) {
       this.logger.warn(
         {
@@ -259,7 +247,7 @@ export class DeliveryLedger {
     // `sessionId` stays the entry Session from `requestLogFields`; a routing
     // change is reported separately, never as a replacement id.
     if (message.ok && message.sessionChange !== undefined) {
-      fields.sessionChange = message.sessionChange;
+      fields.sessionChange = { ...message.sessionChange };
     }
     // A logger may synchronously cancel the id as it observes this result.
     this.settle(pending, outcome);

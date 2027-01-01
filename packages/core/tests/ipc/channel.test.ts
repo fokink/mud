@@ -48,7 +48,6 @@ function endpointEnd(): LinkEnd {
   const endpoint = createEndpointChannel({
     send: () => undefined,
     disconnect: () => undefined,
-    suppressNotifyOnLocalClose: true,
     defaultCloseReason: DEFAULT_CLOSE_REASON,
   });
   const channel: IpcChannel = endpoint;

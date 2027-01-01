@@ -18,6 +18,7 @@ import type {
   NoticeReceiver,
   RequestExecutor,
 } from '../../shared/executor.ts';
+import type { RequestIdentity } from '../../shared/identity.ts';
 import { requestLogFields } from '../../shared/identity.ts';
 import { elapsedMs, tightenTimeout } from '../../shared/timeout.ts';
 import {
@@ -164,7 +165,12 @@ export class IpcExecutor implements RequestExecutor {
       buffer: this.buffer,
       logger: this.logger,
       maxReplays,
-      isTerminal: () => this.slot.isTerminal,
+      canDeliver: (server) =>
+        this.slot.status === 'ready' &&
+        this.slot.server === server &&
+        server.ready &&
+        !server.closed &&
+        !server.exited,
       currentServer: () => this.slot.server,
       onServerLost: (server, code, signal, reason) => {
         this.supervisor.onServerLost(server, code, signal, reason);
@@ -202,10 +208,11 @@ export class IpcExecutor implements RequestExecutor {
       grant: (server) => this.supervisor.notices.grant(server),
       lose: (server, reason) =>
         this.supervisor.onServerLost(server, null, null, reason),
-      pump: () => this.supervisor.pump(),
+      pump: (announce) => this.supervisor.pump(announce),
       resolveClosed: (server) => this.supervisor.resolveClosed(server),
       clearRestartTimer: () => this.supervisor.clearRestartTimer(),
       startStableTimer: () => this.supervisor.startStableClock(),
+      clearStableTimer: () => this.supervisor.clearStableClock(),
       adoptCeiling: (declaredMaxDurationMs) =>
         this.supervisor.adoptCeiling(declaredMaxDurationMs),
       recoverAfterExits: () => this.supervisor.recoverAfterExits(),
@@ -237,12 +244,26 @@ export class IpcExecutor implements RequestExecutor {
     }
   }
 
-  execute(request: ExecutorRequest): Promise<ExecutorOutcome> {
-    if (!isValidClientRequestId(request.clientRequestId)) {
+  /**
+   * The caller can reuse the envelope immediately. The opaque payload is
+   * borrowed by reference for replays: leave its contents unchanged until
+   * settlement. Cloning it here would impose a second serialization contract.
+   */
+  execute(input: ExecutorRequest): Promise<ExecutorOutcome> {
+    // Fix the key once for both checks and insertion. A refusal needs only
+    // identity fields; unrelated getters must not mask its code or log.
+    let identity: RequestIdentity;
+    try {
+      const { requestId, connectionId, clientRequestId, sessionId } = input;
+      identity = { requestId, connectionId, clientRequestId, sessionId };
+    } catch (error) {
+      return Promise.resolve(failure(INTERNAL_ERROR, messageOf(error)));
+    }
+    if (!isValidClientRequestId(identity.clientRequestId)) {
       // Absence is the only way to say "no correlation key". The
       // line omits the invalid value: an empty string is not an id, so it must
       // not become one in the log either.
-      const { clientRequestId: _invalid, ...valid } = request;
+      const { clientRequestId: _invalid, ...valid } = identity;
       return this.reject(
         valid,
         'warn',
@@ -250,6 +271,27 @@ export class IpcExecutor implements RequestExecutor {
         CLIENT_REQUEST_ID_EMPTY_MESSAGE,
       );
     }
+    const refused = this.checkAdmission(identity);
+    if (refused !== undefined) return refused;
+
+    // Even a getter that throws can re-enter close() or execute(). Recheck
+    // live policy after the last caller-controlled read, before taking a slot.
+    let request: ExecutorRequest;
+    try {
+      const { method, payload, timeoutMs } = input;
+      request = { ...identity, method, payload, timeoutMs };
+    } catch (error) {
+      return (
+        this.checkAdmission(identity) ??
+        Promise.resolve(failure(INTERNAL_ERROR, messageOf(error)))
+      );
+    }
+    return this.checkAdmission(identity) ?? this.enqueue(request);
+  }
+
+  private checkAdmission(
+    request: RequestIdentity,
+  ): Promise<ExecutorOutcome> | undefined {
     if (this.slot.status === 'idle') {
       // Nothing was ever spawned. Without this the request would sit in the
       // buffer until its deadline and report a timeout, which looks like a slow
@@ -322,6 +364,10 @@ export class IpcExecutor implements RequestExecutor {
         'ipc executor has exhausted its request attempt ids',
       );
     }
+    return undefined;
+  }
+
+  private enqueue(request: ExecutorRequest): Promise<ExecutorOutcome> {
     const deferred = Promise.withResolvers<ExecutorOutcome>();
     const pending = this.buffer.add(
       request,
@@ -339,23 +385,7 @@ export class IpcExecutor implements RequestExecutor {
     }
     this.ledger.armTimer(pending);
     try {
-      const server = this.slot.server;
-      if (
-        this.slot.status !== 'switching' &&
-        server !== undefined &&
-        server.ready &&
-        !server.closed
-      ) {
-        // Nothing older can be undelivered while the Server is ready: every
-        // flush completes or leaves no Server. Sending only this request keeps
-        // the hot path O(1) instead of scanning the buffer per request.
-        this.ledger.deliver(server, pending);
-      } else {
-        // Queued until a Server is ready; a no-op otherwise. During a switch
-        // this is the whole policy: the request waits for the new generation
-        // rather than reaching a process that is about to be retired.
-        this.supervisor.pump();
-      }
+      this.ledger.submit(pending);
     } catch (error) {
       // Delivery is defensive against a throwing channel or callback. The
       // promise must settle regardless.
@@ -370,7 +400,7 @@ export class IpcExecutor implements RequestExecutor {
    * warn, not error: a full buffer is a refusal by policy, and the caller gets a
    * stable code rather than a request that waits out its deadline.
    */
-  private refuseQueueFull(request: ExecutorRequest): Promise<ExecutorOutcome> {
+  private refuseQueueFull(request: RequestIdentity): Promise<ExecutorOutcome> {
     this.logger.warn(
       {
         ...requestLogFields(request),
@@ -395,7 +425,7 @@ export class IpcExecutor implements RequestExecutor {
    * refusal that must not log at all.
    */
   private reject(
-    request: ExecutorRequest,
+    request: RequestIdentity,
     level: 'warn' | 'error' | undefined,
     code: string,
     message: string,
