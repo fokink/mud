@@ -10,6 +10,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { parseTag, semver } from '../../scripts/release-notes/package';
+import { renderNotes } from '../../scripts/release-notes/render';
 
 const root = join(import.meta.dir, '../..');
 const minimumBun = '1.4.5';
@@ -127,116 +129,17 @@ function parseShellCase(
   return mappings;
 }
 
-const canonicalLatest = [
-  { name: '@fokink/mud-core', makeLatest: 'true' },
-  { name: '@fokink/mud-connector-ws', makeLatest: 'false' },
-  { name: '@fokink/mud-storage-sqlite', makeLatest: 'false' },
-  { name: '@fokink/mud-storage-postgres', makeLatest: 'false' },
-] as const;
-
-type LatestMapping = (typeof canonicalLatest)[number];
-
-function extractReleaseScript(source: string): string {
-  const workflow = asRecord(Bun.YAML.parse(source), 'workflow');
-  const jobs = asRecord(workflow.jobs, 'jobs');
-  const release = asRecord(jobs.release, 'release');
-  const permissions = asRecord(release.permissions, 'release permissions');
-  if (permissions.contents !== 'write') {
-    throw new Error('release job must retain contents: write');
+async function readWorkflow(file: 'publish' | 'release') {
+  const source = await readText(`.github/workflows/${file}.yml`);
+  const config = asRecord(Bun.YAML.parse(source), file);
+  const jobs = asRecord(config.jobs, 'jobs');
+  function job(name: string) {
+    const data = asRecord(jobs[name], name);
+    if (!Array.isArray(data.steps)) throw new Error(`missing ${name} steps`);
+    const steps = data.steps.map((step) => asRecord(step, `${name} step`));
+    return { data, steps };
   }
-  if (!Array.isArray(release.steps)) throw new Error('missing release steps');
-  const steps = release.steps.map((step) => asRecord(step, 'release step'));
-  const createStep = steps.filter(
-    (step) => step.name === 'Create GitHub Release',
-  );
-  if (createStep.length !== 1 || typeof createStep[0].run !== 'string') {
-    throw new Error('expected one release creation script');
-  }
-  return createStep[0].run;
-}
-
-function validateReleaseLatestPolicy(source: string): void {
-  const script = extractReleaseScript(source);
-  const caseStart = script.indexOf('case "$package_name" in');
-  const caseEnd = script.indexOf('\nesac', caseStart);
-  if (caseStart === -1 || caseEnd === -1) {
-    throw new Error('missing release Latest package case');
-  }
-  const caseBody = script.slice(
-    caseStart + 'case "$package_name" in'.length,
-    caseEnd,
-  );
-  const mappings: LatestMapping[] = [];
-  for (const arm of caseBody.matchAll(
-    /^\s*([@\w/-]+(?:\|[@\w/-]+)*)\)\s+make_latest=(true|false)\s*;;/gm,
-  )) {
-    for (const name of arm[1].split('|')) {
-      mappings.push({ name, makeLatest: arm[2] } as LatestMapping);
-    }
-  }
-  if (JSON.stringify(mappings) !== JSON.stringify(canonicalLatest)) {
-    throw new Error('release Latest package mapping mismatch');
-  }
-
-  if (
-    !script.includes(
-      'gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --latest="$make_latest"',
-    )
-  ) {
-    throw new Error(
-      'release creation must retain generated notes, tag verification, and explicit Latest',
-    );
-  }
-  const patch =
-    'gh api --method PATCH "repos/{owner}/{repo}/releases/$release_id"';
-  const patchIndex = script.indexOf(patch);
-  const makeLatestIndex = script.indexOf('-f "make_latest=$make_latest"');
-  if (patchIndex === -1 || makeLatestIndex < patchIndex) {
-    throw new Error('existing releases must be PATCHed with make_latest');
-  }
-  if (!script.includes('[[ $protocol != HTTP/* || $code != 200 ]]')) {
-    throw new Error('existing release probe must require HTTP 200');
-  }
-  if (!script.includes('[[ $protocol != HTTP/* || $code != 404 ]]')) {
-    throw new Error('only an explicit 404 may enter release creation');
-  }
-}
-
-function validateLatestDocumentation(source: string): void {
-  const bootstrap = extractSection(
-    source,
-    '## 首次发布（bootstrap）',
-    '## 每次发版',
-  );
-  if (
-    !bootstrap.includes(
-      '`@fokink/mud-core`：`gh release create "<tag>" --generate-notes --verify-tag --latest=true`',
-    ) ||
-    !bootstrap.includes(
-      '其他公开包：`gh release create "<tag>" --generate-notes --verify-tag --latest=false`',
-    )
-  ) {
-    throw new Error('manual release examples must set Latest by package');
-  }
-  const latest = extractSection(
-    source,
-    '### GitHub Release 的 Latest 约定',
-    '### 手动运行工作流',
-  );
-  for (const phrase of [
-    '`@fokink/mud-core@*` 对应的 GitHub Release 显式设为 Latest',
-    '`make_latest=true`',
-    '`@fokink/mud-connector-ws@*`、`@fokink/mud-storage-sqlite@*` 和 `@fokink/mud-storage-postgres@*` 显式设为非 Latest',
-    '`make_latest=false`',
-    '重跑或手动补建不会直接跳过，而是通过 PATCH 同步',
-    '只有 tag 所指提交的 `publish.yml` 包含这套 Latest 逻辑时，该约定才会生效',
-    '不会追溯旧 Release 或旧 tag',
-    '旧版工作流创建的 Release 不会被自动修正',
-  ]) {
-    if (!latest.includes(phrase)) {
-      throw new Error(`missing Latest documentation: ${phrase}`);
-    }
-  }
+  return { source, config, jobs, job };
 }
 
 function validateWorkflow(source: string): void {
@@ -448,106 +351,6 @@ function runBumpInIsolation(
   }
 }
 
-type ReleaseFixture = {
-  response: string;
-  error?: string;
-  probeStatus?: number;
-  patchStatus?: number;
-};
-
-async function runReleaseInIsolation(tag: string, fixture: ReleaseFixture) {
-  const script = extractReleaseScript(
-    await readText('.github/workflows/publish.yml'),
-  );
-  const base = resolve(tmpdir());
-  const temp = mkdtempSync(
-    join(base.includes(':') ? '/tmp' : base, 'release-config-release-'),
-  );
-  try {
-    const bin = join(temp, 'bin');
-    mkdirSync(bin);
-    for (const tool of ['bash', 'awk', 'jq', 'mktemp', 'rm', 'cat']) {
-      const path = Bun.which(tool);
-      if (!path) throw new Error(`release workflow requires ${tool}`);
-      symlinkSync(path, join(bin, tool));
-    }
-    const calls = join(temp, 'gh-calls');
-    writeFileSync(calls, '');
-    writeFileSync(
-      join(bin, 'gh'),
-      `#!/bin/sh
-set -eu
-# Keep argv boundaries: "$*" would hide merged flags and empty arguments.
-jq -cn --args '$ARGS.positional' -- "$@" >> "$GH_CALLS"
-case "$1 $2" in
-  'api --include')
-    printf '%s' "$GET_RESPONSE"
-    printf '%s' "$GET_ERROR" >&2
-    exit "$GET_STATUS" ;;
-  'api --method')
-    if [ "$PATCH_STATUS" != 0 ]; then
-      printf '%s\\n' 'gh fixture PATCH error' >&2
-    fi
-    exit "$PATCH_STATUS" ;;
-  'release create') exit 0 ;;
-  *) exit 99 ;;
-esac
-`,
-      { mode: 0o755 },
-    );
-    const entry = join(temp, 'release.sh');
-    writeFileSync(entry, script);
-    const result = Bun.spawnSync({
-      cmd: [join(bin, 'bash'), entry],
-      cwd: temp,
-      env: {
-        PATH: bin,
-        TMPDIR: temp,
-        GITHUB_REF_NAME: tag,
-        GH_TOKEN: 'fixture-token',
-        GH_REPO: 'fokink/mud',
-        GH_CALLS: calls,
-        GET_RESPONSE: fixture.response,
-        GET_ERROR: fixture.error ?? '',
-        GET_STATUS: String(fixture.probeStatus ?? 0),
-        PATCH_STATUS: String(fixture.patchStatus ?? 0),
-      },
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    return {
-      exitCode: result.exitCode,
-      stdout: result.stdout.toString(),
-      stderr: result.stderr.toString(),
-      ghCalls: readFileSync(calls, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((line): unknown => JSON.parse(line)),
-    };
-  } finally {
-    rmSync(temp, { recursive: true, force: true });
-  }
-}
-
-function getReleaseCall(tag: string): string[] {
-  return [
-    'api',
-    '--include',
-    `repos/{owner}/{repo}/releases/tags/${encodeURIComponent(tag)}`,
-  ];
-}
-
-function patchReleaseCall(id: number, makeLatest: string): string[] {
-  return [
-    'api',
-    '--method',
-    'PATCH',
-    `repos/{owner}/{repo}/releases/${id}`,
-    '-f',
-    `make_latest=${makeLatest}`,
-  ];
-}
-
 function assertPrivateRejection(run: ScriptRun): void {
   expect(run.bunCalls).toBe('');
   expect(run.exitCode).toBe(2);
@@ -559,104 +362,624 @@ test('keeps the workflow package whitelist and mappings canonical', async () => 
   validateWorkflow(workflow);
 });
 
-test('keeps GitHub Release Latest policy and idempotent updates canonical', async () => {
-  const workflow = await readText('.github/workflows/publish.yml');
-  validateReleaseLatestPolicy(workflow);
-  const releasing = await readText('docs/RELEASING.md');
-  validateLatestDocumentation(releasing);
+test('separates tag triggers, permissions and queues without changing npm publishing', async () => {
+  const publish = await readWorkflow('publish');
+  const release = await readWorkflow('release');
+  const push = { tags: ['@fokink/*@*'] };
+  const queue = { queue: 'max', 'cancel-in-progress': false };
+  const read = { contents: 'read' };
+  expect(publish.config.on).toEqual({ push, workflow_dispatch: null });
+  expect(publish.config['run-name']).toBe('Publish ${{ github.ref }}');
+  expect(publish.config.permissions).toEqual(read);
+  expect(publish.config.concurrency).toEqual({
+    group: 'npm-publish',
+    ...queue,
+  });
+  expect(Object.keys(publish.jobs).toSorted()).toEqual(['publish', 'test']);
+  const gates = publish.job('test');
+  const npm = publish.job('publish');
+  expect(gates.data.permissions).toEqual(read);
+  expect(
+    gates.steps.some((step) => step.run === 'sh scripts/ci.sh --skip-install'),
+  ).toBe(true);
+  expect(npm.data.needs).toBe('test');
+  expect(npm.data.permissions).toEqual({ ...read, 'id-token': 'write' });
+  expect(publish.source).not.toMatch(/gh release|\/releases\/|contents: write/);
+  expect(publish.source).toContain('npm install -g npm@11.21.3');
+  expect(publish.source).toContain('bun pm pack --destination');
+  expect(publish.source).toMatch(
+    /^[ \t]*npm publish "\$out\/\$package_dir"\/\*\.tgz --access public$/m,
+  );
+
+  expect(release.config.on).toEqual({ push });
+  expect(release.config.permissions).toEqual({});
+  expect(release.config.concurrency).toBeUndefined();
+  expect(Object.keys(release.jobs).toSorted()).toEqual(['prepare', 'release']);
+  const prepare = release.job('prepare');
+  expect(prepare.data.if).toBe(
+    "github.ref_type == 'tag' && !github.event.deleted",
+  );
+  expect(prepare.data.permissions).toEqual({ ...read, actions: 'read' });
+  expect(prepare.data.concurrency).toBeUndefined();
+  expect(prepare.data.needs).toBeUndefined();
+  expect(prepare.steps).toHaveLength(3);
+  const [checkout, bun, generate] = prepare.steps;
+  expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
+  expect(checkout.with).toEqual({
+    'fetch-depth': 0,
+    'persist-credentials': false,
+  });
+  expect(bun.uses).toMatch(/^oven-sh\/setup-bun@[a-f0-9]{40}$/);
+  expect(bun.with).toEqual({ 'bun-version-file': '.bun-version' });
+  expect(gates.steps.map((step) => step.uses).filter(Boolean)).toEqual([
+    checkout.uses,
+    bun.uses,
+  ]);
+  expect(generate.id).toBe('prepare');
+  expect(generate.uses).toBeUndefined();
+  expect(generate.env).toEqual({ GH_TOKEN: '${{ github.token }}' });
+  expect(generate.run).toBe(
+    'bun --no-install --no-env-file scripts/release-notes.ts',
+  );
+  expect(prepare.data.outputs).toEqual({
+    package: '${{ steps.prepare.outputs.package }}',
+    sha: '${{ steps.prepare.outputs.sha }}',
+    base: '${{ steps.prepare.outputs.base }}',
+    notes: '${{ steps.prepare.outputs.notes }}',
+  });
+
+  const writer = release.job('release');
+  expect(writer.data.needs).toBe('prepare');
+  expect(writer.data.if).toBeUndefined();
+  expect(writer.data.permissions).toEqual({ contents: 'write' });
+  expect(writer.data.concurrency).toEqual({
+    group: 'github-release-write',
+    ...queue,
+  });
+  expect(writer.steps).toHaveLength(1);
+  const [write] = writer.steps;
+  expect(write.uses).toBeUndefined();
+  expect(write.shell).toBe('bash');
+  expect(write.env).toEqual({
+    GH_TOKEN: '${{ github.token }}',
+    GH_REPO: '${{ github.repository }}',
+    PACKAGE_NAME: '${{ needs.prepare.outputs.package }}',
+    PREPARED_SHA: '${{ needs.prepare.outputs.sha }}',
+    BASE_TAG: '${{ needs.prepare.outputs.base }}',
+    NOTES_BASE64: '${{ needs.prepare.outputs.notes }}',
+  });
+  expect(write.run).not.toMatch(
+    /\$\{\{|\b(?:git checkout|bun|npm|npx|eval)\b|scripts\/|require\(['"](?!node:)/,
+  );
+  for (const flag of ['--notes-file', '--verify-tag', '--latest='])
+    expect(write.run).toContain(flag);
+  for (const text of [
+    publish.source,
+    release.source,
+    await readText('docs/RELEASING.md'),
+  ]) {
+    expect(text).not.toContain('--generate-notes');
+  }
 });
 
+test('the isolated Release writer uses the exact prepare SemVer rule', async () => {
+  const { source } = await readWorkflow('release');
+  const literal = /^[ \t]*const semver = \/(.+)\/([a-z]*);$/m.exec(source);
+  if (!literal) throw new Error('Missing inline SemVer literal');
+  const writer = new RegExp(literal[1], literal[2]);
+  expect(writer.source).toBe(semver.source);
+  expect(writer.flags).toBe(semver.flags);
+
+  const prefix = `1.2.3-${'--.'.repeat(1000)}`;
+  for (const [version, valid] of [
+    ['0.0.0', true],
+    ['1.2.3-rc.0', true],
+    [`${prefix}01a`, true],
+    [prefix, false],
+    ['01.2.3', false],
+    ['1.2.3-rc.01', false],
+    ['1.2.3-rc_1', false],
+    ['1.2.3+build', false],
+  ] as const) {
+    expect(semver.test(version), version).toBe(valid);
+    expect(writer.test(version), version).toBe(valid);
+  }
+});
+
+test('documents independent triggers, per-package notes and safe Latest recovery', async () => {
+  const doc = await readText('docs/RELEASING.md');
+  const bootstrap = extractSection(
+    doc,
+    '## 首次发布（bootstrap）',
+    '## 每次发版',
+  );
+  for (const value of ['true', 'false']) {
+    expect(bootstrap).toContain(
+      `gh release create "<tag>" --verify-tag --title "<tag>" --notes-file "<本包说明文件>" --latest=${value}`,
+    );
+  }
+  const release = extractSection(doc, '## 每次发版', '## 发布验证');
+  for (const term of [
+    'publish.yml',
+    'release.yml',
+    'run_attempt',
+    'workspace:^',
+    'make_latest=true',
+    'make_latest=false',
+    'prerelease=true',
+    '不覆盖正文',
+    '不追溯',
+  ]) {
+    expect(release).toContain(term);
+  }
+});
+
+test('documents stable-only npm publishing and passive prerelease sync', async () => {
+  const doc = await readText('docs/RELEASING.md');
+  const policy = extractSection(doc, '## 每次发版', '### 等待 Publish 成功');
+  expect(policy).toContain('当前发布链只支持稳定版');
+  expect(policy).toContain('未配置预发布 dist-tag');
+  expect(policy).toMatch(/Publish 未成功[^。]*不会创建或更新 GitHub Release/);
+  expect(policy).toMatch(/精确预发布版本[^。]*npm[^。]*`Skip` 并成功退出/);
+  expect(policy).toContain('被动同步');
+  const latest = extractSection(
+    doc,
+    '### GitHub Release 的 Latest 约定',
+    '### 写入与人工编辑保护',
+  );
+  expect(latest).toMatch(
+    /npm 已有[^。]*`Skip`[^。]*`prerelease=true`、`make_latest=false`/,
+  );
+});
+
+// Run the actual YAML shell with an empty worktree and a closed PATH. The only
+// gh/npm on it is a response tape; assert the complete argv, including order.
+type Call = { argv: string[]; stdout: string; exit?: number };
+
+async function runStep(
+  cli: 'gh' | 'npm',
+  tape: Call[],
+  env: Record<string, string>,
+) {
+  const github = cli === 'gh';
+  const job = github ? 'release' : 'publish';
+  const { steps } = (await readWorkflow(job)).job(job);
+  const script = steps.find(
+    (step) =>
+      step.name ===
+      (github ? 'Create GitHub Release' : 'Publish package to npm'),
+  )?.run;
+  if (typeof script !== 'string') throw new Error(`Missing ${cli} script`);
+  const base = resolve(tmpdir());
+  const temp = mkdtempSync(
+    join(base.includes(':') ? '/tmp' : base, `release-${cli}-`),
+  );
+  try {
+    const bin = join(temp, 'bin');
+    mkdirSync(bin);
+    for (const name of ['bash', 'node', 'jq', 'cat', 'mktemp', 'rm']) {
+      const path = Bun.which(name);
+      if (!path) throw new Error(`release fixture requires ${name}`);
+      symlinkSync(path, join(bin, name));
+    }
+    writeFileSync(join(temp, 'calls'), '');
+    writeFileSync(join(temp, 'notes'), '');
+    for (const [n, call] of tape.entries()) {
+      writeFileSync(join(temp, `${n}.out`), call.stdout);
+      writeFileSync(join(temp, `${n}.exit`), String(call.exit ?? 0));
+    }
+    writeFileSync(
+      join(bin, cli),
+      `#!/bin/sh
+set -eu
+n=0
+while read -r line; do n=$((n + 1)); done < calls
+jq -cn --args '$ARGS.positional' -- "$@" >> calls
+if [ "$1 $2" = 'release create' ]; then cat "$5" > notes; fi
+cat "$n.out"
+exit "$(cat "$n.exit")"
+`,
+      { mode: 0o755 },
+    );
+    const result = Bun.spawnSync({
+      cmd: [join(bin, 'bash'), '-c', script],
+      cwd: temp,
+      env: { PATH: bin, TMPDIR: temp, ...env },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const stderr = result.stderr.toString();
+    const calls = readFileSync(join(temp, 'calls'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line): unknown => JSON.parse(line));
+    expect(calls, stderr).toEqual(tape.map((call) => call.argv));
+    return {
+      exit: result.exitCode,
+      stdout: result.stdout.toString(),
+      stderr,
+      notes: readFileSync(join(temp, 'notes'), 'utf8'),
+    };
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 const coreTag = '@fokink/mud-core@0.2.0';
+const sha = 'a'.repeat(40);
+const rootApi = 'repos/{owner}/{repo}';
+const response = (value: unknown, headers: string[] = []) =>
+  [
+    'HTTP/2 200 OK',
+    'Content-Type: application/json',
+    ...headers,
+    '',
+    `${JSON.stringify(value)}\n`,
+  ].join('\r\n');
 
-for (const [index, { name, makeLatest }] of canonicalLatest.entries()) {
-  const tag = `${name}@0.2.0`;
-  test(`synchronizes existing and creates missing releases in an offline fixture: ${name}`, async () => {
-    const id = 42 + index;
-    const existing = await runReleaseInIsolation(tag, {
-      response: `HTTP/2 200 OK\r\nContent-Type: application/json\r\n\r\n{"id":${id}}\n`,
-    });
-    expect(existing.exitCode, existing.stderr).toBe(0);
-    expect(existing.ghCalls).toEqual([
-      getReleaseCall(tag),
-      patchReleaseCall(id, makeLatest),
-    ]);
+const api = (path: string) => ['api', '--include', `${rootApi}/${path}`];
 
-    const missing = await runReleaseInIsolation(tag, {
-      response: 'HTTP/2 404 Not Found\n\n{"message":"Not Found"}\n',
-      probeStatus: 1,
-    });
-    expect(missing.exitCode, missing.stderr).toBe(0);
-    expect(missing.ghCalls).toEqual([
-      getReleaseCall(tag),
-      [
+function writerFixture(tag = coreTag) {
+  const target = { ...parseTag(tag), sha };
+  const notes = renderNotes('fokink/mud', target, undefined, [], []);
+  const prerelease = target.version.includes('-');
+  const item = { id: 42, tag_name: tag, draft: false, prerelease, body: notes };
+  const get = {
+    argv: api(`releases/tags/${encodeURIComponent(tag)}`),
+    stdout: response(item),
+  };
+  const missing = {
+    ...get,
+    stdout: 'HTTP/2 404 Not Found\n\n{"message":"Not Found"}\n',
+    exit: 1,
+  };
+  const ref = `refs/tags/${tag}`;
+  const remote = (type = 'commit', object = sha) => ({
+    argv: api(`git/ref/tags/${tag.replaceAll('@', '%40')}`),
+    stdout: response({ ref, object: { type, sha: object } }),
+  });
+  return {
+    notes,
+    item,
+    get,
+    missing,
+    remote,
+    list: (items: unknown[], page = 1, headers?: string[]) => ({
+      argv: api(`releases?per_page=100&page=${page}`),
+      stdout: response(items, headers),
+    }),
+    patch: (latest: boolean) => ({
+      argv: [
+        ...api('releases/42'),
+        '--method',
+        'PATCH',
+        '-f',
+        `make_latest=${latest}`,
+      ],
+      stdout: response(item),
+    }),
+    create: (latest: boolean) => ({
+      argv: [
         'release',
         'create',
         tag,
-        '--generate-notes',
+        '--notes-file',
+        expect.stringMatching(/\/notes\.md$/),
         '--verify-tag',
-        `--latest=${makeLatest}`,
+        '--title',
+        tag,
+        `--latest=${latest}`,
+        ...(prerelease ? ['--prerelease'] : []),
       ],
+      stdout: '',
+    }),
+    run: (tape: Call[], overrides: Record<string, string> = {}) =>
+      runStep('gh', tape, {
+        GH_REPO: 'fokink/mud',
+        GITHUB_REF_NAME: tag,
+        GITHUB_REF: ref,
+        GITHUB_SHA: sha,
+        PACKAGE_NAME: target.name,
+        PREPARED_SHA: sha,
+        BASE_TAG: 'root',
+        NOTES_BASE64: Buffer.from(notes).toString('base64'),
+        ...overrides,
+      }),
+  };
+}
+
+async function expectPublishSkip(tag: string, version: string) {
+  const run = await runStep(
+    'npm',
+    [
+      {
+        argv: ['view', tag, 'version', '--json', '--silent'],
+        stdout: `"${version}"\n`,
+      },
+    ],
+    { GITHUB_REF_NAME: tag },
+  );
+  expect(run.exit, run.stderr).toBe(0);
+  expect(run.stdout).toContain(`Skip ${tag}: already published`);
+}
+
+test('an exact already-published version exits successfully without packing or publishing', async () => {
+  await expectPublishSkip(coreTag, '0.2.0');
+});
+
+test('passively syncs a prerelease without Latest after Publish skips the exact version already on npm', async () => {
+  const tag = `${coreTag}-rc.1`;
+  await expectPublishSkip(tag, '0.2.0-rc.1');
+  const w = writerFixture(tag);
+  const created = await w.run([w.missing, w.remote(), w.create(false)]);
+  expect(created.exit, created.stderr).toBe(0);
+  expect(created.notes).toBe(w.notes);
+  const existing = await w.run([w.get, w.remote(), w.patch(false)]);
+  expect(existing.exit, existing.stderr).toBe(0);
+  expect(existing.stderr).toBe('');
+
+  const mismatch = await w.run([
+    { ...w.get, stdout: response({ ...w.item, prerelease: false }) },
+    w.remote(),
+  ]);
+  expect(mismatch.exit).not.toBe(0);
+  expect(mismatch.stderr).toContain('Invalid Release identity');
+});
+
+for (const name of canonicalNames) {
+  const tag = `${name}@0.2.0`;
+  test(`creates only on 404 and PATCHes only Latest on 200: ${tag}`, async () => {
+    const w = writerFixture(tag);
+    const latest = tag === coreTag;
+    const list = latest
+      ? [
+          w.list([
+            { ...w.item, tag_name: '@fokink/mud-core@1.0.0', draft: true },
+            {
+              ...w.item,
+              id: 43,
+              tag_name: '@fokink/mud-core@1.0.0-rc.1',
+              prerelease: true,
+            },
+            { ...w.item, id: 44, tag_name: '@fokink/mud-connector-ws@9.0.0' },
+          ]),
+        ]
+      : [];
+    const created = await w.run([
+      ...list,
+      w.missing,
+      w.remote(),
+      w.create(latest),
     ]);
+    expect(created.exit, created.stderr).toBe(0);
+    expect(created.notes).toBe(w.notes);
+    const existing = await w.run([...list, w.get, w.remote(), w.patch(latest)]);
+    expect(existing.exit, existing.stderr).toBe(0);
+    expect(existing.stderr).toBe('');
   });
 }
 
-test('preserves non-404 GET failures without updating or creating a release', async () => {
-  const response =
-    'HTTP/2 500 Internal Server Error\n\n{"message":"GET failed"}\n';
-  const error = 'gh fixture GET error\n';
-  const run = await runReleaseInIsolation(coreTag, {
-    response,
-    error,
-    probeStatus: 7,
-  });
-  expect(run).toEqual({
-    exitCode: 7,
-    stdout: response,
-    stderr: error,
-    ghCalls: [getReleaseCall(coreTag)],
-  });
+test('keeps a newer stable core on page two Latest and peels annotated tags before writing', async () => {
+  const w = writerFixture();
+  const older = Array.from({ length: 100 }, (_, id) => ({
+    ...w.item,
+    id: id + 100,
+    tag_name: `@fokink/mud-core@0.1.${id}`,
+  }));
+  const pages = [
+    w.list(older),
+    w.list([{ ...w.item, tag_name: '@fokink/mud-core@0.10.0' }], 2),
+  ];
+  const annotation = 'b'.repeat(40);
+  const peel = {
+    argv: ['api', '--include', `${rootApi}/git/tags/${annotation}`],
+    stdout: response({ sha: annotation, object: { type: 'commit', sha } }),
+  };
+  const update = await w.run([
+    ...pages,
+    w.get,
+    w.remote('tag', annotation),
+    peel,
+    w.patch(false),
+  ]);
+  expect(update.exit, update.stderr).toBe(0);
+  const create = await w.run([
+    ...pages,
+    w.missing,
+    w.remote(),
+    w.create(false),
+  ]);
+  expect(create.exit, create.stderr).toBe(0);
+  const broken = await w.run([w.list(older), w.list([older[0]], 2)]);
+  expect(broken.stderr).toContain('Invalid release in listing');
+  expect(broken.exit).not.toBe(0);
 });
 
-test('propagates PATCH failures without falling back to release creation', async () => {
-  const run = await runReleaseInIsolation(coreTag, {
-    response: 'HTTP/2 200 OK\n\n{"id":99}\n',
-    patchStatus: 9,
-  });
-  expect(run).toEqual({
-    exitCode: 9,
-    stdout: '',
-    stderr: 'gh fixture PATCH error\n',
-    ghCalls: [getReleaseCall(coreTag), patchReleaseCall(99, 'true')],
-  });
+test('follows a short page with a next Link before deciding Latest', async () => {
+  const w = writerFixture();
+  const run = await w.run([
+    w.list([w.item], 1, [
+      'Link: <https://api.github.com/repos/fokink/mud/releases?per_page=100&page=2>; rel="next"',
+    ]),
+    w.list([{ ...w.item, id: 43, tag_name: '@fokink/mud-core@0.3.0' }], 2),
+    w.get,
+    w.remote(),
+    w.patch(false),
+  ]);
+  expect(run.exit, run.stderr).toBe(0);
+  expect(run.stdout).toContain('make_latest=false');
+});
+
+const downstream = writerFixture('@fokink/mud-connector-ws@0.2.0');
+
+test('rejects an invalid annotated tag object SHA before requesting git/tags', async () => {
+  const w = downstream;
+  for (const invalid of [
+    'b'.repeat(39),
+    'b'.repeat(41),
+    'B'.repeat(40),
+    'g'.repeat(64),
+  ]) {
+    const run = await w.run([w.missing, w.remote('tag', invalid)]);
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain('Invalid tag object SHA');
+  }
 });
 
 test.each([
-  ['201 Created', '{"id":42}\n'],
-  ['204 No Content', ''],
-])('rejects HTTP %s even when gh GET succeeds', async (status, body) => {
-  const response = `HTTP/2 ${status}\n\n${body}`;
-  const error = 'gh fixture GET warning\n';
-  const run = await runReleaseInIsolation(coreTag, { response, error });
-  expect(run).toEqual({
-    exitCode: 1,
-    stdout: response,
-    stderr: error,
-    ghCalls: [getReleaseCall(coreTag)],
-  });
+  [401, 1],
+  [403, 1],
+  [500, 7],
+  [201, 0],
+  [204, 0],
+  [404, 0],
+  [200, 1],
+])(
+  'fails closed on unexpected probe HTTP %i / exit %i',
+  async (status, exit) => {
+    const w = downstream;
+    const run = await w.run([
+      { ...w.get, stdout: `HTTP/2 ${status}\n\n{"message":"probe"}`, exit },
+    ]);
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain(`HTTP ${status}, exit ${exit}`);
+  },
+);
+
+test('bad JSON, an ambiguous 404, a moved ref or a bad Release cannot authorize a write', async () => {
+  const w = downstream;
+  for (const tape of [
+    [{ ...w.get, stdout: 'HTTP/2 200 OK\n\n{' }],
+    [{ ...w.missing, stdout: 'HTTP/2 404 Not Found\n\n{}' }],
+    [w.missing, w.remote('commit', 'b'.repeat(40))],
+    ...[
+      { draft: true },
+      { tag_name: coreTag },
+      { id: 0 },
+      { prerelease: true },
+      { body: 42 },
+    ].map((fields) => [
+      { ...w.get, stdout: response({ ...w.item, ...fields }) },
+      w.remote(),
+    ]),
+  ])
+    expect((await w.run(tape)).exit).not.toBe(0);
 });
 
-test.each([
-  '@fokink/mud-test-support@0.2.0',
-  '@fokink/mud-core-extra@0.2.0',
-  '@fokink/mud-core',
-])('rejects tag %s before calling gh', async (tag) => {
-  const run = await runReleaseInIsolation(tag, { response: '' });
-  expect(run).toEqual({
-    exitCode: 1,
-    stdout: '',
-    stderr: `Tag ${tag} does not name a public package\n`,
-    ghCalls: [],
-  });
+test('PATCH failures or a different returned Release do not trigger creation', async () => {
+  const w = downstream;
+  for (const failure of [
+    { stdout: 'HTTP/2 500 Error\n\n{}', exit: 9 },
+    { stdout: 'HTTP/2 204 No Content\n\n' },
+    { stdout: response({ ...w.item, id: 99 }) },
+  ]) {
+    const run = await w.run([
+      w.get,
+      w.remote(),
+      { ...w.patch(false), ...failure },
+    ]);
+    expect(run.exit).not.toBe(0);
+  }
+});
+
+test('a failed create is verified once and never retried or assumed successful', async () => {
+  const w = downstream;
+  for (const body of [w.notes, 'manual']) {
+    const run = await w.run([
+      w.missing,
+      w.remote(),
+      { ...w.create(false), exit: 1 },
+      { ...w.get, stdout: response({ ...w.item, body }) },
+    ]);
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain(
+      body === w.notes ? 'rerun Release' : 'Conflicting GitHub Release',
+    );
+  }
+});
+
+test('manual or unverifiable text is preserved even when Latest needs synchronization', async () => {
+  const w = downstream;
+  for (const body of [
+    null,
+    'manual',
+    `preface\n${w.notes}`,
+    w.notes + w.notes,
+    w.notes.replace('本包', 'edited'),
+  ]) {
+    const stdout = response({ ...w.item, body });
+    const run = await w.run([
+      { ...w.get, stdout },
+      w.remote(),
+      { ...w.patch(false), stdout },
+    ]);
+    expect(run.exit, run.stderr).toBe(0);
+    expect(run.stderr).toContain('preserving existing Release text');
+  }
+});
+
+test('a valid digest pinned to a different commit or baseline prevents even a Latest PATCH', async () => {
+  const w = downstream;
+  for (const body of [
+    w.notes.replace(`sha=${sha}`, `sha=${'b'.repeat(40)}`),
+    w.notes.replace('base=root', 'base=@fokink/mud-connector-ws@0.1.0'),
+  ]) {
+    const run = await w.run([
+      { ...w.get, stdout: response({ ...w.item, body }) },
+      w.remote(),
+    ]);
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain('Pinned base or SHA changed');
+  }
+});
+
+test('enforces the encoded and decoded notes limits independently before any gh call', async () => {
+  const w = writerFixture();
+  // Both byte counts encode to 43692 characters. At the inclusive limits
+  // unmarked text must reach the marker check, not either size error.
+  const atLimit = Buffer.alloc(32768, 'a').toString('base64');
+  const overBytes = Buffer.alloc(32769, 'a').toString('base64');
+  expect(atLimit).toHaveLength(43692);
+  expect(overBytes).toHaveLength(43692);
+  for (const [NOTES_BASE64, error] of [
+    [atLimit, 'Invalid generated notes marker or digest'],
+    [overBytes, 'Invalid notes encoding or size'],
+    [`${overBytes}A`, 'Missing or invalid notes output'],
+  ]) {
+    const run = await w.run([], { NOTES_BASE64 });
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain(error);
+  }
+});
+
+test('rejects invalid or private tags and broken prepare outputs before any gh call', async () => {
+  const w = writerFixture();
+  for (const tag of [
+    '@fokink/mud-test-support@0.2.0',
+    '@fokink/mud-core-extra@0.2.0',
+    '@fokink/mud-core',
+    `${coreTag}+meta`,
+    `${coreTag}-rc.01`,
+  ]) {
+    const run = await w.run([], {
+      GITHUB_REF_NAME: tag,
+      GITHUB_REF: `refs/tags/${tag}`,
+      PACKAGE_NAME: tag.slice(0, tag.lastIndexOf('@')),
+    });
+    expect(run.exit).not.toBe(0);
+  }
+  const invalidOutputs: Record<string, string>[] = [
+    { GITHUB_REF: 'refs/heads/main' },
+    { PREPARED_SHA: 'b'.repeat(40) },
+    { BASE_TAG: '@fokink/mud-storage-postgres@0.1.0' },
+    ...[
+      '',
+      '***',
+      Buffer.from(w.notes.replace('本包', 'edited')).toString('base64'),
+    ].map((NOTES_BASE64) => ({ NOTES_BASE64 })),
+  ];
+  for (const fields of invalidOutputs)
+    expect((await w.run([], fields)).exit).not.toBe(0);
 });
 
 test('rejects workflow mutations that lose, mismatch, or hide a branch', async () => {

@@ -15,6 +15,7 @@
   },
   "include": [
     "packages/**/*.ts",
+    "scripts/**/*.ts",
     "tests/**/*.ts",
     "benchmarks/**/*.ts",
     "examples/**/*.ts"
