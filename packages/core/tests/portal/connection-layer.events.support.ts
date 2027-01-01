@@ -1,10 +1,12 @@
 import type { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 
-export async function flushMicrotasks(): Promise<void> {
+export function flushMicrotasks(): Promise<void> {
+  // Give the writer successive microtask turns without yielding to timers.
+  let turn = Promise.resolve();
   for (let i = 0; i < 20; i += 1) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the writer needs successive microtask turns, not parallel promises
-    await Promise.resolve();
+    turn = turn.then(() => undefined);
   }
+  return turn;
 }
 
 /**

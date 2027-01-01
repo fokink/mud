@@ -1,5 +1,4 @@
-import { SQL } from 'bun';
-import type { TransactionSQL } from 'bun';
+import type { SQL, TransactionSQL } from 'bun';
 
 import { createJsonLogger, read } from '@fokink/mud-core';
 import {
@@ -67,10 +66,8 @@ export function captureLogger(): {
 }
 
 export function pendingCopy(backend: PostgresBackend, table: string) {
-  // The backend intentionally exposes no public SQL handle; this test fixture
-  // must instrument the private driver boundary to hold COPY open.
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture observes the private SQL handle by design
-  const { sql } = backend as unknown as { readonly sql: SQL };
+  // Only the private driver exposes the stream needed to hold COPY open.
+  const sql = backend['sql'];
   const descriptor = Object.getOwnPropertyDescriptor(sql, 'begin');
   if (descriptor === undefined) throw new Error('SQL.begin must be observable');
   const begin = sql.begin.bind(sql);
@@ -152,8 +149,7 @@ export async function waitForCopyState(
     await withDeadline(
       (async () => {
         while (!observer.signal.aborted) {
-          // Polling must stay serial: each probe observes the previous one.
-          // oxlint-disable-next-line eslint/no-await-in-loop -- the next database-state probe follows the prior observation
+          // oxlint-disable-next-line eslint/no-await-in-loop -- start another transaction only if this probe misses the target state
           const activity = await copyActivity(monitor, table);
           if (
             state === 'closed'
