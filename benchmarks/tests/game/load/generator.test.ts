@@ -9,7 +9,10 @@ interface RequestFrame {
   payload: { name: string; text: string };
 }
 
-/** Exercise the real coordinator, go barrier, generator and result parser. */
+/**
+ * Each scenario owns its loopback port, coordinator and result directory, so
+ * real measurement and drain windows can overlap without sharing state.
+ */
 async function runLoopback(
   env: Record<string, string>,
   handle: (context: {
@@ -156,7 +159,7 @@ function runLoad(
   );
 }
 
-test('warmup holds the window, excludes unparsed events, and invalidates disconnected or empty runs', async () => {
+test.concurrent('warmup holds the window, excludes unparsed events, and invalidates disconnected or empty runs', async () => {
   const [all, one, empty, v1] = await Promise.all([
     runLoad('all'),
     runLoad('one'),
@@ -182,7 +185,7 @@ test('warmup holds the window, excludes unparsed events, and invalidates disconn
   );
 }, 15_000);
 
-test('idle listener closes are visible; a long think is cut off at the window and fixed rooms reconcile across generators', async () => {
+test.concurrent('idle listener closes are visible; a long think is cut off at the window and fixed rooms reconcile across generators', async () => {
   const [listener, say, missing] = await Promise.all([
     runLoad('listener'),
     runLoad('say'),
@@ -254,7 +257,7 @@ function runEpochReplay(duplicate: boolean) {
   );
 }
 
-test.each(['fill', 'duplicate'])(
+test.concurrent.each(['fill', 'duplicate'])(
   'fixed listener reconciles old epochs after a round trip (late %s)',
   async (scenario) => {
     const duplicate = scenario === 'duplicate';
@@ -272,7 +275,7 @@ test.each(['fill', 'duplicate'])(
   15_000,
 );
 
-test('wrong-room arrivals do not cover a missing fixed-room delivery', async () => {
+test.concurrent('wrong-room arrivals do not cover a missing fixed-room delivery', async () => {
   const { code, out } = await runLoopback(
     { LOAD_CLIENTS: '3', LOAD_ROOM_SIZE: '2' },
     ({ request, send, reply }) => {
@@ -287,7 +290,7 @@ test('wrong-room arrivals do not cover a missing fixed-room delivery', async () 
   expect(out).toContain('observed sequence gaps 1');
 }, 15_000);
 
-test.each(['load-9-9', 'load-0-2'])(
+test.concurrent.each(['load-9-9', 'load-0-2'])(
   'exclude non-sender %s even when from matches the token',
   async (from) => {
     const { code, out } = await runLoopback(
@@ -315,7 +318,7 @@ test.each(['load-9-9', 'load-0-2'])(
   15_000,
 );
 
-test('accept senders in other partitions of an uneven global layout', async () => {
+test.concurrent('accept senders in other partitions of an uneven global layout', async () => {
   const { code, out } = await runLoopback(
     { LOAD_CLIENTS: '5', LOAD_SENDERS: '3', LOAD_GENERATORS: '3' },
     ({ request, sockets, send, reply }) => {
@@ -335,7 +338,7 @@ test('accept senders in other partitions of an uneven global layout', async () =
   expect(out).toContain('unparsed 0');
 }, 15_000);
 
-test('every sender must issue a measured command regardless of generator count', async () => {
+test.concurrent('every sender must issue a measured command regardless of generator count', async () => {
   const results = await Promise.all(
     ['1', '2'].map((generators) =>
       runLoopback(
