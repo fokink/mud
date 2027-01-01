@@ -1,5 +1,11 @@
 import { describe, expect, test, vi } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -218,8 +224,8 @@ interface SilentFixture {
   starting?: Promise<PortalRun>;
 }
 
-function silentFixture(): SilentFixture {
-  const dataDirectory = mkdtempSync(join(tmpdir(), 'control-silent-'));
+function silentFixture(parent = tmpdir()): SilentFixture {
+  const dataDirectory = mkdtempSync(join(parent, 'control-silent-'));
   const pidPath = join(dataDirectory, 'pid');
   // Arm the real watchdog before freezing the parent's readiness timer.
   const spawned = waitForFile(
@@ -234,6 +240,7 @@ function silentFixture(): SilentFixture {
 async function runSilentFixture(
   fixture: SilentFixture,
   script: string,
+  data = fixtureData(fixture.dataDirectory),
 ): Promise<void> {
   const { dataDirectory, pidPath, spawned } = fixture;
   const readyMs = 100;
@@ -241,7 +248,7 @@ async function runSilentFixture(
   try {
     vi.useFakeTimers();
     try {
-      fixture.starting = startPortal(fixtureData(dataDirectory), false, {
+      fixture.starting = startPortal(data, false, {
         command: [process.execPath, '-e', script, pidPath],
         readyTimeoutMs: readyMs,
         onSpawn(handle) {
@@ -271,6 +278,51 @@ async function runSilentFixture(
       testFailure,
       fixture.starting,
     );
+  }
+}
+
+function expectSilentStopped(fixture: SilentFixture): FixtureHandle {
+  if (!fixture.handle || !fixture.starting)
+    throw new Error('fixture did not start');
+  expect(Bun.peek.status(fixture.handle.child.exited)).toBe('fulfilled');
+  expect(isProcessAlive(fixture.handle.child.pid)).toBe(false);
+  expect(Bun.peek.status(fixture.starting)).toBe('rejected');
+  expect(vi.isFakeTimers()).toBe(false);
+  return fixture.handle;
+}
+
+function unconfirmedChild(fixture: SilentFixture | undefined) {
+  const child = fixture?.handle?.child;
+  return child && Bun.peek.status(child.exited) !== 'fulfilled'
+    ? child
+    : undefined;
+}
+
+async function checkMissingPid(fixture: SilentFixture, data?: PortalData) {
+  try {
+    const failure = await rejectionOf(
+      runSilentFixture(fixture, 'setInterval(() => {}, 1000)', data),
+    );
+    if (failure instanceof AggregateError) throw failure;
+    expect(failure).toBe(await rejectionOf(fixture.spawned));
+    expect(failure.message).toBe(`fixture pid within ${SILENT_WATCHDOG_MS}ms`);
+    expectSilentStopped(fixture);
+    expect(existsSync(fixture.dataDirectory)).toBe(false);
+  } catch (failure) {
+    // Only rescue a child finishFixture missed. Repeating a cached stop or
+    // removing a retained directory can hide the original cleanup failure.
+    const child = unconfirmedChild(fixture);
+    if (!child) throw failure;
+    try {
+      child.kill('SIGKILL');
+      await withDeadline(child.exited, FORCE_EXIT_TIMEOUT_MS, 'fixture exit');
+      rmSync(fixture.dataDirectory, { recursive: true, force: true });
+    } catch (error) {
+      throw new AggregateError([failure, error], 'fixture rescue failed', {
+        cause: error,
+      });
+    }
+    throw failure;
   }
 }
 
@@ -550,31 +602,54 @@ describe('game-slice control endpoint', () => {
 
   test(
     'stops a silent child that never writes its PID and preserves the wait error',
-    async () => {
-      const fixture = silentFixture();
-      try {
-        const failure = await rejectionOf(
-          runSilentFixture(fixture, 'setInterval(() => {}, 1000)'),
-        );
-        expect(failure).toBe(await rejectionOf(fixture.spawned));
-        expect(failure.message).toBe(
-          `fixture pid within ${SILENT_WATCHDOG_MS}ms`,
-        );
-        if (!fixture.handle || !fixture.starting)
-          throw new Error('fixture did not start');
-        expect(Bun.peek.status(fixture.handle.child.exited)).toBe('fulfilled');
-        expect(isProcessAlive(fixture.handle.child.pid)).toBe(false);
-        expect(Bun.peek.status(fixture.starting)).toBe('rejected');
-        expect(vi.isFakeTimers()).toBe(false);
-        expect(existsSync(fixture.dataDirectory)).toBe(false);
-      } finally {
-        // A regression must not orphan the deliberately silent child.
-        await fixture.handle?.stop();
-        rmSync(fixture.dataDirectory, { recursive: true, force: true });
-      }
-    },
+    () => checkMissingPid(silentFixture()),
     silentTimeout,
   );
+
+  for (const fault of ['directory removal', 'cached stop']) {
+    test.skipIf(fault === 'directory removal' && process.geteuid?.() === 0)(
+      `preserves the PID wait and ${fault} errors after the silent child exits`,
+      async () => {
+        using cleanup = new DisposableStack();
+        const parent = tempDatabase();
+        let fixture: SilentFixture | undefined;
+        cleanup.defer(() => {
+          if (!unconfirmedChild(fixture)) parent.remove();
+        });
+        fixture = silentFixture(parent.directory);
+        const stopError = new Error('fixture stop failed');
+        let data: PortalData | undefined;
+        if (fault === 'directory removal') {
+          chmodSync(parent.directory, 0o500);
+          cleanup.defer(() => chmodSync(parent.directory, 0o700));
+        } else {
+          data = portalData(fixture.dataDirectory, {
+            afterStop() {
+              throw stopError;
+            },
+          });
+        }
+        const failure = await rejectionOf(checkMissingPid(fixture, data));
+        if (!(failure instanceof AggregateError)) throw failure;
+        const handle = expectSilentStopped(fixture);
+        const waitError = await rejectionOf(fixture.spawned);
+        expect(waitError.message).toBe(
+          `fixture pid within ${SILENT_WATCHDOG_MS}ms`,
+        );
+        expect(failure.errors).toHaveLength(2);
+        expect(failure.errors[0]).toBe(waitError);
+        expect(failure.errors[1]).toBe(failure.cause);
+        if (fault === 'directory removal') {
+          expect(failure.cause).toMatchObject({ code: 'EACCES' });
+        } else {
+          expect(failure.cause).toBe(await rejectionOf(handle.stop()));
+          expect(failure.cause).toMatchObject({ cause: stopError });
+        }
+        expect(existsSync(fixture.dataDirectory)).toBe(true);
+      },
+      silentTimeout,
+    );
+  }
 
   test(
     'is off by default',
