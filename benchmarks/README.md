@@ -114,4 +114,6 @@ LOAD_DATA_DIR=benchmarks/.load-data bun run bench:load
 
 自建装配在关闭客户端 / 生成器后向 Portal 发送 SIGTERM，有界等待并检查 Server 退出，必要时 SIGKILL；排空日志后再核对幸存 PID。`server process ready` 只用于清理，当前服务代看获准后的 `server ready` / `replacement server ready`。只有未强制停止、Portal 返回可确认的 0 退出码且无幸存 Server 才删除临时目录，否则（包括 signal 退出或无法确认退出）保留现场并非零退出。切换基准运行失败时也保留现场。
 
+负载基准向生成器发送 SIGTERM 和 SIGKILL 后，若仍无法确认其退出，会报告残留 PID、保留临时结果目录并非零退出。复用外部 Portal 时也适用。
+
 `*_KEEP=1` 保留临时数据；显式指定的数据目录属于用户数据，不删除；复用外部 Portal 不负责其生命周期。停止等待使用[外部停止预算](../docs/INTEGRATION.md#外部停止预算)。

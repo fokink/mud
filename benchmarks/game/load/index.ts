@@ -122,6 +122,7 @@ async function main(): Promise<void> {
   let serverStatsFile: string | undefined;
   let serverStats: ServerStatsRead | undefined;
   const generators: GeneratorHandle[] = [];
+  const keepReasons = config.keep ? ['LOAD_KEEP=1'] : [];
   let summary: string | undefined;
   let primaryFailure: unknown;
   let hasPrimaryFailure = false;
@@ -130,7 +131,8 @@ async function main(): Promise<void> {
     const dirs = prepareDirectories(config);
     unclaimed = portalData(dirs.dataDir ?? dirs.scratchDir, {
       scratchDirectory: dirs.scratchDir,
-      keepReason: () => (config.keep ? 'LOAD_KEEP=1' : undefined),
+      keepReason: () =>
+        keepReasons.length > 0 ? keepReasons.join('; ') : undefined,
       afterStop() {
         if (dirs.userDataDir)
           write(
@@ -223,7 +225,17 @@ async function main(): Promise<void> {
     await captureCleanup(() => {
       resources = sampler?.stop();
     });
-    await captureCleanup(() => stopGenerators(generators));
+    await captureCleanup(async () => {
+      const { leftovers, progressFailures } = await stopGenerators(generators);
+      if (leftovers.length > 0) {
+        const reason = `generator pid(s) ${leftovers.join(', ')} did not exit`;
+        keepReasons.push(reason);
+        cleanupFailures.push(
+          new Error(`load benchmark cleanup failed: ${reason}`),
+        );
+      }
+      cleanupFailures.push(...progressFailures);
+    });
     await captureCleanup(async () => {
       backlog = await finishBacklog?.();
     });

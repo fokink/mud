@@ -3,10 +3,17 @@ import { join } from 'node:path';
 import {
   isProcessAlive,
   isRecord,
-  LineReader,
   withDeadline,
 } from '@fokink/mud-test-support';
 
+import { portalData } from '../../../benchmarks/game/cleanup.ts';
+import {
+  createPortalStop,
+  failStart,
+  portalStopBudgetMs,
+  pumpLines,
+} from '../../../benchmarks/game/support.ts';
+import { parsePortalLine } from '../../../examples/game-slice/src/portal-log.ts';
 import { waitForProcessExits } from './process-exit.ts';
 
 /**
@@ -54,6 +61,7 @@ export function startPortalBudgetMs(
   return (
     readyTimeoutMs +
     SERVER_PID_TIMEOUT_MS +
+    (exitTimeoutMs ?? portalStopBudgetMs()) +
     cleanupPortalBudgetMs(exitTimeoutMs)
   );
 }
@@ -85,28 +93,11 @@ export interface RunningPortal {
   cleanup(failure?: unknown): Promise<void>;
 }
 
-function listeningUrl(line: string): string | undefined {
-  const match = /^portal: listening on (ws:\/\/\S+)$/.exec(line);
-  return match?.[1];
-}
-
-function serverPidFromLine(line: string): number | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(parsed)) {
-    return undefined;
-  }
-  if (parsed.msg !== 'server process ready' && parsed.msg !== 'server ready') {
-    return undefined;
-  }
-  const pid = parsed.pid;
-  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0
-    ? pid
-    : undefined;
+interface CleanupOptions {
+  readonly failure?: unknown;
+  /** Explicitly preserve a scene even after every process has exited cleanly. */
+  readonly keepReason?: () => string | undefined;
+  readonly remove?: () => void;
 }
 
 async function waitForExit(
@@ -132,19 +123,19 @@ export async function cleanupPortal(
   child: Pick<Bun.Subprocess, 'exited' | 'kill'>,
   serverPids: readonly number[],
   dataDirectory: string,
-  options: {
+  options: CleanupOptions & {
     exitTimeoutMs?: number;
     stop?: () => Promise<number>;
     pumps?: readonly Promise<unknown>[];
-    failure?: unknown;
-    remove?: () => void;
   } = {},
 ): Promise<void> {
   const problems: unknown[] = [];
   const waits = exitWaitsMs(options.exitTimeoutMs);
+  let portalExitConfirmed = false;
   if (options.stop !== undefined) {
     try {
       const code = await options.stop();
+      portalExitConfirmed = true;
       if (code !== 0) {
         problems.push(new Error(`Portal did not exit normally: ${code}`));
       }
@@ -153,7 +144,7 @@ export async function cleanupPortal(
     }
   }
   try {
-    child.kill('SIGKILL');
+    if (!portalExitConfirmed) child.kill('SIGKILL');
     if ((await waitForExit(child, waits.forced)) === undefined) {
       problems.push(new Error('Portal exit unconfirmed'));
     }
@@ -201,11 +192,11 @@ export async function cleanupPortal(
 function finishCleanup(
   dataDirectory: string,
   problems: unknown[],
-  options: { failure?: unknown; remove?: () => void },
+  options: CleanupOptions,
 ): void {
   if (problems.length === 0) {
     try {
-      options.remove?.();
+      if (options.keepReason?.() === undefined) options.remove?.();
     } catch (error) {
       problems.push(error);
     }
@@ -229,8 +220,10 @@ export async function startPortal(
     readyTimeoutMs?: number;
     /** Observe consumed stdout, not just writes queued by the child. */
     onStartupLine?: (line: string) => void;
-    /** Required so keeping the data is an explicit no-op, not an omission. */
+    /** Keep the caller's disposer on every path, including a failed startup. */
     remove: () => void;
+    /** Preserve data even when all processes exited cleanly. */
+    keepReason?: () => string | undefined;
   },
 ): Promise<RunningPortal> {
   let child: RunningPortal['process'];
@@ -248,7 +241,7 @@ export async function startPortal(
     });
   } catch (failure) {
     // No process was created, so there are no exits to confirm.
-    finishCleanup(dataDirectory, [], { failure, remove: options.remove });
+    finishCleanup(dataDirectory, [], { ...options, failure });
     throw failure;
   }
 
@@ -256,76 +249,57 @@ export async function startPortal(
   const serverPids: number[] = [];
   const serverReady = Promise.withResolvers<void>();
   const stderrLines: string[] = [];
-  const stdoutReader = new LineReader(child.stdout);
-  const stderrReader = new LineReader(child.stderr);
-  const stderrPump = (async () => {
-    let line = await stderrReader.nextLine();
-    while (line !== undefined) {
-      stderrLines.push(line);
-      line = await stderrReader.nextLine();
+  const stderrPump = pumpLines(child.stderr, (line) => stderrLines.push(line));
+  const listening = Promise.withResolvers<string>();
+  let listeningSeen = false;
+  // One reader owns stdout through shutdown: a timeout must not abandon a
+  // pending read that could consume the final Server PID during SIGTERM.
+  const stdoutPump = pumpLines(child.stdout, (line) => {
+    lines.push(line);
+    const parsed = parsePortalLine(line);
+    if (parsed?.kind === 'server-pid') {
+      if (!serverPids.includes(parsed.pid)) serverPids.push(parsed.pid);
+      serverReady.resolve();
     }
-  })().catch(() => undefined);
-
-  let url: string | undefined;
-  let stdoutPump: Promise<void> | undefined;
-  const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
-  const readyDeadline = Date.now() + readyTimeoutMs;
-  try {
-    while (url === undefined) {
-      const remainingMs = readyDeadline - Date.now();
-      if (remainingMs <= 0) {
-        throw new Error(`portal listening line within ${readyTimeoutMs}ms`);
-      }
-      const line = await withDeadline(
-        stdoutReader.nextLine(),
-        remainingMs,
-        'portal listening line',
-      );
-      if (line === undefined) {
-        throw new Error(
-          `portal stdout closed before the listening line; stderr: ${stderrTail(stderrLines)}`,
-        );
-      }
-      lines.push(line);
+    if (!listeningSeen) {
       options.onStartupLine?.(line);
-      const pid = serverPidFromLine(line);
-      if (pid !== undefined) {
-        serverPids.push(pid);
-        serverReady.resolve();
+      if (parsed?.kind === 'listening') {
+        listeningSeen = true;
+        listening.resolve(parsed.url);
       }
-      url = listeningUrl(line);
     }
-
-    stdoutPump = (async () => {
-      let line = await stdoutReader.nextLine();
-      while (line !== undefined) {
-        lines.push(line);
-        const pid = serverPidFromLine(line);
-        if (pid !== undefined) {
-          serverPids.push(pid);
-          serverReady.resolve();
-        }
-        line = await stdoutReader.nextLine();
-      }
-    })().catch(() => undefined);
-
-    // The Server logs its pid just after sending `ready`; the listening line
-    // can win the race by a scheduling hop. Waiting for that stdout event means
-    // cleanup always knows which pid to verify, even if the test body fails
-    // immediately.
+  });
+  const failed = Promise.withResolvers<never>();
+  void stdoutPump.then(() => {
+    const missing = listeningSeen ? 'a Server PID' : 'the listening line';
+    return failed.reject(
+      new Error(
+        `portal stdout closed before ${missing}; stderr: ${stderrTail(stderrLines)}`,
+      ),
+    );
+  }, failed.reject);
+  void stderrPump.catch(failed.reject);
+  const pumps = [stdoutPump, stderrPump];
+  let url: string;
+  try {
+    url = await withDeadline(
+      Promise.race([listening.promise, failed.promise]),
+      options.readyTimeoutMs ?? READY_TIMEOUT_MS,
+      'portal listening line',
+    );
+    // The listening line may precede the Server's own ready line.
     await withDeadline(
-      serverReady.promise,
+      Promise.race([serverReady.promise, failed.promise]),
       SERVER_PID_TIMEOUT_MS,
       'server process ready line',
     );
   } catch (error) {
-    await cleanupPortal(child, serverPids, dataDirectory, {
+    const data = portalData(dataDirectory, options);
+    const stop = createPortalStop(child, serverPids, stdoutPump, data, {
       exitTimeoutMs: options.exitTimeoutMs,
-      pumps: [stdoutPump ?? Promise.resolve(), stderrPump],
-      failure: error,
-      remove: options.remove,
+      stderrPump,
     });
-    throw error;
+    return failStart(error, data, stop);
   }
 
   let stopped: Promise<number> | undefined;
@@ -354,7 +328,7 @@ export async function startPortal(
         throw cause;
       }
       await withDeadline(
-        Promise.allSettled([stdoutPump, stderrPump]),
+        Promise.allSettled(pumps),
         PUMP_DRAIN_TIMEOUT_MS,
         'Portal output pumps after stop',
       );
@@ -374,8 +348,9 @@ export async function startPortal(
     cleaned ??= cleanupPortal(child, serverPids, dataDirectory, {
       exitTimeoutMs: options.exitTimeoutMs,
       stop,
-      pumps: [stdoutPump ?? Promise.resolve(), stderrPump],
+      pumps,
       failure,
+      keepReason: options.keepReason,
       remove: options.remove,
     });
     return cleaned;

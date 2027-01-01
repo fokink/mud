@@ -35,9 +35,9 @@ describe('game slice Portal budgets', () => {
     // SIGKILL exit 5s, Server exits 5s, output pumps 2s.
     expect(cleanupPortalBudgetMs()).toBe(12_000);
     expect(cleanupPortalBudgetMs(20)).toBe(2040);
-    // Listening line 20s, Server pid 5s, then the forced cleanup on failure.
-    expect(startPortalBudgetMs()).toBe(37_000);
-    expect(startPortalBudgetMs(100)).toBe(27_200);
+    // Readiness and Server pid, then SIGTERM, SIGKILL, drain and Server reap.
+    expect(startPortalBudgetMs()).toBe(20_000 + 5000 + 35_250 + 12_000);
+    expect(startPortalBudgetMs(100)).toBe(27_300);
   });
 });
 
@@ -83,14 +83,21 @@ describe('game slice Portal lifecycle checks', () => {
     }
   });
 
-  test(
-    'startup failure removes data only after cleanup confirms exit',
-    async () => {
+  test.each([
+    { script: 'process.exit(0)', reason: undefined },
+    { script: 'process.exit(7)', reason: 'Portal exit 7' },
+    {
+      script: "process.kill(process.pid, 'SIGTERM')",
+      reason: 'Portal exit 143',
+    },
+  ])(
+    'startup EOF after $script reports the disposition and only removes on a clean exit',
+    async ({ script, reason }) => {
       const database = tempDatabase({ prefix: 'mud-game-slice-startup-' });
       try {
         const error = await rejectionOf(
           startPortal(database.directory, {
-            command: [process.execPath, '-e', 'process.exit(7)'],
+            command: [process.execPath, '-e', script],
             exitTimeoutMs: STARTUP_EXIT_TIMEOUT_MS,
             remove: () => database.remove(),
           }),
@@ -98,7 +105,12 @@ describe('game slice Portal lifecycle checks', () => {
         expect(error.message).toContain(
           'portal stdout closed before the listening line',
         );
-        expect(existsSync(database.directory)).toBe(false);
+        expect(error.message).toContain(
+          reason === undefined
+            ? `removed data dir ${database.directory}`
+            : `kept data dir ${database.directory} (${reason})`,
+        );
+        expect(existsSync(database.directory)).toBe(reason !== undefined);
       } finally {
         database.remove();
       }
@@ -109,12 +121,120 @@ describe('game slice Portal lifecycle checks', () => {
     }),
   );
 
-  test(
-    'startup keeps one ready deadline while the child prints non-listening lines',
-    async () => {
+  test.each(['clean', 'keep', 'forced'])(
+    'startup EOF stops a live Portal before deciding whether to keep data (%s)',
+    async (mode) => {
+      const database = tempDatabase({ prefix: 'mud-game-slice-startup-stop-' });
+      let pid = 0;
+      const aliveAtDecision: boolean[] = [];
+      try {
+        const error = await rejectionOf(
+          startPortal(database.directory, {
+            // Closing stdout only once the signal handler is installed makes
+            // startup fail without racing the child against a short deadline.
+            command: [
+              process.execPath,
+              '-e',
+              `import { closeSync, writeSync } from 'node:fs';
+               process.on('SIGTERM', () => {
+                 if (process.argv[1] !== 'forced') process.exit(0);
+               });
+               writeSync(1, process.pid + '\\n');
+               closeSync(1);
+               setInterval(() => {}, 1000);`,
+              mode,
+            ],
+            onStartupLine: (line) => {
+              pid = Number(line);
+            },
+            exitTimeoutMs: STARTUP_EXIT_TIMEOUT_MS,
+            remove: () => database.remove(),
+            keepReason() {
+              aliveAtDecision.push(isProcessAlive(pid));
+              return mode === 'keep' ? 'fault injection' : undefined;
+            },
+          }),
+        );
+        expect(pid).toBeGreaterThan(0);
+        expect(aliveAtDecision).toEqual([false]);
+        expect(isProcessAlive(pid)).toBe(false);
+        expect(error.message).toContain(
+          'portal stdout closed before the listening line',
+        );
+        expect(error.message).toContain(
+          `${mode === 'clean' ? 'removed' : 'kept'} data dir ${database.directory}`,
+        );
+        if (mode === 'keep')
+          expect(error.message).toContain('(fault injection)');
+        if (mode === 'forced') expect(error.message).toContain('forced stop');
+        expect(existsSync(database.directory)).toBe(mode !== 'clean');
+      } finally {
+        if (pid > 0 && isProcessAlive(pid)) {
+          process.kill(pid, 'SIGKILL');
+          await waitForProcessExits(
+            [pid],
+            FIXTURE_EXIT_TIMEOUT_MS,
+            'startup Portal',
+          );
+        }
+        database.remove();
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [startPortalBudgetMs(STARTUP_EXIT_TIMEOUT_MS)],
+      cleanupMs: FIXTURE_EXIT_TIMEOUT_MS,
+    }),
+  );
+
+  test.each(['remove', 'keepReason'])(
+    'startup failure and a failing %s report both causes and the retained directory',
+    async (operation) => {
       const database = tempDatabase({
-        prefix: 'mud-game-slice-noisy-startup-',
+        prefix: 'mud-game-slice-startup-cleanup-',
       });
+      const cleanupFailure = new Error(`${operation} failed`);
+      const fail = (): never => {
+        throw cleanupFailure;
+      };
+      try {
+        const error = await rejectionOf(
+          startPortal(database.directory, {
+            command: [process.execPath, '-e', 'process.exit(0)'],
+            exitTimeoutMs: STARTUP_EXIT_TIMEOUT_MS,
+            remove: operation === 'remove' ? fail : () => database.remove(),
+            keepReason: operation === 'keepReason' ? fail : undefined,
+          }),
+        );
+        if (!(error instanceof AggregateError)) throw error;
+        expect(error.errors).toHaveLength(2);
+        expect(error.errors[0].message).toContain(
+          'portal stdout closed before the listening line',
+        );
+        expect(error.errors[1].cause).toBe(cleanupFailure);
+        expect(error.message).toContain(error.errors[0].message);
+        expect(error.message).toContain(cleanupFailure.message);
+        expect(error.message).toContain(`kept data dir ${database.directory}`);
+        expect(existsSync(database.directory)).toBe(true);
+      } finally {
+        database.remove();
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [startPortalBudgetMs(STARTUP_EXIT_TIMEOUT_MS)],
+      cleanupMs: 0,
+    }),
+  );
+
+  test.each(['clean', 'orphan'])(
+    'startup keeps one ready deadline and drains final PID lines on SIGTERM (%s)',
+    async (mode) => {
+      const database = tempDatabase({
+        prefix: 'mud-noisy-startup-',
+      });
+      const orphan =
+        mode === 'orphan'
+          ? Bun.spawn([process.execPath, '-e', 'setInterval(() => {}, 1000)'])
+          : undefined;
       try {
         const secondLine = Promise.withResolvers<void>();
         const printed = withDeadline(
@@ -132,10 +252,17 @@ describe('game slice Portal lifecycle checks', () => {
                 process.execPath,
                 '-e',
                 `
+                process.on('SIGTERM', () => {
+                  if (process.argv[1]) console.log(JSON.stringify({
+                    msg: 'replacement server ready', pid: Number(process.argv[1]),
+                  }));
+                  process.exit(0);
+                });
                 console.log('starting but not ready');
                 console.log('still starting');
                 setTimeout(() => process.exit(0), 1500);
               `,
+                orphan?.pid.toString() ?? '',
               ],
               onStartupLine(line) {
                 if (line === 'starting but not ready')
@@ -153,11 +280,30 @@ describe('game slice Portal lifecycle checks', () => {
         } finally {
           vi.useRealTimers();
         }
-        expect((await failure).message).toBe(
-          `portal listening line within ${NOISY_READY_TIMEOUT_MS - lineDelayMs}ms`,
+        const error = await failure;
+        expect(error.cause).toEqual(
+          new Error(`portal listening line within ${NOISY_READY_TIMEOUT_MS}ms`),
         );
-        expect(existsSync(database.directory)).toBe(false);
+        if (orphan !== undefined) {
+          expect(isProcessAlive(orphan.pid)).toBe(false);
+          expect(error.message).toContain(
+            `kept data dir ${database.directory} (forced stop`,
+          );
+        } else {
+          expect(error.message).toContain(
+            `removed data dir ${database.directory}`,
+          );
+        }
+        expect(existsSync(database.directory)).toBe(orphan !== undefined);
       } finally {
+        if (orphan !== undefined) {
+          orphan.kill('SIGKILL');
+          await withDeadline(
+            orphan.exited,
+            FIXTURE_EXIT_TIMEOUT_MS,
+            'late Server exit',
+          );
+        }
         database.remove();
       }
     },
@@ -166,14 +312,20 @@ describe('game slice Portal lifecycle checks', () => {
         FIXTURE_EXIT_TIMEOUT_MS,
         startPortalBudgetMs(FIXTURE_EXIT_TIMEOUT_MS, NOISY_READY_TIMEOUT_MS),
       ],
-      cleanupMs: 0,
+      cleanupMs: FIXTURE_EXIT_TIMEOUT_MS,
     }),
   );
 
   test('confirmed exits permit removal and do not swallow a removal error', async () => {
     const failure = new Error('remove failed');
     let removed = 0;
-    const child = { exited: Promise.resolve(0), kill: () => undefined };
+    let forced = false;
+    const child = {
+      exited: Promise.resolve(0),
+      kill: () => {
+        forced = true;
+      },
+    };
     await cleanupPortal(child, [], 'fixture-data', {
       stop: () => Promise.resolve(0),
       remove: () => {
@@ -181,6 +333,7 @@ describe('game slice Portal lifecycle checks', () => {
       },
     });
     expect(removed).toBe(1);
+    expect(forced).toBe(false);
     const error = await rejectionOf(
       cleanupPortal(child, [], 'fixture-data', {
         remove: () => {
