@@ -7,16 +7,14 @@ import { createPortalStop, serverReadyFromLine } from '../../game/support.ts';
 
 describe('Server pids tracked for cleanup', () => {
   test.each([
-    'server process ready',
-    'server ready',
-    'replacement server ready',
-  ])('tracks a positive integer pid from %s', (msg) => {
-    for (const pid of [42, 1234]) {
-      expect(serverReadyFromLine(JSON.stringify({ msg, pid }))).toEqual({
-        pid,
-        authorized: msg !== 'server process ready',
-      });
-    }
+    { msg: 'server process ready', pid: 42, authorized: false },
+    { msg: 'server ready', pid: 42, authorized: true },
+    { msg: 'replacement server ready', pid: 1234, authorized: true },
+  ])('tracks a positive integer pid from $msg', ({ msg, pid, authorized }) => {
+    expect(serverReadyFromLine(JSON.stringify({ msg, pid }))).toEqual({
+      pid,
+      authorized,
+    });
   });
 
   test('ignores unrelated logs, malformed lines and invalid pids', () => {

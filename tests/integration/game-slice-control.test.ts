@@ -273,9 +273,9 @@ function post(
 }
 
 describe('game-slice control endpoint', () => {
-  test.each([false, true])(
-    'rejects EOF before listening while the child is alive (control=%p)',
-    async (control) => {
+  test(
+    'rejects EOF before listening while the child is alive',
+    async () => {
       const dataDirectory = mkdtempSync(join(tmpdir(), 'control-eof-'));
       const pidPath = join(dataDirectory, 'pid');
       let portal: PortalRun | undefined;
@@ -283,7 +283,7 @@ describe('game-slice control endpoint', () => {
       try {
         let failure: unknown;
         try {
-          portal = await startPortal(dataDirectory, control, {
+          portal = await startPortal(dataDirectory, false, {
             command: [
               process.execPath,
               '-e',

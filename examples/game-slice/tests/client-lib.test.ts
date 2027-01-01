@@ -80,35 +80,22 @@ async function withClient(
   }
 }
 
-test.each(['connect', 'nextEvent'] as const)(
-  '%s rejects a timeout above the platform timer limit',
-  async (operation) => {
-    await withClient(async (client) => {
-      expect(() => {
-        const waiting =
-          operation === 'connect'
-            ? GameClient.connect({
-                url: 'ws://game.test/',
-                timeoutMs: 2_147_483_648,
-              })
-            : client.nextEvent(() => true, 2_147_483_648);
-        void waiting.catch(() => undefined);
-        if (operation === 'connect') {
-          ControlledSocket.latest?.finishClose();
-        }
-      }).toThrow(RangeError);
-    });
-  },
-);
-
-test.each([0, -1, NaN, Infinity, -Infinity])(
-  'connect and nextEvent still reject invalid timeout %d',
+test.each([0, -1, NaN, Infinity, -Infinity, 2_147_483_648])(
+  'connect and nextEvent reject invalid timeout %d',
   async (timeoutMs) => {
     await withClient(async (client) => {
-      expect(() =>
-        GameClient.connect({ url: 'ws://game.test/', timeoutMs }),
-      ).toThrow(RangeError);
-      expect(() => client.nextEvent(() => true, timeoutMs)).toThrow(RangeError);
+      // Validation must throw synchronously. Clean up any unexpected promise.
+      expect(() => {
+        const connecting = GameClient.connect({
+          url: 'ws://game.test/',
+          timeoutMs,
+        });
+        void connecting.catch(() => undefined);
+        ControlledSocket.latest?.finishClose();
+      }).toThrow(RangeError);
+      expect(() => {
+        void client.nextEvent(() => true, timeoutMs).catch(() => undefined);
+      }).toThrow(RangeError);
     });
   },
 );

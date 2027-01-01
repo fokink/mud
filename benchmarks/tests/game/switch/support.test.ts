@@ -59,29 +59,6 @@ function withConfigEnv(
 }
 
 describe('switch configuration timer limits', () => {
-  test.each(['SWITCH_INTERVAL_MS', 'REQUEST_TIMEOUT_MS'])(
-    '%s rejects a delay above the platform timer limit',
-    (name) => {
-      withConfigEnv({ [name]: '2147483648' }, () => {
-        expect(() => readSwitchConfig()).toThrow(new RegExp(name));
-      });
-    },
-  );
-
-  test.each(['SWITCH_DURATION_SEC', 'SWITCH_WARMUP_SEC'])(
-    '%s rejects a delay that exceeds the timer limit after conversion',
-    (name) => {
-      withConfigEnv(
-        { SWITCH_DURATION_SEC: '2147483', [name]: '2147484' },
-        () => {
-          expect(() => readSwitchConfig()).toThrow(
-            new RegExp(`${name}.*setTimeout`),
-          );
-        },
-      );
-    },
-  );
-
   test('accepts timer boundaries without applying the timer cap to client counts', () => {
     withConfigEnv(
       {
@@ -109,13 +86,24 @@ describe('switch configuration timer limits', () => {
     'SWITCH_DURATION_SEC',
     'SWITCH_WARMUP_SEC',
   ])(
-    '%s still rejects fractional, negative and non-finite configuration',
+    '%s rejects fractional, negative, non-finite and overflowing delays',
     (name) => {
       for (const raw of ['0.5', '-1', 'NaN', 'Infinity']) {
         withConfigEnv({ [name]: raw }, () => {
-          expect(() => readSwitchConfig()).toThrow(new RegExp(name));
+          expect(() => readSwitchConfig(), raw).toThrow(new RegExp(name));
         });
       }
+      const seconds = name.endsWith('_SEC');
+      withConfigEnv(
+        seconds
+          ? { SWITCH_DURATION_SEC: '2147483', [name]: '2147484' }
+          : { [name]: '2147483648' },
+        () => {
+          expect(() => readSwitchConfig()).toThrow(
+            new RegExp(seconds ? `${name}.*setTimeout` : name),
+          );
+        },
+      );
     },
   );
 

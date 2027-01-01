@@ -249,7 +249,9 @@ describe('SqliteBackend', () => {
     }
   });
 
-  test.each(['read', 'query', 'write', 'execute'] as const)(
+  // read and query share the same SQLite reader; the stale-row test above
+  // exercises query directly with an omitted binding on a warm statement.
+  test.each(['read', 'write', 'execute'] as const)(
     '%s requires exactly the supported bindings even on a warm statement',
     async (operation) => {
       const backend = SqliteBackend.open();
@@ -257,8 +259,8 @@ describe('SqliteBackend', () => {
         await backend.transaction((tx) => tx.execute('CREATE TABLE t (a, b)'));
         const run = (params?: readonly unknown[]) =>
           backend.transaction(async (tx) => {
-            if (operation === 'read' || operation === 'query') {
-              await tx[operation](read('SELECT ?, ?'), params);
+            if (operation === 'read') {
+              await tx.read(read('SELECT ?, ?'), params);
             } else {
               await tx[operation]('INSERT INTO t VALUES (?, ?)', params);
             }
@@ -283,7 +285,7 @@ describe('SqliteBackend', () => {
             tx.read(read('SELECT * FROM t ORDER BY a')),
           ),
         ).toEqual(
-          operation === 'read' || operation === 'query'
+          operation === 'read'
             ? []
             : [
                 { a: 1, b: 'kept' },
