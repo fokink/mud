@@ -252,7 +252,10 @@ export async function startVotePortal(
           'vote Portal exit',
         );
         // A plain exit(137) is not proof of the deliberate SIGKILL.
-        if (cleanup && child.signalCode === cleanup.expectedSignal) return 0;
+        if (cleanup !== undefined) {
+          if (child.signalCode === cleanup.expectedSignal) return 0;
+          throw new Error(`Portal did not exit normally: ${code}`);
+        }
         return code;
       },
     });
