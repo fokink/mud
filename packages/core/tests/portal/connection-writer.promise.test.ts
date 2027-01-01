@@ -562,7 +562,12 @@ describe('connection writer promise status', () => {
         }
         const { ConnectionLayer } = require('../../src/index.ts');
         const { sendStatus } = require('../../src/portal/connection-writer.ts');
-        console.log(typeof ConnectionLayer, sendStatus(Promise.resolve()), sendStatus(rejected), reads);
+        process.stdout.write([
+          typeof ConnectionLayer,
+          sendStatus(Promise.resolve()),
+          sendStatus(rejected),
+          reads,
+        ].join(' '));
       `;
       const result = Bun.spawnSync({
         cmd: [process.execPath, '-e', probe, kind],
@@ -570,7 +575,7 @@ describe('connection writer promise status', () => {
       });
       expect(result.stderr.toString()).toBe('');
       expect(result.exitCode).toBe(0);
-      expect(result.stdout.toString().trim()).toBe(
+      expect(result.stdout.toString()).toBe(
         kind === 'renamed' || kind === 'renamed-then'
           ? 'function fulfilled rejected 0'
           : 'function pending pending 0',
@@ -628,29 +633,37 @@ describe('connection writer promise status', () => {
     }
   });
 
-  test('identity probing uses trusted bind without reading its own accessor', () => {
-    const context = vm.createContext({});
-    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
-    const owner = vm.runInContext('Promise.prototype', context) as object;
-    const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
-    if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
-    const originalBind = Object.getOwnPropertyDescriptor(ctor, 'bind');
-    let reads = 0;
-    Object.defineProperty(ctor, 'bind', {
-      configurable: true,
-      get() {
-        reads += 1;
-        throw new Error('read bind');
-      },
-    });
-    try {
-      expect(sendStatus(send)).toBe('fulfilled');
-      expect(reads).toBe(0);
-    } finally {
-      if (originalBind === undefined) Reflect.deleteProperty(ctor, 'bind');
-      else Object.defineProperty(ctor, 'bind', originalBind);
-    }
-  });
+  test.each(['getter', 'method'] as const)(
+    'identity probing ignores a throwing bind %s on the foreign constructor',
+    (kind) => {
+      const context = vm.createContext({});
+      const send = vm.runInContext(
+        'Promise.resolve()',
+        context,
+      ) as Promise<void>;
+      const owner = vm.runInContext('Promise.prototype', context) as object;
+      const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
+      if (typeof ctor !== 'function')
+        throw new Error('missing foreign Promise');
+      const originalBind = Object.getOwnPropertyDescriptor(ctor, 'bind');
+      let calls = 0;
+      function trap(): never {
+        calls += 1;
+        throw new Error(`unexpected bind ${kind}`);
+      }
+      Object.defineProperty(ctor, 'bind', {
+        configurable: true,
+        ...(kind === 'getter' ? { get: trap } : { value: trap }),
+      });
+      try {
+        expect(sendStatus(send)).toBe('fulfilled');
+        expect(calls).toBe(0);
+      } finally {
+        if (originalBind === undefined) Reflect.deleteProperty(ctor, 'bind');
+        else Object.defineProperty(ctor, 'bind', originalBind);
+      }
+    },
+  );
 
   test('identity probing ignores an inherited prototype getter on the foreign binding', () => {
     const probe = `
@@ -666,12 +679,12 @@ describe('connection writer promise status', () => {
         get() { reads += 1; throw new Error('prototype getter'); },
       });
       const { sendStatus } = require('../../src/portal/connection-writer.ts');
-      console.log(
+      process.stdout.write([
         Object.getPrototypeOf(foreignBound) === foreignFunctionPrototype,
         Object.getPrototypeOf(foreignBound) === localFunctionPrototype,
         sendStatus(send),
         reads,
-      );
+      ].join(' '));
     `;
     const result = Bun.spawnSync({
       cmd: [process.execPath, '-e', probe],
@@ -679,7 +692,7 @@ describe('connection writer promise status', () => {
     });
     expect(result.stderr.toString()).toBe('');
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.toString().trim()).toBe('true false fulfilled 0');
+    expect(result.stdout.toString()).toBe('true false fulfilled 0');
   });
 
   test('rechecks a foreign intrinsic across getter and bound-then replacements', () => {
@@ -875,30 +888,6 @@ describe('connection writer promise status', () => {
       expect(sendStatus(send)).toBe('pending');
     } finally {
       Object.defineProperty(owner, 'constructor', original);
-    }
-  });
-
-  test('does not invoke a throwing constructor bind accessor', () => {
-    const context = vm.createContext({});
-    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
-    const owner = vm.runInContext('Promise.prototype', context) as object;
-    const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
-    if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
-    const originalBind = Object.getOwnPropertyDescriptor(ctor, 'bind');
-    let reads = 0;
-    Object.defineProperty(ctor, 'bind', {
-      configurable: true,
-      get() {
-        reads += 1;
-        throw new Error('unexpected bind access');
-      },
-    });
-    try {
-      expect(sendStatus(send)).toBe('fulfilled');
-      expect(reads).toBe(0);
-    } finally {
-      if (originalBind === undefined) Reflect.deleteProperty(ctor, 'bind');
-      else Object.defineProperty(ctor, 'bind', originalBind);
     }
   });
 });
