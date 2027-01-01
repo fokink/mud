@@ -1,6 +1,6 @@
 import type { Logger } from '../logging/types.ts';
-import type { ResponseEnvelope } from '../shared/codec.ts';
-import { messageOf } from '../shared/validation.ts';
+import type { Envelope, ResponseEnvelope } from '../shared/codec.ts';
+import { isRecord, messageOf } from '../shared/validation.ts';
 import {
   FRAMEWORK_QUEUE_FULL,
   FRAMEWORK_SHUTDOWN,
@@ -108,6 +108,17 @@ export function onConnect(
     // ever looks the connection up, so nothing is silently dropped.
     return Promise.resolve();
   }
+  const id = connection.id;
+  if (typeof id !== 'string' || id.length === 0) {
+    // This is a transport contract failure, not a connection-limit close. Let
+    // the transport handle its failed callback before any IPC request exists.
+    const reason = 'transport connection id must be a non-empty string';
+    host.logger.error(
+      { reason },
+      'connection refused: invalid transport connection id',
+    );
+    return Promise.reject(new TypeError(reason));
+  }
   if (host.connections.size >= host.maxConnections) {
     // Admission is the only point before a request is read, so it is the only
     // place a refusal has no side effect. The client is told to retry rather
@@ -137,7 +148,7 @@ export function onConnect(
     closed,
     backlogClosed: undefined,
   };
-  host.connections.set(connection.id, state);
+  host.connections.set(id, state);
   return Promise.resolve();
 }
 
@@ -199,7 +210,7 @@ export function closeForBacklog(
     },
     'connection closed: server event backlog reached its bound',
   );
-  requestBacklogClose(host, state.connection, state, 'event-backlog');
+  void requestBacklogClose(host, state.connection, state, 'event-backlog');
   return true;
 }
 
@@ -219,25 +230,27 @@ export function closeForBacklog(
  * thrown, because there is no caller to hand it to and the connection is
  * unusable either way.
  */
-function requestBacklogClose(
+async function requestBacklogClose(
   host: AdmissionHost,
   connection: TransportConnection,
   state: ConnectionState | undefined,
   reason: BacklogCloseReason,
-): void {
+): Promise<void> {
   host.backlogCloses.set(connection, reason);
   if (state !== undefined) {
     state.backlogClosed = reason;
     state.closed.abort();
   }
-  void connection.close(reason).catch((error: unknown) => {
+  try {
+    await connection.close(reason);
+  } catch (error) {
     host.logger.warn(
       { connectionId: connection.id, reason: messageOf(error) },
       reason === 'event-backlog'
         ? 'connection could not be closed after an event backlog overflow'
         : 'connection could not be closed after a refusal backlog overflow',
     );
-  });
+  }
 }
 
 export function refuseQueue(
@@ -274,6 +287,23 @@ export function refuseQueue(
   );
 }
 
+/** A replacement codec must meet the same correlation rules even on refusal. */
+export function decodeEnvelope(
+  host: AdmissionHost,
+  payload: string | Uint8Array,
+): Envelope {
+  const value: unknown = host.codec.decode(payload);
+  if (!isRecord(value)) throw new Error('envelope must be an object');
+  const { id, method } = value;
+  if (typeof id !== 'string' || id.length === 0) {
+    throw new Error('envelope "id" must be a non-empty string');
+  }
+  if (typeof method !== 'string' || method.length === 0) {
+    throw new Error('envelope "method" must be a non-empty string');
+  }
+  return { id, method, payload: value.payload };
+}
+
 /** Input arriving after shutdown started gets a stable code. */
 export async function refuseAfterShutdown(
   host: AdmissionHost,
@@ -282,18 +312,18 @@ export async function refuseAfterShutdown(
 ): Promise<void> {
   let id: string | undefined;
   try {
-    id = host.codec.decode(payload).id;
-    // A custom codec may return an empty id. Shutdown has no INVALID_ENVELOPE
-    // path, so treat it like an unreadable frame: answer with an empty id and
-    // omit the field from the log instead of reporting it as a correlation key.
-    if (id.length === 0) {
-      id = undefined;
-    }
+    id = decodeEnvelope(host, payload).id;
   } catch {
     // Unreadable frame during shutdown: still answer, with no correlation.
     id = undefined;
   }
-  logShutdownRefusal(host, connection, id, undefined);
+  logShutdownRefusal(
+    host,
+    connection,
+    id,
+    undefined,
+    'request arrived after shutdown started',
+  );
   await writeRefusal(host, connection, shutdownRefusal(id), undefined);
 }
 
@@ -308,7 +338,13 @@ export async function refuseWithId(
   requestId?: string,
 ): Promise<void> {
   const { connection, writer } = state;
-  logShutdownRefusal(host, connection, id, requestId);
+  logShutdownRefusal(
+    host,
+    connection,
+    id,
+    requestId,
+    'shutdown interrupted the Session barrier wait',
+  );
   await reply(
     host,
     connection,
@@ -328,6 +364,7 @@ function logShutdownRefusal(
   connection: TransportConnection,
   id: string | undefined,
   requestId: string | undefined,
+  reason: string,
 ): void {
   host.logger.warn(
     {
@@ -335,7 +372,7 @@ function logShutdownRefusal(
       ...(requestId === undefined ? {} : { requestId }),
       ...(id === undefined ? {} : { clientRequestId: id }),
       code: FRAMEWORK_SHUTDOWN,
-      reason: 'request arrived after shutdown started',
+      reason,
     },
     'request refused',
   );
@@ -381,18 +418,23 @@ async function writeRefusal(
     return;
   }
   writes.inFlight += 1;
-  const unfinished = await reply(host, connection, response, logger);
-  if (unfinished === undefined) {
-    writes.inFlight -= 1;
-    return;
-  }
-  // The caller is done, not the transport. Even a close request or disconnect
-  // report does not guarantee that this send cannot still write. Retain only
-  // the counter until either raw outcome, without holding up shutdown.
+  let released = false;
+  // Raw settlement is the admission event. The reply's diagnostic wait may
+  // need another promise turn (or the timeout), but it must not hold a slot.
   const release = (): void => {
+    if (released) return;
+    released = true;
     writes.inFlight -= 1;
   };
-  void unfinished.pending.then(release, release);
+  const sending = reply(host, connection, response, logger, undefined, release);
+  const unfinished = sending === undefined ? undefined : await sending;
+  // The caller is done, not the transport. Even a close request or disconnect
+  // report does not guarantee that this send cannot still write. The direct
+  // reply already registered `release` on the raw send, so retain the counter
+  // until that outcome without holding up shutdown.
+  if (unfinished === undefined) {
+    release();
+  }
 }
 
 /**
@@ -438,7 +480,7 @@ function refuseOverBound(
     'connection closed: refusal backlog reached its bound',
   );
   const state = host.connections.get(connection.id);
-  requestBacklogClose(
+  void requestBacklogClose(
     host,
     connection,
     state?.connection === connection ? state : undefined,

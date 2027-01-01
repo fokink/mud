@@ -199,7 +199,104 @@ describe('ConnectionLayer request', () => {
     await layer.stop();
   });
 
-  // One case per `return false` branch of `isExecutorOutcome` that the tests
+  test('a throwing result getter fails before binding and leaves the writer usable', async () => {
+    const { transport, layer, logs } = executorHarness(
+      async ({ method, sessionId }) => {
+        if (method === 'identity')
+          return { ok: true, result: sessionId ?? null };
+        return {
+          ok: true,
+          sessionChange: { type: 'bind', sessionId: 's1' },
+          get result(): never {
+            throw new Error('unreadable result');
+          },
+        };
+      },
+    );
+    await layer.start();
+    transport.connect('c1');
+    try {
+      await transport.receive('c1', '{"id":"1","method":"bind"}');
+      await transport.receive('c1', '{"id":"2","method":"identity"}');
+      expect(transport.sentTo('c1').map(parseFrame)).toMatchObject([
+        { id: '1', ok: false, error: { code: 'INTERNAL_ERROR' } },
+        { id: '2', ok: true, result: null },
+      ]);
+      expect(
+        logs().filter((line) => line.code === 'INTERNAL_ERROR'),
+      ).toMatchObject([{ clientRequestId: '1', level: 'error' }]);
+    } finally {
+      await layer.stop();
+    }
+  });
+
+  test('delivers the validated event payload without a second getter read', async () => {
+    let reads = 0;
+    const { transport, layer } = executorHarness(async () => ({
+      ok: true,
+      result: 'bound',
+      sessionChange: { type: 'bind', sessionId: 's1' },
+      events: [
+        {
+          targets: [{ kind: 'session', sessionId: 's1' }],
+          event: 'note',
+          get payload() {
+            if (++reads > 1) throw new Error('payload read twice');
+            return 'first';
+          },
+        },
+      ],
+    }));
+    await layer.start();
+    transport.connect('c1');
+    try {
+      await transport.receive('c1', '{"id":"1","method":"bind"}');
+      await nextTurn();
+      expect(transport.sentTo('c1').map(parseFrame)).toMatchObject([
+        { id: '1', ok: true, result: 'bound' },
+        { kind: 'event', event: 'note', payload: 'first' },
+      ]);
+      expect(reads).toBe(1);
+    } finally {
+      await layer.stop();
+    }
+  });
+
+  test('a failed outcome reads only its error branch and snapshots its code once', async () => {
+    let reads = 0;
+    const failure = {
+      ok: false as const,
+      error: {
+        get code() {
+          if (++reads > 1) throw new Error('code read twice');
+          return 'DENIED';
+        },
+        message: 'not allowed',
+      },
+      get events(): never {
+        throw new Error('unexpected events read');
+      },
+      get sessionChange(): never {
+        throw new Error('unexpected change read');
+      },
+    };
+    const { transport, layer } = executorHarness(async () => failure);
+    await layer.start();
+    transport.connect('c1');
+    try {
+      await transport.receive('c1', '{"id":"1","method":"work"}');
+      expect(lastFrame(transport, 'c1')).toEqual({
+        id: '1',
+        ok: false,
+        error: { code: 'DENIED', message: 'not allowed' },
+      });
+      expect(reads).toBe(1);
+    } finally {
+      await layer.stop();
+    }
+  });
+
+  // One case per malformed outcome branch that the tests
   // above do not reach. Every case asserts a reply, because a rejected outcome
   // that produced no frame would be a silent drop.
   //

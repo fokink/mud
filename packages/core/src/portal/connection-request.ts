@@ -6,12 +6,13 @@ import { TRANSPORT_CLOSED, failureLogLevel } from '../shared/wire-codes.ts';
 import type { TransportConnection } from '../transport/types.ts';
 import type { AdmissionHost } from './connection-admission.ts';
 import {
+  decodeEnvelope,
   refuseAfterShutdown,
   refuseQueue,
   refuseWithId,
 } from './connection-admission.ts';
 import type { LayerHost } from './connection-host.ts';
-import { isExecutorOutcome, toFailure } from './connection-outcome-guards.ts';
+import { readExecutorOutcome, toFailure } from './connection-outcome-guards.ts';
 import {
   encodeReply,
   rawLengthOf,
@@ -67,6 +68,7 @@ export function onMessage(
       state,
       async () => {
         seat.release();
+        if (!canStart(host, state)) return;
         await rejectEnvelope(host, state, rawLength, reason);
       },
       // A frame that could not be decoded never became a Request, so it has no
@@ -99,21 +101,12 @@ export function onMessage(
   );
 }
 
-/**
- * The default codec rejects an empty id, but a replacement is outside code and
- * may not. A frame without an id cannot be correlated, so it takes the same
- * rejection path as a frame that failed to decode instead of becoming a request
- * whose log line would carry `clientRequestId: ''`.
- */
-function decodeEnvelope(
-  host: RequestHost,
-  payload: string | Uint8Array,
-): Envelope {
-  const envelope = host.codec.decode(payload);
-  if (envelope.id.length === 0) {
-    throw new Error('envelope "id" must be a non-empty string');
-  }
-  return envelope;
+// Shutdown also aborts the Session wait signal, but still drains accepted input.
+function canStart(host: RequestHost, state: ConnectionState): boolean {
+  return (
+    host.connections.get(state.connection.id) === state &&
+    state.backlogClosed === undefined
+  );
 }
 
 async function startAfterGate(
@@ -222,10 +215,7 @@ async function handle(
   // transport reports the close, so the identity check alone would let a queued
   // request start in that window. The Session gate is not enough either: with
   // no unfinished work for the Session it returns without observing the abort.
-  if (
-    host.connections.get(connection.id) !== state ||
-    state.backlogClosed !== undefined
-  ) {
+  if (!canStart(host, state)) {
     logger.warn(
       {
         method,
@@ -256,13 +246,9 @@ async function handle(
       method,
       payload: requestPayload,
     });
-    // The guard exists because the executor is outside code: an outcome
-    // without `error` would otherwise produce no frame at all, silently
-    // dropping the request. A valid outcome is passed through as is;
-    // the guard only checks the shape and rewrites no field.
-    outcome = isExecutorOutcome(raw)
-      ? raw
-      : toFailure(new Error('executor returned a malformed outcome'));
+    outcome =
+      readExecutorOutcome(raw) ??
+      toFailure(new Error('executor returned a malformed outcome'));
   } catch (error) {
     // The interface forbids throwing, but an executor is outside code. An
     // escaping throw would reject `handle` and leave the client unanswered,

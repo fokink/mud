@@ -293,7 +293,13 @@ export class ConnectionLayer implements TransportHandlers {
     // the executor started, and `transport.stop()` can fail after the status
     // already advanced; both paths must still release the executor, because a
     // SQLite handle is a real resource rather than a state-machine artefact.
-    this.closePromise ??= this.doStop();
+    if (this.closePromise === undefined) {
+      // Publish before doStop synchronously aborts the event signal: an abort
+      // listener can re-enter stop, but admission must close in this stack.
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.closePromise = promise;
+      resolve(this.doStop());
+    }
     return this.closePromise;
   }
 
@@ -331,21 +337,23 @@ export class ConnectionLayer implements TransportHandlers {
     // so the accepted request work can only shrink. Bounded because a handler
     // that never returns would otherwise keep the process alive forever, which
     // is worse than the leak the wait is meant to avoid.
+    // Diagnose the exact promises being drained, even if a disconnect removes
+    // a writer meanwhile. Executor inFlight ends before the reply is sent.
+    const requests = Array.from(this.connections, ([id, state]) => ({
+      id,
+      settled: state.writer.requestsSettled,
+    }));
     const drained = await settleWithin(
-      Promise.all(
-        [...this.connections.values()].map(
-          (state) => state.writer.requestsSettled,
-        ),
-      ),
+      Promise.all(requests.map(({ settled }) => settled)),
       timeoutMs,
     );
     if (drained.status === 'timeout') {
-      const unfinished = [...this.connections.entries()].filter(
-        ([, state]) => state.inFlight.size > 0 || state.queued > 0,
+      const unfinished = requests.filter(
+        ({ settled }) => Bun.peek.status(settled) === 'pending',
       );
       this.logger.error(
         {
-          connectionIds: unfinished.map(([id]) => id),
+          connectionIds: unfinished.map(({ id }) => id),
           count: unfinished.length,
           timeoutMs,
         },

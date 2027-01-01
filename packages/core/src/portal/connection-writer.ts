@@ -1,4 +1,4 @@
-import { isPromise } from 'node:util/types';
+import { isPromise, isProxy } from 'node:util/types';
 
 import type { Logger } from '../logging/types.ts';
 import { WriteBound, type BoundedSendResult } from '../shared/timeout.ts';
@@ -10,6 +10,29 @@ import type {
   QueueEventResult,
   UnfinishedWrite,
 } from './event-write.ts';
+
+// Bun also reports non-promises as fulfilled. Fall back to the normal bound
+// unless `then` is inherited unchanged, including through Promise subclasses.
+export function sendStatus(
+  pending: Promise<void>,
+): 'pending' | 'fulfilled' | 'rejected' {
+  if (!isPromise(pending)) return 'pending';
+  const status = Bun.peek.status(pending);
+  if (status === 'pending') return status;
+  // Don't read a custom `then` getter before the bound observes the send.
+  let current: object | null = pending;
+  while (current !== Promise.prototype) {
+    if (
+      current === null ||
+      isProxy(current) ||
+      Object.hasOwn(current, 'then')
+    ) {
+      return 'pending';
+    }
+    current = Reflect.getPrototypeOf(current);
+  }
+  return status;
+}
 
 interface RequestWork {
   readonly run: () => Promise<void>;
@@ -138,15 +161,7 @@ export class ConnectionWriter {
       throw new Error('a previous write has not settled');
     }
     const pending = connection.send(frame);
-    // Only an already fulfilled native send has nothing left to race. Bun
-    // reports non-promises as fulfilled too; custom thenables and overridden
-    // `then` methods must still be observed through the normal bound.
-    if (
-      isPromise(pending) &&
-      Bun.peek.status(pending) === 'fulfilled' &&
-      Object.getPrototypeOf(pending) === Promise.prototype &&
-      !Object.hasOwn(pending, 'then')
-    ) {
+    if (sendStatus(pending) === 'fulfilled') {
       return { status: 'settled', value: undefined };
     }
     const written = await this.sendBound.wait(pending, timeoutMs);

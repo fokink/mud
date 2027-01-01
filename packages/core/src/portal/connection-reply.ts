@@ -10,7 +10,7 @@ import {
 import type { TransportConnection } from '../transport/types.ts';
 import type { LayerHost } from './connection-host.ts';
 import type { ConnectionState } from './connection-state.ts';
-import type { ConnectionWriter } from './connection-writer.ts';
+import { sendStatus, type ConnectionWriter } from './connection-writer.ts';
 
 /**
  * The wire format, the sink for failures that must not reach the transport, and
@@ -49,18 +49,61 @@ export function rawLengthOf(payload: string | Uint8Array): number {
  * refusal answered here never went through the request scheduler, so no other
  * line carries it.
  */
-export async function reply(
+export function reply(
   host: ReplyHost,
   connection: TransportConnection,
   response: ResponseEnvelope,
   logger: Logger = host.logger,
   writer?: ConnectionWriter,
-): Promise<UnfinishedRefusal | undefined> {
+  /** Called when a direct send settles, before its diagnostic wait continues. */
+  onSettled?: () => void,
+): Promise<UnfinishedRefusal | undefined> | undefined {
   const { frame } = encodeReply(host, connection, response, logger);
-  if (frame !== undefined) {
+  if (frame === undefined) return undefined;
+  if (writer !== undefined)
     return sendReply(host, connection, frame, logger, writer);
+
+  // A transport may deliver a whole batch in one stack. Don't turn a finished
+  // refusal into an outstanding write just by awaiting an async wrapper.
+  try {
+    const pending = connection.send(frame);
+    const status = sendStatus(pending);
+    if (status === 'fulfilled') return undefined;
+    if (status === 'rejected') {
+      // Observe the failure, but don't charge the diagnostic microtask as a send.
+      void pending.then(undefined, (error: unknown) => {
+        logSendFailure(logger, connection, messageOf(error));
+      });
+      return undefined;
+    }
+    // Admission capacity follows the transport's raw settlement, not the
+    // additional settleWithin/observeReply diagnostic chain. Attach this to
+    // the one original `then` read that also feeds that chain, so a settled
+    // refusal releases its slot before its caller's next continuation runs.
+    const observed =
+      onSettled === undefined
+        ? pending
+        : pending.then(
+            (value) => {
+              onSettled();
+              return value;
+            },
+            (error: unknown) => {
+              onSettled();
+              throw error;
+            },
+          );
+    return observeReply(
+      host,
+      connection,
+      logger,
+      settleWithin(observed, host.sendTimeoutMs),
+      pending,
+    );
+  } catch (error) {
+    logSendFailure(logger, connection, messageOf(error));
+    return undefined;
   }
-  return undefined;
 }
 
 /**
@@ -127,61 +170,63 @@ interface UnfinishedRefusal {
   readonly pending: Promise<void>;
 }
 
-/** The send half of `reply`. */
-export async function sendReply(
+/** The ordered send half of `reply`. */
+export function sendReply(
   host: ReplyHost,
   connection: TransportConnection,
   frame: string | Uint8Array,
-  logger: Logger = host.logger,
-  writer?: ConnectionWriter,
+  logger: Logger,
+  writer: ConnectionWriter,
+): Promise<UnfinishedRefusal | undefined> {
+  return observeReply(
+    host,
+    connection,
+    logger,
+    writer.send(connection, frame, host.sendTimeoutMs),
+  );
+}
+
+async function observeReply(
+  host: ReplyHost,
+  connection: TransportConnection,
+  logger: Logger,
+  result: Promise<BoundedSendResult>,
+  pending?: Promise<void>,
 ): Promise<UnfinishedRefusal | undefined> {
   try {
-    // Both wait shapes consume a rejection, so a late failure cannot escape as
-    // an unhandled rejection; a synchronous throw still reaches the catch below.
-    let pending: Promise<void> | undefined;
-    let written: BoundedSendResult;
-    if (writer === undefined) {
-      pending = connection.send(frame);
-      written = await settleWithin(pending, host.sendTimeoutMs);
-    } else {
-      written = await writer.send(connection, frame, host.sendTimeoutMs);
-    }
+    const written = await result;
     if (written.status === 'timeout') {
-      logger.warn(
-        {
-          connectionId: connection.id,
-          code: TRANSPORT_SEND_FAILED,
-          stage: 'send',
-          reason: `the transport did not settle the write within ${host.sendTimeoutMs}ms`,
-        },
-        'response could not be sent',
+      logSendFailure(
+        logger,
+        connection,
+        `the transport did not settle the write within ${host.sendTimeoutMs}ms`,
       );
       // The writer owns its own fence. For a direct refusal, transfer the
       // outstanding send back to admission so it can retain its charge.
       return pending === undefined ? undefined : { pending };
     } else if (written.status === 'rejected') {
-      logger.warn(
-        {
-          connectionId: connection.id,
-          code: TRANSPORT_SEND_FAILED,
-          stage: 'send',
-          reason: messageOf(written.error),
-        },
-        'response could not be sent',
-      );
+      logSendFailure(logger, connection, messageOf(written.error));
     }
   } catch (error) {
-    logger.warn(
-      {
-        connectionId: connection.id,
-        code: TRANSPORT_SEND_FAILED,
-        stage: 'send',
-        reason: messageOf(error),
-      },
-      'response could not be sent',
-    );
+    logSendFailure(logger, connection, messageOf(error));
   }
   return undefined;
+}
+
+function logSendFailure(
+  logger: Logger,
+  connection: TransportConnection,
+  reason: string,
+): void {
+  logger.warn(
+    {
+      connectionId: connection.id,
+      code: TRANSPORT_SEND_FAILED,
+      stage: 'send',
+      reason,
+    },
+    'response could not be sent',
+  );
 }
 
 /**

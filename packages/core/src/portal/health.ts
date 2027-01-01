@@ -50,7 +50,10 @@ const EXECUTOR_STATES: ReadonlySet<string> = new Set<ExecutorHealthState>([
   'unknown',
 ]);
 
-const UNKNOWN: ExecutorHealth = { state: 'unknown', ready: false };
+const UNKNOWN: ExecutorHealth = Object.freeze({
+  state: 'unknown',
+  ready: false,
+});
 
 /**
  * Reads the executor's self-report without letting outside code break a probe:
@@ -59,8 +62,14 @@ const UNKNOWN: ExecutorHealth = { state: 'unknown', ready: false };
  */
 export function readExecutorHealth(executor: RequestExecutor): ExecutorHealth {
   try {
-    const value: unknown = executor.health();
-    return isExecutorHealth(value) ? value : UNKNOWN;
+    const value = executor.health();
+    if (!isRecord(value)) return UNKNOWN;
+    const { state, ready } = value;
+    // A contradictory report is malformed, not proof of readiness. Copy only
+    // these two fields so later mutations and getters cannot change a probe.
+    if (!EXECUTOR_STATES.has(state) || ready !== (state === 'ready'))
+      return UNKNOWN;
+    return { state, ready };
   } catch {
     return UNKNOWN;
   }
@@ -78,13 +87,4 @@ export function connectionHealthSnapshot(
   const state: ConnectionHealthState =
     status === 'started' ? (ready ? 'ready' : 'degraded') : status;
   return { state, ready, listening, connections, executor, eventBacklog };
-}
-
-function isExecutorHealth(value: unknown): value is ExecutorHealth {
-  return (
-    isRecord(value) &&
-    typeof value.ready === 'boolean' &&
-    typeof value.state === 'string' &&
-    EXECUTOR_STATES.has(value.state)
-  );
 }

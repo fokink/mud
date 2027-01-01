@@ -284,6 +284,73 @@ describe('ConnectionLayer shutdown', () => {
     expect(refusals[0]).not.toHaveProperty('clientRequestId');
   });
 
+  test('a stop re-entered from the stopping signal shares one synchronous drain', async () => {
+    const gate = Promise.withResolvers<void>();
+    let nested: Promise<void> | undefined;
+    const executor = readyExecutor(async () => {
+      await gate.promise;
+      return { ok: true, result: null };
+    });
+    executor.start = async (_, stopping) => {
+      stopping?.addEventListener('abort', () => {
+        nested = layer.stop();
+      });
+    };
+    const { layer, logs, stopCalls } = shutdownLayer(executor, 20);
+    await layer.start();
+    const { connection } = fakeConnection('c1');
+    await layer.onConnect(connection);
+    const running = layer.onMessage(connection, '{"id":"1","method":"work"}');
+    await nextTurn();
+    const stopping = layer.stop();
+    const immediate = nested;
+    vi.advanceTimersByTime(20);
+    try {
+      await Promise.all([stopping, nested]);
+      expect(
+        logs().filter((line) => line.connectionIds !== undefined),
+      ).toHaveLength(1);
+      expect(immediate).toBe(stopping);
+      expect(stopCalls()).toBe(1);
+    } finally {
+      gate.resolve();
+      await running;
+    }
+  });
+
+  test('drain timeout names the writer waiting only for its reply send', async () => {
+    const { layer, logs } = shutdownLayer(
+      readyExecutor(async () => ({ ok: true, result: null })),
+      20,
+    );
+    await layer.start();
+    const { connection } = fakeConnection('sending');
+    const idle = fakeConnection('idle');
+    await layer.onConnect(connection);
+    await layer.onConnect(idle.connection);
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    connection.send = () => {
+      entered.resolve();
+      return gate.promise;
+    };
+    const request = layer.onMessage(connection, '{"id":"1","method":"work"}');
+    await entered.promise;
+    const stopping = layer.stop();
+    vi.advanceTimersByTime(20);
+    try {
+      await stopping;
+      expect(
+        logs().filter((line) => line.connectionIds !== undefined),
+      ).toMatchObject([
+        { connectionIds: ['sending'], count: 1, timeoutMs: 20 },
+      ]);
+    } finally {
+      gate.resolve();
+      await request;
+    }
+  });
+
   test('settles after shutdownTimeoutMs when a handler never returns (2c)', async () => {
     const order: string[] = [];
     const gate = Promise.withResolvers<void>();

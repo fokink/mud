@@ -170,6 +170,9 @@ describe('ConnectionLayer session routing', () => {
       expect(refused).toHaveLength(1);
       expect(refused[0]?.clientRequestId).toBe('4');
       expect(refused[0]?.requestId).toBeTruthy();
+      expect(refused[0]?.reason).toBe(
+        'shutdown interrupted the Session barrier wait',
+      );
     } finally {
       held.release();
       await Promise.all([holding, stopping]);

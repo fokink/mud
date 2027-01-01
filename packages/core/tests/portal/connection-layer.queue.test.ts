@@ -409,6 +409,49 @@ describe('ConnectionLayer bounded input queue', () => {
     await layer.stop();
   });
 
+  test.each(['disconnect', 'backlog', 'shutdown'] as const)(
+    'a queued malformed frame respects the writer fence on %s',
+    async (end) => {
+      const h = sessionHarness({ maxQueuedEvents: 1 });
+      await h.layer.start();
+      const connection = h.transport.connect('c1');
+      const writes: unknown[] = [];
+      const send = connection.send.bind(connection);
+      connection.send = (frame) => {
+        writes.push(parseFrame(frame));
+        return send(frame);
+      };
+      const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+      await h.executing;
+      const bad = h.transport.receive('c1', 'not json');
+      if (end === 'disconnect') {
+        await h.transport.disconnect('c1');
+      } else if (end === 'backlog') {
+        h.transport.deferCloseReport('c1');
+        h.deliver(connectionEvent('e:0'));
+        h.deliver(connectionEvent('e:1'));
+        expect(h.transport.closedWith('c1')).toEqual({
+          reason: 'event-backlog',
+        });
+      } else {
+        void h.layer.stop();
+      }
+      h.controlled.release();
+      await Promise.all([running, bad]);
+      if (end === 'backlog') await h.transport.reportClose('c1');
+      await h.layer.stop();
+      // The already executing request retains its terminal result either way.
+      expect(writes).toMatchObject(
+        end === 'shutdown'
+          ? [
+              { id: 'run', ok: true },
+              { id: '', error: { code: 'INVALID_ENVELOPE' } },
+            ]
+          : [{ id: 'run', ok: true }],
+      );
+    },
+  );
+
   test('a dropped malformed frame releases its seat at shutdown', async () => {
     // Shutdown discards queued work without running it, so the seat is released
     // by the drop hook instead of the work itself. A double release here would
@@ -553,6 +596,43 @@ async function holdRefusals(
 }
 
 describe('ConnectionLayer refusal writes', () => {
+  test('contains a synchronous close failure when refusal sends overflow', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const closes: string[] = [];
+    connection.close = (reason) => {
+      closes.push(reason);
+      throw new Error('close threw');
+    };
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const held: HeldSends[] = [];
+    const replies = [running, queued];
+    try {
+      await holdRefusals(
+        h.transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        replies,
+      );
+      const over = h.transport.receive('c1', '{"id":"over","method":"work"}');
+      expect(closes).toEqual(['refusal-backlog']);
+      await over;
+      expect(refusalCloseFailures(h.logs())).toMatchObject([
+        { level: 'warn', connectionId: 'c1', reason: 'close threw' },
+      ]);
+    } finally {
+      for (const hold of held) hold.release();
+      h.controlled.release();
+      await Promise.all(replies);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang']);
+  });
+
   test('only settled refusal sends free capacity across timeout windows', async () => {
     vi.useFakeTimers();
     const h = sessionHarness({
@@ -602,7 +682,10 @@ describe('ConnectionLayer refusal writes', () => {
       const [success, failure] = pending;
       success.resolve();
       failure.reject(new Error('late failure'));
-      await nextTurn();
+      // The original transport promises settle before the reply diagnostic
+      // chain; both outcomes must release their slots at this boundary.
+      await success.promise;
+      await failure.promise.catch(() => undefined);
       expect(pending.size).toBe(62);
       await wave(3);
       expect(pending.size).toBe(64);
@@ -621,6 +704,161 @@ describe('ConnectionLayer refusal writes', () => {
       vi.useRealTimers();
     }
     expect(h.controlled.finished).toEqual(['hang']);
+  });
+
+  test('a same-stack burst of fulfilled refusal sends keeps the waiting request', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    try {
+      const burst = Array.from({ length: 65 }, (_, i) =>
+        h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
+      );
+      await Promise.all(burst);
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+      expect(h.transport.sentTo('c1')).toHaveLength(65);
+    } finally {
+      h.controlled.release();
+      await Promise.all([running, queued]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
+  });
+
+  test('a fulfilled Promise subclass with inherited then frees refusal capacity immediately', async () => {
+    class SendPromise extends Promise<void> {}
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const frames: Record<string, unknown>[] = [];
+    connection.send = (frame) => {
+      frames.push(parseFrame(frame));
+      return SendPromise.resolve();
+    };
+    try {
+      await Promise.all(
+        Array.from({ length: 65 }, (_, i) =>
+          h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
+        ),
+      );
+      expect(frames).toMatchObject(
+        Array.from({ length: 65 }, (_, i) => ({
+          id: `r${i}`,
+          ok: false,
+          error: { code: 'FRAMEWORK_QUEUE_FULL' },
+        })),
+      );
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+    } finally {
+      h.controlled.release();
+      await Promise.all([running, queued]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
+  });
+
+  test('an inherited then getter still controls when the refusal settles', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const send = connection.send.bind(connection);
+    const gate = Promise.withResolvers<void>();
+    class SendPromise extends Promise<void> {}
+    let reads = 0;
+    // oxlint-disable-next-line unicorn/no-thenable -- this real Promise intentionally overrides then to expose premature reads
+    Reflect.defineProperty(SendPromise.prototype, 'then', {
+      get() {
+        if (++reads > 1) throw new Error('then read twice');
+        return gate.promise.then.bind(gate.promise);
+      },
+    });
+    connection.send = () => SendPromise.resolve();
+    const refusal = h.transport.receive('c1', '{"id":"r","method":"work"}');
+    try {
+      await nextTurn();
+      expect(Bun.peek.status(refusal)).toBe('pending');
+      expect(reads).toBe(1);
+    } finally {
+      gate.resolve();
+      connection.send = send;
+      h.controlled.release();
+      await Promise.all([refusal, running, queued]);
+      await h.layer.stop();
+    }
+  });
+
+  test('raw refusal settlement releases capacity before diagnostic completion', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const send = connection.send.bind(connection);
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const sends: {
+      readonly raw: PromiseWithResolvers<void>;
+      settled: boolean;
+    }[] = [];
+    connection.send = () => {
+      const raw = Promise.withResolvers<void>();
+      const entry = { raw, settled: false };
+      sends.push(entry);
+      void raw.promise.then(
+        () => {
+          entry.settled = true;
+          return undefined;
+        },
+        () => {
+          entry.settled = true;
+          return undefined;
+        },
+      );
+      return raw.promise;
+    };
+    const refusals: Promise<void>[] = [];
+    for (let i = 0; i < MAX_REFUSALS_IN_FLIGHT; i += 1) {
+      refusals.push(
+        h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
+      );
+    }
+    try {
+      await Promise.resolve();
+      expect(sends).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+
+      // Await the transport's original promise, not the reply diagnostic chain.
+      sends[0].raw.resolve();
+      await sends[0].raw.promise;
+      expect(sends.filter(({ settled }) => !settled)).toHaveLength(
+        MAX_REFUSALS_IN_FLIGHT - 1,
+      );
+
+      // The newly available slot must be usable immediately; waiting for the
+      // refusal's diagnostic await would incorrectly close this connection.
+      void h.transport.receive('c1', '{"id":"next","method":"work"}');
+      await nextTurn();
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(sends).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+    } finally {
+      connection.send = send;
+      for (const { raw } of sends) raw.resolve();
+      h.controlled.release();
+      await Promise.allSettled([running, queued, ...refusals]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
   });
 
   test('refusal writes that settle free their place under the bound', async () => {
