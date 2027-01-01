@@ -26,11 +26,22 @@ function snapshotTail(
 }
 
 export class VersionSwitchRecovery extends VersionSwitchPhases {
-  /** Waits for a lost process's exit to finalize its stderr tail before settlement. */
+  /** Settle the switch before resuming delivery to a surviving previous server. */
   protected async completeSwitch(op: SwitchOperation): Promise<void> {
     try {
       await this.awaitLostExit(op);
-      this.finishSwitch(op);
+      const previous = this.settleSwitch(op);
+      if (previous === undefined) return;
+      if (!isPromise(previous.exitPromise)) {
+        // Forwarding promises have no native state to peek at. Leave delivery
+        // paused for one turn so attachServer's queued exit handlers can run,
+        // without waiting for a live server to exit or subscribing again.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      // The diagnostic or the wait can hand control to close or crash recovery.
+      if (this.recoveryInterrupted(previous)) return;
+      this.deps.slot.resumeServing();
+      this.deps.pump();
     } catch (error) {
       // Even an unexpected cleanup failure must settle the caller and release
       // a close waiting on completion, not escape the detached switch task.
@@ -63,11 +74,11 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
   }
 
   /**
-   * Before promotion, keep the previous Server if it can serve or restart its
-   * version. After promotion, even a lost grant uses the new version's recovery
-   * path. An abort from `close()` leaves cleanup to `doClose` instead.
+   * Returns the previous Server only if it is a candidate to resume delivery.
+   * After promotion, even a lost grant uses the new version's recovery path.
+   * An abort from `close()` leaves cleanup to `doClose` instead.
    */
-  private finishSwitch(op: SwitchOperation): void {
+  private settleSwitch(op: SwitchOperation): ServerState | undefined {
     const staged = op.staged;
     let abandoned: ServerState | undefined;
     if (staged !== undefined && !op.promoted) {
@@ -102,7 +113,7 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         op.resolve();
       }
       this.deps.slot.releaseSwitch(op);
-      return;
+      return undefined;
     }
     op.reject(
       this.switchFailure(
@@ -128,7 +139,7 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
       if (abandoned !== undefined && op.activated) {
         this.recordAbandoned(abandoned);
       }
-      return;
+      return undefined;
     }
     const reason = op.failure === undefined ? 'unknown' : messageOf(op.failure);
     if (op.previousGone || op.previousLost) {
@@ -146,43 +157,40 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
           : 'server switch failed after the previous server retired; restarting the previous version',
       );
       this.rollbackToPrevious(pendingExits);
-    } else {
-      this.deps.logger.warn(
-        {
-          reason,
-          phase: op.phase,
-          pid: this.deps.slot.server?.pid,
-        },
-        'server switch failed; the previous server keeps serving',
-      );
-      if (previous === undefined || !this.canResume(previous)) return;
-      try {
-        // A recorded exit can precede settlement while stderr drains.
-        if (previous.lastExit()?.observed === true) return;
-      } catch {
-        // A broken diagnostic alone must not strand a live server.
-      }
-      // The spawn's accessor can close the executor or settle the exit, even
-      // when it throws. Recheck after the last call into user code.
-      if (this.canResume(previous)) {
-        this.deps.slot.resumeServing();
-        this.deps.pump();
-      }
+      return undefined;
     }
+    this.deps.logger.warn(
+      {
+        reason,
+        phase: op.phase,
+        pid: this.deps.slot.server?.pid,
+      },
+      'server switch failed; the previous server keeps serving',
+    );
+    if (previous === undefined || this.recoveryInterrupted(previous)) {
+      return undefined;
+    }
+    try {
+      // A recorded exit can precede settlement while stderr drains.
+      if (previous.lastExit()?.observed === true) return undefined;
+    } catch {
+      // A broken diagnostic alone must not strand a live server.
+    }
+    return previous;
   }
 
-  private canResume(previous: ServerState): boolean {
-    // A settled exit belongs to attachServer's loss handler, even before its
-    // continuation updates `exited`. Bun reports non-promises as fulfilled.
+  private recoveryInterrupted(previous: ServerState): boolean {
+    // A settled native exit belongs to attachServer's loss handler, even
+    // before its continuation updates `exited`.
     const { slot } = this.deps;
     return (
-      slot.status === 'switching' &&
-      slot.switching === undefined &&
-      slot.server === previous &&
-      !previous.closed &&
-      !previous.exited &&
-      (!isPromise(previous.exitPromise) ||
-        Bun.peek.status(previous.exitPromise) === 'pending')
+      slot.status !== 'switching' ||
+      slot.switching !== undefined ||
+      slot.server !== previous ||
+      previous.closed ||
+      previous.exited ||
+      (isPromise(previous.exitPromise) &&
+        Bun.peek.status(previous.exitPromise) !== 'pending')
     );
   }
 

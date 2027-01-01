@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
+import { isPromise } from 'node:util/types';
 import {
   advanceTimersByTime,
+  nextTurn,
   rejectionOf,
   silentLogger,
 } from '@fokink/mud-test-support';
@@ -21,6 +23,28 @@ import {
   successMessage,
 } from '../../support/ipc-executor.ts';
 import { messagesTo } from '../../support/version-switch.ts';
+
+function recoveryHarness(exit: 'native' | 'forwarded', maxReplays?: number) {
+  const h = harness({ readyOnActivate: true, maxReplays });
+  if (exit === 'native') return h;
+  const executor = new IpcExecutor({
+    timeoutMs: 1000,
+    maxReplays,
+    logger: silentLogger(),
+    spawn() {
+      const handle = h.makeServer();
+      handle.exited = new Proxy(handle.exited, {
+        get(target, key): unknown {
+          return key === 'then'
+            ? target.then.bind(target)
+            : Reflect.get(target, key);
+        },
+      });
+      return handle;
+    },
+  });
+  return { ...h, executor };
+}
 
 describe('executor handshake and switch barriers', () => {
   beforeEach(() => vi.useFakeTimers());
@@ -303,14 +327,18 @@ describe('executor handshake and switch barriers', () => {
     await h.executor.close();
   });
 
-  test.each(['zero', 'default'])(
-    'a throwing lastExit cannot mask a settled exit with %s replay budget',
-    async (budget) => {
-      const h = harness({
-        readyOnActivate: true,
-        maxReplays: budget === 'zero' ? 0 : undefined,
-      });
+  test.each([
+    { exit: 'native', budget: 'zero' },
+    { exit: 'native', budget: 'default' },
+    { exit: 'forwarded', budget: 'zero' },
+    { exit: 'forwarded', budget: 'default' },
+  ] as const)(
+    'a throwing lastExit cannot mask a settled $exit exit with $budget replay budget',
+    async ({ exit, budget }) => {
+      const h = recoveryHarness(exit, budget === 'zero' ? 0 : undefined);
       const old = await started(h);
+      expect(old.handle.exited).toBeInstanceOf(Promise);
+      expect(isPromise(old.handle.exited)).toBe(exit === 'native');
       using lastExit = vi.spyOn(old.handle, 'lastExit');
       lastExit.mockImplementationOnce(() => {
         old.crash();
@@ -362,6 +390,46 @@ describe('executor handshake and switch barriers', () => {
         { ok: true, result: 'first' },
         { ok: true, result: 'second' },
       ]);
+      await h.executor.switchTo({
+        spawn: () => h.makeServer({ readyOnActivate: true }),
+      });
+      await h.executor.close();
+    },
+  );
+
+  test.each(['retry', 'close'])(
+    'a pending forwarded exit allows %s after a throwing lastExit',
+    async (action) => {
+      const h = recoveryHarness('forwarded');
+      const old = await started(h);
+      using lastExit = vi.spyOn(old.handle, 'lastExit');
+      lastExit.mockImplementationOnce(() => {
+        throw new Error('exit record unavailable');
+      });
+      const switching = h.executor.switchTo({
+        spawn: () => {
+          throw new Error('factory unavailable');
+        },
+      });
+      const queued = h.executor.execute(request({ requestId: 'queued' }));
+      await rejectionOf(switching);
+      expect(requestIds(old)).toEqual([]);
+      if (action === 'close') {
+        await h.executor.close();
+        await nextTurn();
+        expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+        expect(requestIds(old)).toEqual([]);
+        expect(failureOf(await queued).code).toBe('FRAMEWORK_SHUTDOWN');
+        return;
+      }
+      await nextTurn();
+      expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+      expect(requestIds(old)).toEqual(['queued']);
+      old.send(successMessage('queued', 1, 'still-old'));
+      expect(await queued).toEqual({ ok: true, result: 'still-old' });
+      await h.executor.switchTo({
+        spawn: () => h.makeServer({ readyOnActivate: true }),
+      });
       await h.executor.close();
     },
   );
