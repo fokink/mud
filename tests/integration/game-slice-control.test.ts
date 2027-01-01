@@ -1,5 +1,11 @@
 import { describe, expect, test, vi } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -29,7 +35,6 @@ import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
 import { messageOf } from '../../packages/core/src/shared/validation.ts';
 import { waitForProcessExits } from './support/process-exit.ts';
 import {
-  killPids,
   realProcessTestTimeout,
   waitForFile,
 } from './support/two-process-harness.ts';
@@ -55,11 +60,20 @@ interface PortalRun {
   stop(): Promise<void>;
 }
 
+interface FixtureHandle {
+  readonly child: Pick<Bun.Subprocess, 'pid' | 'exited' | 'kill'>;
+  readonly stop: PortalHandle['stop'];
+}
+
 /** The caller transfers the directory even if readiness never yields a handle. */
 async function startPortal(
   data: PortalData,
   control: boolean | 'health',
-  options: { command?: string[]; readyTimeoutMs?: number } = {},
+  options: {
+    command?: string[];
+    readyTimeoutMs?: number;
+    onSpawn?: (handle: FixtureHandle) => void;
+  } = {},
 ): Promise<PortalRun> {
   const pids = new Set<number>();
   const grantedPids: number[] = [];
@@ -99,6 +113,7 @@ async function startPortal(
       }
     });
     stop = createPortalStop(child, pids, pump, data);
+    options.onSpawn?.({ child, stop });
     void pump.then(
       () =>
         ready.reject(
@@ -168,19 +183,21 @@ function fixtureData(directory: string): PortalData {
 
 async function finishFixture(
   dataDirectory: string,
-  pidPath: string,
-  portal: () => PortalRun | undefined,
+  handle: FixtureHandle | undefined,
   failure: unknown,
   starting?: Promise<unknown>,
 ): Promise<void> {
   try {
-    if (!existsSync(dataDirectory)) return;
-    const pid = Number(readFileSync(pidPath, 'utf8'));
-    if (!Number.isSafeInteger(pid) || pid <= 0)
-      throw new Error('invalid fixture PID');
-    if (isProcessAlive(pid)) {
-      killPids([pid]);
-      await waitForProcessExits([pid], FORCE_EXIT_TIMEOUT_MS, 'fixture exit');
+    // The PID watchdog can fail before the fake readiness timer fires. Stop
+    // via the spawn handle on the real clock; startup shares this same stop.
+    if (handle) {
+      const { exitCode } = await handle.stop();
+      if (exitCode === undefined) handle.child.kill('SIGKILL');
+      await waitForProcessExits(
+        [handle.child.pid],
+        FORCE_EXIT_TIMEOUT_MS,
+        'fixture exit',
+      );
     }
     if (starting !== undefined) {
       await withDeadline(
@@ -189,10 +206,6 @@ async function finishFixture(
         'fixture startup settled',
       );
     }
-    await portal()?.stop();
-    if (isProcessAlive(pid)) {
-      throw new Error('fixture exit unconfirmed');
-    }
     rmSync(dataDirectory, { recursive: true, force: true });
   } catch (error) {
     throw new AggregateError(
@@ -200,6 +213,116 @@ async function finishFixture(
       `fixture cleanup failed; preserved ${dataDirectory}`,
       { cause: error },
     );
+  }
+}
+
+interface SilentFixture {
+  readonly dataDirectory: string;
+  readonly pidPath: string;
+  readonly spawned: Promise<string>;
+  handle?: FixtureHandle;
+  starting?: Promise<PortalRun>;
+}
+
+function silentFixture(parent = tmpdir()): SilentFixture {
+  const dataDirectory = mkdtempSync(join(parent, 'control-silent-'));
+  const pidPath = join(dataDirectory, 'pid');
+  // Arm the real watchdog before freezing the parent's readiness timer.
+  const spawned = waitForFile(
+    pidPath,
+    SILENT_WATCHDOG_MS,
+    'fixture pid',
+    (pid) => /^\d+$/.test(pid),
+  );
+  return { dataDirectory, pidPath, spawned };
+}
+
+async function runSilentFixture(
+  fixture: SilentFixture,
+  script: string,
+  data = fixtureData(fixture.dataDirectory),
+): Promise<void> {
+  const { dataDirectory, pidPath, spawned } = fixture;
+  const readyMs = 100;
+  let testFailure: unknown;
+  try {
+    vi.useFakeTimers();
+    try {
+      fixture.starting = startPortal(data, false, {
+        command: [process.execPath, '-e', script, pidPath],
+        readyTimeoutMs: readyMs,
+        onSpawn(handle) {
+          fixture.handle = handle;
+        },
+      });
+      void fixture.starting.catch(() => undefined);
+      await spawned;
+      vi.advanceTimersByTime(readyMs);
+    } finally {
+      vi.useRealTimers();
+    }
+    const failure = await rejectionOf(
+      withDeadline(fixture.starting, SILENT_WATCHDOG_MS, 'outer watchdog'),
+    );
+    expect(failure.message).toContain('Portal listening');
+    expect(failure.message).toContain(`kept data dir ${dataDirectory}`);
+    expect(failure.message).toContain('fixture PID check');
+    expect(isProcessAlive(Number(readFileSync(pidPath, 'utf8')))).toBe(false);
+  } catch (error) {
+    testFailure = error;
+    throw error;
+  } finally {
+    await finishFixture(
+      dataDirectory,
+      fixture.handle,
+      testFailure,
+      fixture.starting,
+    );
+  }
+}
+
+function expectSilentStopped(fixture: SilentFixture): FixtureHandle {
+  if (!fixture.handle || !fixture.starting)
+    throw new Error('fixture did not start');
+  expect(Bun.peek.status(fixture.handle.child.exited)).toBe('fulfilled');
+  expect(isProcessAlive(fixture.handle.child.pid)).toBe(false);
+  expect(Bun.peek.status(fixture.starting)).toBe('rejected');
+  expect(vi.isFakeTimers()).toBe(false);
+  return fixture.handle;
+}
+
+function unconfirmedChild(fixture: SilentFixture | undefined) {
+  const child = fixture?.handle?.child;
+  return child && Bun.peek.status(child.exited) !== 'fulfilled'
+    ? child
+    : undefined;
+}
+
+async function checkMissingPid(fixture: SilentFixture, data?: PortalData) {
+  try {
+    const failure = await rejectionOf(
+      runSilentFixture(fixture, 'setInterval(() => {}, 1000)', data),
+    );
+    if (failure instanceof AggregateError) throw failure;
+    expect(failure).toBe(await rejectionOf(fixture.spawned));
+    expect(failure.message).toBe(`fixture pid within ${SILENT_WATCHDOG_MS}ms`);
+    expectSilentStopped(fixture);
+    expect(existsSync(fixture.dataDirectory)).toBe(false);
+  } catch (failure) {
+    // Only rescue a child finishFixture missed. Repeating a cached stop or
+    // removing a retained directory can hide the original cleanup failure.
+    const child = unconfirmedChild(fixture);
+    if (!child) throw failure;
+    try {
+      child.kill('SIGKILL');
+      await withDeadline(child.exited, FORCE_EXIT_TIMEOUT_MS, 'fixture exit');
+      rmSync(fixture.dataDirectory, { recursive: true, force: true });
+    } catch (error) {
+      throw new AggregateError([failure, error], 'fixture rescue failed', {
+        cause: error,
+      });
+    }
+    throw failure;
   }
 }
 
@@ -405,12 +528,15 @@ describe('game-slice control endpoint', () => {
     async () => {
       const dataDirectory = mkdtempSync(join(tmpdir(), 'control-eof-'));
       const pidPath = join(dataDirectory, 'pid');
-      let portal: PortalRun | undefined;
+      let handle: FixtureHandle | undefined;
       let testFailure: unknown;
       try {
         let failure: unknown;
         try {
-          portal = await startPortal(fixtureData(dataDirectory), false, {
+          await startPortal(fixtureData(dataDirectory), false, {
+            onSpawn(spawned) {
+              handle = spawned;
+            },
             command: [
               process.execPath,
               '-e',
@@ -442,7 +568,7 @@ describe('game-slice control endpoint', () => {
         testFailure = error;
         throw error;
       } finally {
-        await finishFixture(dataDirectory, pidPath, () => portal, testFailure);
+        await finishFixture(dataDirectory, handle, testFailure);
       }
     },
     realProcessTestTimeout({
@@ -452,78 +578,78 @@ describe('game-slice control endpoint', () => {
     }),
   );
 
+  const silentTimeout = realProcessTestTimeout({
+    waitsMs: [
+      SILENT_WATCHDOG_MS,
+      SILENT_WATCHDOG_MS,
+      FIXTURE_SETTLE_TIMEOUT_MS,
+    ],
+    cleanupMs: STOP_BUDGET_MS + FORCE_EXIT_TIMEOUT_MS,
+  });
+
   test(
     'bounds a listening read when the child prints no next chunk',
-    async () => {
-      const dataDirectory = mkdtempSync(join(tmpdir(), 'control-silent-'));
-      const pidPath = join(dataDirectory, 'pid');
-      let portal: PortalRun | undefined;
-      let testFailure: unknown;
-      // Wait for the real child to start before expiring the parent's read.
-      const spawned = waitForFile(
-        pidPath,
-        SILENT_WATCHDOG_MS,
-        'fixture pid',
-        (pid) => /^\d+$/.test(pid),
-      );
-      const readyMs = 100;
-      let starting: Promise<PortalRun> | undefined;
-      try {
-        vi.useFakeTimers();
-        try {
-          starting = startPortal(fixtureData(dataDirectory), false, {
-            command: [
-              process.execPath,
-              '-e',
-              `
+    () =>
+      runSilentFixture(
+        silentFixture(),
+        `
         require('node:fs').writeFileSync(process.argv[1], String(process.pid));
         setInterval(() => {}, 1000);
       `,
-              pidPath,
-            ],
-            readyTimeoutMs: readyMs,
-          }).then((value) => {
-            portal = value;
-            return value;
-          });
-          void starting.catch(() => undefined);
-          await spawned;
-          vi.advanceTimersByTime(readyMs);
-        } finally {
-          vi.useRealTimers();
-        }
-        const failure = await rejectionOf(
-          withDeadline(starting, SILENT_WATCHDOG_MS, 'outer watchdog'),
-        );
-        expect(failure.message).toContain('Portal listening');
-        expect(failure.message).toContain(`kept data dir ${dataDirectory}`);
-        expect(failure.message).toContain('fixture PID check');
-        expect(isProcessAlive(Number(readFileSync(pidPath, 'utf8')))).toBe(
-          false,
-        );
-      } catch (error) {
-        testFailure = error;
-        throw error;
-      } finally {
-        await finishFixture(
-          dataDirectory,
-          pidPath,
-          () => portal,
-          testFailure,
-          starting,
-        );
-      }
-    },
-    realProcessTestTimeout({
-      waitsMs: [
-        SILENT_WATCHDOG_MS,
-        SILENT_WATCHDOG_MS,
-        FIXTURE_SETTLE_TIMEOUT_MS,
-      ],
-      // A start that succeeded after all would leave finishFixture a full stop.
-      cleanupMs: STOP_BUDGET_MS + FORCE_EXIT_TIMEOUT_MS,
-    }),
+      ),
+    silentTimeout,
   );
+
+  test(
+    'stops a silent child that never writes its PID and preserves the wait error',
+    () => checkMissingPid(silentFixture()),
+    silentTimeout,
+  );
+
+  for (const fault of ['directory removal', 'cached stop']) {
+    test.skipIf(fault === 'directory removal' && process.geteuid?.() === 0)(
+      `preserves the PID wait and ${fault} errors after the silent child exits`,
+      async () => {
+        using cleanup = new DisposableStack();
+        const parent = tempDatabase();
+        let fixture: SilentFixture | undefined;
+        cleanup.defer(() => {
+          if (!unconfirmedChild(fixture)) parent.remove();
+        });
+        fixture = silentFixture(parent.directory);
+        const stopError = new Error('fixture stop failed');
+        let data: PortalData | undefined;
+        if (fault === 'directory removal') {
+          chmodSync(parent.directory, 0o500);
+          cleanup.defer(() => chmodSync(parent.directory, 0o700));
+        } else {
+          data = portalData(fixture.dataDirectory, {
+            afterStop() {
+              throw stopError;
+            },
+          });
+        }
+        const failure = await rejectionOf(checkMissingPid(fixture, data));
+        if (!(failure instanceof AggregateError)) throw failure;
+        const handle = expectSilentStopped(fixture);
+        const waitError = await rejectionOf(fixture.spawned);
+        expect(waitError.message).toBe(
+          `fixture pid within ${SILENT_WATCHDOG_MS}ms`,
+        );
+        expect(failure.errors).toHaveLength(2);
+        expect(failure.errors[0]).toBe(waitError);
+        expect(failure.errors[1]).toBe(failure.cause);
+        if (fault === 'directory removal') {
+          expect(failure.cause).toMatchObject({ code: 'EACCES' });
+        } else {
+          expect(failure.cause).toBe(await rejectionOf(handle.stop()));
+          expect(failure.cause).toMatchObject({ cause: stopError });
+        }
+        expect(existsSync(fixture.dataDirectory)).toBe(true);
+      },
+      silentTimeout,
+    );
+  }
 
   test(
     'is off by default',
