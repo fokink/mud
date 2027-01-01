@@ -347,8 +347,8 @@ export class ServerExecution {
       return controller.signal.aborted;
     };
     const scope: StorageScope = { active: true, writeFailed: false, expired };
-    const check = () => {
-      if (expired()) throw new Error(EXPIRED_MESSAGE);
+    const check = (observed?: AbortSignal) => {
+      if (expired(observed)) throw new Error(EXPIRED_MESSAGE);
     };
     const arm = () => {
       const delay = deadline - performance.now();
@@ -368,6 +368,7 @@ export class ServerExecution {
           // A driver may reject its transaction on connection loss before a
           // callback unwinds. Both still own the resource, independently.
           entry.hold();
+          let succeeded = false;
           try {
             const invoked = plan.invoke(
               {
@@ -393,14 +394,17 @@ export class ServerExecution {
             // they cannot retain authority after the callback returns.
             if (isPromise(invoked)) scope.handler = invoked;
             else scope.active = false;
-            return await invoked;
+            const value = await invoked;
+            succeeded = true;
+            return value;
           } finally {
             // The handle ends before COMMIT. A synchronous handler may have
             // crossed the deadline without yielding to the timer.
             scope.active = false;
             scope.handler = undefined;
             entry.release();
-            check();
+            // On failure a throwing caller getter must not mask the handler error.
+            check(succeeded ? signal : cancellation);
           }
         });
         if (expired()) {
