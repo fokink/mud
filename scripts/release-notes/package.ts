@@ -8,8 +8,10 @@ const packages = new Map([
 ]);
 
 // Match Publish, not the looser syntax accepted by semver range parsers.
+// Split each nonnumeric identifier at its first letter or hyphen so repeated
+// identifiers have only one possible match, even when the version is invalid.
 export const semver =
-  /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)))*)?$/;
+  /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$/;
 
 export function parseTag(tag: string) {
   const separator = tag.lastIndexOf('@');

@@ -198,7 +198,7 @@ export async function publishedVersions(
   attempt = 0,
 ): Promise<Manifest> {
   const value = await get(
-    `https://registry.npmjs.org/${target.name.replace('/', '%2f')}`,
+    `https://registry.npmjs.org/${target.name.replaceAll('/', '%2f')}`,
   );
   if (value !== undefined) {
     const versions = registryVersions(target, value);

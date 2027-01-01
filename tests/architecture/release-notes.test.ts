@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { semver } from '../../scripts/release-notes/package';
 
 const dirs = ['core', 'connector-ws', 'storage-sqlite', 'storage-postgres'];
 const core = '@fokink/mud-core';
@@ -142,7 +143,7 @@ class History {
         },
       ],
       [
-        `https://registry.npmjs.org/${name.replace('/', '%2f')}`,
+        `https://registry.npmjs.org/${name.replaceAll('/', '%2f')}`,
         { name, versions },
       ],
       [
@@ -623,6 +624,15 @@ test('escapes untrusted subjects, deduplicates PRs and omits oversize entries wi
     '/compare/%40fokink/mud-core%401.0.0...%40fokink/mud-core%401.1.0',
   );
   expect(log).toContain('::warning::Review package inputs');
+});
+
+test('validates each prerelease identifier, including long hyphenated sequences', () => {
+  const prefix = `1.2.3-01a.0.00-.${'--.'.repeat(1000)}`;
+  expect(semver.test(`${prefix}01Z`)).toBe(true);
+  expect(semver.test(prefix)).toBe(false);
+  for (const id of ['01', 'rc.00', '', '.rc', 'rc..1', 'rc.', 'a_b', 'rc.β']) {
+    expect(semver.test(`1.2.3-${id}`)).toBe(false);
+  }
 });
 
 test('rejects invalid tags, private or mismatched manifests and unmerged commits before producing output', () => {
