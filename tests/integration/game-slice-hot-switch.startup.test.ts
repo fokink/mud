@@ -10,9 +10,11 @@ import {
   EXIT_TIMEOUT_MS,
   expectNoLifecycleLeftovers,
   finishChild,
+  listeningPorts,
   MKDIR_FAILURE_OUTPUT_TIMEOUT_MS,
   MKDIR_FAILURE_WAIT_MS,
   PORT_PROBE_TIMEOUT_MS,
+  portOpen,
   PROCESS_DEADLINE_MS,
   readProcessOutput,
   SETTLE_TIMEOUT_MS,
@@ -510,7 +512,11 @@ describe('hot-switch drill lifecycle', () => {
             expect(stderr).toContain('interrupted by SIGINT');
           }
           expect(taggedProcesses(tag)).toEqual([]);
-          await expectNoLifecycleLeftovers(stdout, dirsBefore, tag, sandbox);
+          // SIGINT must not wait for a listener to become ready here.
+          for (const port of listeningPorts(stdout)) {
+            expect(await portOpen(port)).toBe(false);
+          }
+          expectNoLifecycleLeftovers(dirsBefore, tag, sandbox);
         } catch (error) {
           failure = error;
           throw error;
