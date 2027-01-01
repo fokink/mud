@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { ConnectionLayer } from '@fokink/mud-core';
 import {
   openClient,
+  rebindHostname,
   recordingLogger,
   rejectionOf,
   throwingLogger,
@@ -178,9 +179,10 @@ describe('WsTransport lifecycle', () => {
   });
 
   test('a real bind failure survives layer cleanup and permits retry', async () => {
-    const { transport: owner } = await startTransport();
+    const hostname = rebindHostname();
+    const { transport: owner } = await startTransport({ hostname });
     const port = owner.port;
-    const transport = new WsTransport({ port });
+    const transport = new WsTransport({ hostname, port });
     const { logger, lines } = recordingLogger();
     const layer = new ConnectionLayer({
       transport,

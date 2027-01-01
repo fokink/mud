@@ -8,7 +8,7 @@ export { rejectionOf, withDeadline } from './assertions.ts';
 export { isRecord, LineReader, parseFrame, parseJsonLine } from './json.ts';
 export type { TestLogger, ThrowingLogger } from './logging.ts';
 export { recordingLogger, silentLogger, throwingLogger } from './logging.ts';
-export { isProcessAlive } from './process.ts';
+export { isProcessAlive, rebindHostname } from './process.ts';
 export type {
   StorageContractFactory,
   StorageContractFixture,

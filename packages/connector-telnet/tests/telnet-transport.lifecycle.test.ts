@@ -3,6 +3,7 @@ import { describe, expect, spyOn, test, vi } from 'bun:test';
 import { ConnectionLayer } from '@fokink/mud-core';
 import {
   deferred,
+  rebindHostname,
   recordingLogger,
   rejectionOf,
   throwingLogger,
@@ -177,10 +178,13 @@ describe('TelnetTransport lifecycle', () => {
   });
 
   test('a failed bind permits retry without an intervening stop', async () => {
-    await using server = await startTransport();
+    const hostname = rebindHostname();
+    await using server = await startTransport({ hostname });
     const port = server.transport.port;
-    const other = new TelnetTransport({ port });
-    await rejectionOf(other.start(handlers));
+    const other = new TelnetTransport({ hostname, port });
+    expect(await rejectionOf(other.start(handlers))).toMatchObject({
+      code: 'EADDRINUSE',
+    });
     expect(other.port).toBeUndefined();
     await server.transport.stop();
     await other.start(handlers);
@@ -192,9 +196,10 @@ describe('TelnetTransport lifecycle', () => {
   });
 
   test('a real bind failure survives layer cleanup and permits retry', async () => {
-    const { transport: owner } = await startTransport();
+    const hostname = rebindHostname();
+    const { transport: owner } = await startTransport({ hostname });
     const port = owner.port;
-    const transport = new TelnetTransport({ port });
+    const transport = new TelnetTransport({ hostname, port });
     const { logger, lines } = recordingLogger();
     const layer = new ConnectionLayer({
       transport,
