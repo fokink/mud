@@ -68,6 +68,56 @@ describe('Telnet test client', () => {
     }
   });
 
+  test.each(['open', 'dial', 'close'] as const)(
+    'pairs a client when only %s exposes its local port',
+    async (event) => {
+      await using server = await startTransport(
+        {},
+        {
+          onConnect: (connection) =>
+            event === 'dial' ? undefined : connection.close('connection-limit'),
+        },
+      );
+      const connect = Bun.connect;
+      const closed = deferred<void>();
+      using dial = spyOn(Bun, 'connect').mockImplementationOnce(
+        async ({ socket, ...options }) => {
+          if (!('port' in options)) throw new Error('expected a TCP dial');
+          let localPort: number;
+          const tcp = await connect({
+            ...options,
+            socket: {
+              ...socket,
+              open(client) {
+                // A reset can leave Bun without a remote port even at open.
+                Object.defineProperty(client, 'remotePort', {
+                  value: undefined,
+                });
+                localPort = client.localPort;
+                return event === 'open' ? socket.open?.(client) : undefined;
+              },
+              close(client) {
+                // Expose the local port at exactly one of the three callbacks.
+                Object.defineProperty(client, 'localPort', {
+                  value: event === 'close' ? localPort : undefined,
+                });
+                closed.resolve();
+                return socket.close?.(client);
+              },
+            },
+          });
+          if (event !== 'dial') await closed.promise;
+          return tcp;
+        },
+      );
+      const client = await withDeadline(server.connect(), 1000, 'pairing');
+      if (event === 'dial') await client.connection.close('connection-limit');
+      await withDeadline(client.closed, 1000, 'client close');
+      expect(dial).toHaveBeenCalledTimes(1);
+      expect(server.disconnected[0]?.connection).toBe(client.connection);
+    },
+  );
+
   test('a socket closing before onConnect rejects the unpaired client', async () => {
     await using server = await startTransport();
     // Dial another listener that closes immediately, so this server never pairs it.

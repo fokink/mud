@@ -80,6 +80,31 @@ export async function startTransport(
     const closed = deferred<void>();
     const chunks: Buffer[] = [];
     let received = 0;
+    let peerPort: number | undefined;
+
+    // A reset can erase remotePort before open, and Bun may lose an unread
+    // localPort at close. Use the first available local port, but never match
+    // a client known to have dialed a different listener.
+    function identify(client: Bun.Socket) {
+      if (!waiting.has(connected) || waiting.get(connected) !== undefined)
+        return;
+      peerPort ??= client.remotePort;
+      if (peerPort !== undefined && peerPort !== port) return;
+      waiting.set(connected, client.localPort);
+      pairClients();
+    }
+
+    function track(client: Bun.Socket) {
+      if (waiting.has(connected)) {
+        clients.add(client);
+        identify(client);
+      } else if (!clients.has(client) && client.readyState > 0) {
+        // The dial completed after disposal.
+        client.terminate();
+      }
+      return client;
+    }
+
     try {
       const [socket, connection] = await Promise.all([
         Bun.connect({
@@ -87,15 +112,7 @@ export async function startTransport(
           port,
           socket: {
             open(client) {
-              if (!waiting.has(connected)) {
-                client.terminate();
-                return;
-              }
-              clients.add(client);
-              if (client.remotePort === port) {
-                waiting.set(connected, client.localPort);
-                pairClients();
-              }
+              track(client);
             },
             data(_client, bytes) {
               chunks.push(Buffer.from(bytes));
@@ -103,13 +120,14 @@ export async function startTransport(
             },
             close(client) {
               clients.delete(client);
+              identify(client);
               if (waiting.delete(connected)) {
                 connected.reject(new Error('client closed before onConnect'));
               }
               closed.resolve();
             },
           },
-        }),
+        }).then(track),
         connected.promise,
       ]);
       return {
