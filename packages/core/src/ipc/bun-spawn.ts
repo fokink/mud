@@ -64,6 +64,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
   const mirror = tail === undefined ? undefined : portalStderrMirror();
 
   let closedLocally = false;
+  let shutdownSent = false;
   let subprocess: Subprocess | undefined;
   let recorded: ServerExitStatus | undefined;
   /**
@@ -82,6 +83,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
       }
       try {
         subprocess.send(message);
+        if (message.type === 'shutdown') shutdownSent = true;
       } catch (error) {
         // The child exited between the check above and this call. Surfacing it
         // as the channel's own error keeps one failure type for "cannot send".
@@ -93,9 +95,6 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     disconnect: (): void => {
       subprocess?.disconnect();
     },
-    // The Portal closes this channel itself on every shutdown path; a handler
-    // registered afterwards must not hear about a close it caused.
-    suppressNotifyOnLocalClose: true,
     defaultCloseReason: LOCAL_CLOSE_REASON,
     onHandlerError: (error) => {
       const reason = messageOf(error);
@@ -126,13 +125,15 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
    * channel close or the kill: both happen before it starts.
    */
   function recordExit(
-    code: number | null,
-    signal: string | null,
-    observed: boolean,
+    exitCode: number | null | undefined,
+    signalCode: NodeJS.Signals | number | null | undefined,
   ): void {
     if (recorded !== undefined) {
       return;
     }
+    const code = exitCode ?? null;
+    const signal = normaliseSignal(signalCode);
+    const observed = code !== null || signal !== null;
     const status = { code, signal, observed };
     recorded = status;
     const channelWasClosed = channel.closedReason !== undefined;
@@ -146,7 +147,10 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // `onDisconnect` can win the race and record its reason first. The exit is
     // the real cause, so it still gets a line of its own: otherwise the most
     // common failure (a crash after the pipe dropped) never logs its code.
-    if (observed && channelWasClosed && !closedLocally) {
+    // A cooperative Server disconnects after closed and then exits normally.
+    // Keep reporting unexpected exits and failures during shutdown.
+    const cleanShutdown = shutdownSent && code === 0 && signal === null;
+    if (observed && channelWasClosed && !closedLocally && !cleanShutdown) {
       logger?.warn(
         {
           code: 'IPC_SERVER_EXITED',
@@ -181,8 +185,11 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     ipc: (message: unknown) => {
       channel.receive(message);
     },
-    onExit: (_subprocess, exitCode, signalCode) => {
-      recordExit(exitCode, normaliseSignal(signalCode), true);
+    onExit: (child, exitCode, signalCode, error) => {
+      // A failed waitpid can win the race against `exited` rejecting. Only
+      // the synchronous process fields can still establish an exit then.
+      if (error) recordExit(child.exitCode, child.signalCode);
+      else recordExit(exitCode, signalCode);
     },
     onDisconnect: () => {
       channel.markClosed(DISCONNECTED_REASON);
@@ -215,17 +222,9 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
   void (async () => {
     try {
       const code = await spawned.exited;
-      recordExit(code, normaliseSignal(spawned.signalCode), true);
+      recordExit(code, spawned.signalCode);
     } catch {
-      // waitpid failed. The synchronous fields are the only evidence left; if
-      // they say nothing, the exit is unobservable rather than clean.
-      const code = spawned.exitCode;
-      const signal = normaliseSignal(spawned.signalCode);
-      if (code === null && signal === null) {
-        recordExit(null, null, false);
-        return;
-      }
-      recordExit(code, signal, true);
+      recordExit(spawned.exitCode, spawned.signalCode);
     }
   })();
 

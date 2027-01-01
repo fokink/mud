@@ -7,11 +7,18 @@ import {
 } from '../../shared/validation.ts';
 import type { ServerSlot, ServerState } from './server-slot.ts';
 
+// A matching granted may be followed by notices before send(grant) returns.
+// An undefined entry is an identifiable parse rejection awaiting credit only.
+interface GrantSend {
+  server: ServerState;
+  held?: Map<string, NoticeMessage | undefined>;
+}
+
 /** Each channel has its own bounded set. Neither pid nor peer-supplied ids select a window. */
 export class NoticeIngress {
   private receiver?: { receive: NoticeReceiver; stopping?: AbortSignal };
   private readonly pending = new WeakMap<ServerState, Set<string>>();
-  private sending?: { server: ServerState; acknowledged: boolean };
+  private sending?: GrantSend;
 
   constructor(
     private readonly slot: ServerSlot,
@@ -61,7 +68,7 @@ export class NoticeIngress {
     server.handshakePhase = 'awaiting-grant';
     // A synchronous channel can acknowledge and then throw from send. Do not
     // release requests or publish readiness until both operations succeeded.
-    const sending = { server, acknowledged: false };
+    const sending: GrantSend = { server };
     this.sending = sending;
     try {
       server.channel.send({
@@ -71,11 +78,27 @@ export class NoticeIngress {
       });
     } catch (error) {
       this.lost(server, `grant failed: ${messageOf(error)}`);
+      if (sending.held) {
+        for (const notice of sending.held.values()) {
+          if (notice) this.drop(server, notice, 'notice-not-permitted');
+        }
+      }
       return;
     } finally {
       this.sending = undefined;
     }
-    if (sending.acknowledged) this.acknowledge(server, server.generation);
+    if (sending.held) {
+      // Reserve before publishing readiness: that callback can itself trigger
+      // more inbound traffic. Recheck normal admission for each held frame.
+      const reserved = new Set(sending.held.keys());
+      this.pending.set(server, reserved);
+      this.acknowledge(server, server.generation);
+      for (const [id, notice] of sending.held) {
+        reserved.delete(id);
+        if (notice) void this.accept(server, notice);
+        else this.returnCredit(server, id);
+      }
+    }
   }
 
   acknowledge(server: ServerState, generation: number): void {
@@ -98,10 +121,10 @@ export class NoticeIngress {
       return;
     }
     if (this.sending?.server === server) {
-      this.sending.acknowledged = true;
+      this.sending.held ??= new Map();
       return;
     }
-    this.pending.set(server, new Set());
+    if (!this.pending.has(server)) this.pending.set(server, new Set());
     server.handshakePhase = 'ready';
     server.ready = true;
     this.confirmed(server);
@@ -127,24 +150,45 @@ export class NoticeIngress {
     }
   }
 
-  async accept(
+  private drop(
     server: ServerState,
-    { workId, events }: NoticeMessage,
-  ): Promise<void> {
-    const { generation } = server;
-    const drop = (reason: string, detail?: string) => {
-      this.logger.warn(
-        {
-          code: 'EVENTS_DROPPED',
-          reason,
-          count: events.length,
-          workId,
-          generation,
-          detail,
-        },
-        'work events dropped',
-      );
-    };
+    notice: NoticeMessage,
+    reason: string,
+    detail?: string,
+  ): void {
+    this.logger.warn(
+      {
+        code: 'EVENTS_DROPPED',
+        reason,
+        count: notice.events.length,
+        workId: notice.workId,
+        generation: server.generation,
+        detail,
+      },
+      'work events dropped',
+    );
+  }
+
+  /** Valid and rejected frames compete for the same pre-confirmation window. */
+  private holdDuringGrant(
+    server: ServerState,
+    workId: string,
+    notice?: NoticeMessage,
+  ): boolean {
+    const held =
+      this.sending?.server === server ? this.sending.held : undefined;
+    if (!held) return false;
+    if (held.size >= this.limit || held.has(workId)) {
+      if (notice) this.drop(server, notice, 'notice-no-credit');
+    } else {
+      held.set(workId, notice);
+    }
+    return true;
+  }
+
+  async accept(server: ServerState, notice: NoticeMessage): Promise<void> {
+    const { workId, events } = notice;
+    if (this.holdDuringGrant(server, workId, notice)) return;
     const pending = this.pending.get(server);
     if (
       !pending ||
@@ -153,24 +197,24 @@ export class NoticeIngress {
       server.exited ||
       server.handshakePhase !== 'ready'
     ) {
-      drop('notice-not-permitted');
+      this.drop(server, notice, 'notice-not-permitted');
       return;
     }
     if (pending.size >= this.limit || pending.has(workId)) {
-      drop('notice-no-credit');
+      this.drop(server, notice, 'notice-no-credit');
       return;
     }
     pending.add(workId);
     try {
       const receive = this.liveReceiver;
       if (!receive || this.slot.isTerminal) {
-        drop('shutdown');
+        this.drop(server, notice, 'shutdown');
       } else {
         const processed = receive({ workId, events });
         if (processed !== undefined) await processed;
       }
     } catch (error) {
-      drop('notice-receiver-failed', messageOf(error));
+      this.drop(server, notice, 'notice-receiver-failed', messageOf(error));
     } finally {
       pending.delete(workId);
       this.returnCredit(server, workId);
@@ -179,9 +223,11 @@ export class NoticeIngress {
 
   /** Only the issuing window can be credited, and never twice while processing. */
   returnCredit(server: ServerState, workId: string): void {
+    if (this.holdDuringGrant(server, workId)) return;
     const pending = this.pending.get(server);
     if (
       !pending ||
+      pending.size >= this.limit ||
       pending.has(workId) ||
       server.closed ||
       server.exited ||

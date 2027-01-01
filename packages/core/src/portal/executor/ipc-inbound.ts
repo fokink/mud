@@ -142,6 +142,10 @@ function onPrepared(
   server: ServerState,
   pid: number,
 ): void {
+  if (server.handshakePhase === 'before-hello') {
+    context.logger.debug({ pid }, 'prepared before hello; ignored');
+    return;
+  }
   const op = context.slot.switching;
   if (op?.staged === server) {
     if (server.handshakePhase !== 'awaiting-prepared') {
@@ -219,7 +223,8 @@ function onReady(
   if (server.handshakePhase !== 'awaiting-ready') {
     context.logger.debug(
       { pid },
-      server.handshakePhase === 'awaiting-prepared' ||
+      server.handshakePhase === 'before-hello' ||
+        server.handshakePhase === 'awaiting-prepared' ||
         server.handshakePhase === 'prepared'
         ? 'ready before activation; ignored'
         : 'duplicate ready ignored',

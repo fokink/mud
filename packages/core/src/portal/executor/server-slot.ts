@@ -17,6 +17,7 @@ export interface ServerState {
   /** The spawn's `stderrTail()`, the only source of its captured stderr. */
   readonly stderrTail?: () => readonly string[] | undefined;
   handshakePhase:
+    | 'before-hello'
     | 'awaiting-prepared'
     | 'prepared'
     | 'awaiting-ready'

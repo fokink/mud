@@ -40,7 +40,7 @@ import {
   assertExecutorTimerMs,
   resolveMaxRestartBackoffMs,
 } from './ipc-executor-options.ts';
-import { PendingBuffer } from './ipc-pending.ts';
+import { PendingBuffer, snapshotRequest } from './ipc-pending.ts';
 import { RestartPolicy } from './restart-policy.ts';
 import { ServerSlot } from './server-slot.ts';
 import { ServerSupervisor } from './server-supervisor.ts';
@@ -164,7 +164,12 @@ export class IpcExecutor implements RequestExecutor {
       buffer: this.buffer,
       logger: this.logger,
       maxReplays,
-      isTerminal: () => this.slot.isTerminal,
+      canDeliver: (server) =>
+        this.slot.status === 'ready' &&
+        this.slot.server === server &&
+        server.ready &&
+        !server.closed &&
+        !server.exited,
       currentServer: () => this.slot.server,
       onServerLost: (server, code, signal, reason) => {
         this.supervisor.onServerLost(server, code, signal, reason);
@@ -202,10 +207,11 @@ export class IpcExecutor implements RequestExecutor {
       grant: (server) => this.supervisor.notices.grant(server),
       lose: (server, reason) =>
         this.supervisor.onServerLost(server, null, null, reason),
-      pump: () => this.supervisor.pump(),
+      pump: (announce) => this.supervisor.pump(announce),
       resolveClosed: (server) => this.supervisor.resolveClosed(server),
       clearRestartTimer: () => this.supervisor.clearRestartTimer(),
       startStableTimer: () => this.supervisor.startStableClock(),
+      clearStableTimer: () => this.supervisor.clearStableClock(),
       adoptCeiling: (declaredMaxDurationMs) =>
         this.supervisor.adoptCeiling(declaredMaxDurationMs),
       recoverAfterExits: () => this.supervisor.recoverAfterExits(),
@@ -237,7 +243,18 @@ export class IpcExecutor implements RequestExecutor {
     }
   }
 
-  execute(request: ExecutorRequest): Promise<ExecutorOutcome> {
+  /**
+   * The caller can reuse the envelope immediately. The opaque payload is
+   * borrowed by reference for replays: leave its contents unchanged until
+   * settlement. Cloning it here would impose a second serialization contract.
+   */
+  execute(input: ExecutorRequest): Promise<ExecutorOutcome> {
+    let request: ExecutorRequest;
+    try {
+      request = snapshotRequest(input);
+    } catch (error) {
+      return Promise.resolve(failure(INTERNAL_ERROR, messageOf(error)));
+    }
     if (!isValidClientRequestId(request.clientRequestId)) {
       // Absence is the only way to say "no correlation key". The
       // line omits the invalid value: an empty string is not an id, so it must
@@ -339,23 +356,7 @@ export class IpcExecutor implements RequestExecutor {
     }
     this.ledger.armTimer(pending);
     try {
-      const server = this.slot.server;
-      if (
-        this.slot.status !== 'switching' &&
-        server !== undefined &&
-        server.ready &&
-        !server.closed
-      ) {
-        // Nothing older can be undelivered while the Server is ready: every
-        // flush completes or leaves no Server. Sending only this request keeps
-        // the hot path O(1) instead of scanning the buffer per request.
-        this.ledger.deliver(server, pending);
-      } else {
-        // Queued until a Server is ready; a no-op otherwise. During a switch
-        // this is the whole policy: the request waits for the new generation
-        // rather than reaching a process that is about to be retired.
-        this.supervisor.pump();
-      }
+      this.ledger.submit(pending);
     } catch (error) {
       // Delivery is defensive against a throwing channel or callback. The
       // promise must settle regardless.

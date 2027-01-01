@@ -1,17 +1,43 @@
 import { SWITCH_STDERR_GRACE_MS } from '../../shared/budget.ts';
 import { settleWithin } from '../../shared/timeout.ts';
-import { messageOf } from '../../shared/validation.ts';
+import { messageOf, toError } from '../../shared/validation.ts';
 import { closeChannelQuietly, killQuietly } from './server-launcher.ts';
 import type { ServerState } from './server-slot.ts';
 import { ServerSwitchError, withStderrTail } from './switch-failure.ts';
 import { VersionSwitchPhases } from './version-switch.phases.ts';
 import type { SwitchOperation } from './version-switch.types.ts';
 
+function snapshotTail(
+  server: ServerState | undefined,
+): readonly string[] | undefined {
+  // A custom accessor or iterator can throw. Diagnostics must not prevent
+  // settlement or rollback, or retain a caller-owned array after settlement.
+  try {
+    const live = server?.stderrTail?.();
+    if (live === undefined) return undefined;
+    const lines = [...live];
+    return lines.every((line) => typeof line === 'string')
+      ? Object.freeze(lines)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class VersionSwitchRecovery extends VersionSwitchPhases {
   /** Waits for a lost process's exit to finalize its stderr tail before settlement. */
   protected async completeSwitch(op: SwitchOperation): Promise<void> {
-    await this.awaitLostExit(op);
-    this.finishSwitch(op);
+    try {
+      await this.awaitLostExit(op);
+      this.finishSwitch(op);
+    } catch (error) {
+      // Even an unexpected cleanup failure must settle the caller and release
+      // a close waiting on completion, not escape the detached switch task.
+      this.deps.slot.releaseSwitch(op);
+      op.reject(toError(error));
+    } finally {
+      op.markComplete();
+    }
   }
 
   /**
@@ -55,7 +81,8 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         this.recordPendingExit(op, staged);
       }
     }
-    this.deps.slot.releaseSwitch(op);
+    // Keep the operation visible until diagnostic callbacks have returned:
+    // even a custom stderrTail can synchronously hand cleanup to close().
     if (op.promoted) {
       if (op.promotedLost || op.closeAborted) {
         // After promotion the crash path owns recovery unless close took
@@ -73,7 +100,7 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
       } else {
         op.resolve();
       }
-      op.markComplete();
+      this.deps.slot.releaseSwitch(op);
       return;
     }
     op.reject(
@@ -85,6 +112,7 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         abandoned,
       ),
     );
+    this.deps.slot.releaseSwitch(op);
     if (op.previous !== undefined && !op.previousGone) {
       // The previous Server can still serve; it is still the current one, so it
       // must be restartable again if it later crashes.
@@ -98,7 +126,6 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
       if (abandoned !== undefined && op.activated) {
         this.recordAbandoned(abandoned);
       }
-      op.markComplete();
       return;
     }
     const reason = op.failure === undefined ? 'unknown' : messageOf(op.failure);
@@ -131,7 +158,6 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         this.deps.pump();
       }
     }
-    op.markComplete();
   }
 
   /**
@@ -147,12 +173,10 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
     cause: Error,
     abandoned: ServerState | undefined,
   ): ServerSwitchError {
+    const tail = snapshotTail(abandoned ?? op.staged);
+    const message = withStderrTail(messageOf(cause), tail);
     const previousServing = !(op.previousGone || op.previousLost);
-    const failed = abandoned ?? op.staged;
-    // A custom spawn's accessor may hand out an array it keeps changing.
-    const live = failed?.stderrTail?.();
-    const tail = live === undefined ? undefined : Object.freeze([...live]);
-    return new ServerSwitchError(withStderrTail(cause.message, tail), {
+    return new ServerSwitchError(message, {
       stage: op.phase,
       // A close-aborted switch leaves the previous Server as the current one,
       // but the executor is shutting down: reporting it as serving would tell a

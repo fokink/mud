@@ -27,12 +27,17 @@ export class VersionSwitchPhases {
     this.deps = deps;
   }
 
+  private interrupted(op: SwitchOperation): boolean {
+    return op.abortError !== undefined || this.deps.slot.isTerminal;
+  }
+
   /**
    * Spawns the replacement and waits for `prepared`, bounded by
    * `startTimeoutMs`. A process that never prepares is abandoned (killed) and
    * the previous Server is untouched, so the switch can fail without an outage.
    */
   protected async stageReplacement(op: SwitchOperation): Promise<boolean> {
+    if (this.interrupted(op)) return false;
     let spawned: SpawnedServer;
     try {
       spawned = op.spawn();
@@ -43,7 +48,12 @@ export class VersionSwitchPhases {
     const server = buildServer(spawned, this.deps.slot.nextGeneration());
     op.staged = server;
     this.deps.attach(server);
+    if (this.interrupted(op) || server.closed) {
+      op.failure ??= op.stagedLost;
+      return false;
+    }
     try {
+      server.handshakePhase = 'awaiting-prepared';
       server.channel.send({ type: 'hello' });
     } catch (error) {
       op.stagedLost = new Error(`hello failed: ${messageOf(error)}`);
@@ -69,6 +79,7 @@ export class VersionSwitchPhases {
       op.failure ??= op.stagedLost;
       return false;
     }
+    if (this.interrupted(op)) return false;
     const previous = op.previous;
     const logger = this.deps.logger;
     op.phase = 'retiring';
@@ -76,8 +87,10 @@ export class VersionSwitchPhases {
       op.previousGone = true;
       return true;
     }
+    this.deps.clearStableTimer();
     previous.retiring = true;
     if (!previous.closed && previous.ready) {
+      if (this.interrupted(op)) return false;
       try {
         previous.shutdownSent = true;
         previous.channel.send({
@@ -152,6 +165,7 @@ export class VersionSwitchPhases {
       op.failure ??= op.stagedLost;
       return;
     }
+    if (this.interrupted(op)) return;
     const staged = op.staged;
     op.phase = 'activating';
     if (staged === undefined) {
@@ -166,6 +180,7 @@ export class VersionSwitchPhases {
       op.failure = toError(error);
       return;
     }
+    if (this.interrupted(op)) return;
     try {
       // Delivery may take effect before send throws or invokes a sync handler.
       staged.handshakePhase = 'awaiting-ready';
@@ -182,7 +197,7 @@ export class VersionSwitchPhases {
       'become ready',
       this.deps.startTimeoutMs,
     );
-    if (!ready || op.abortError !== undefined) {
+    if (!ready || this.interrupted(op)) {
       return;
     }
     if (staged.closed || staged.exited || op.stagedLost !== undefined) {
@@ -201,6 +216,7 @@ export class VersionSwitchPhases {
     // with the replacement's spawn rather than rolling back.
     this.deps.adoptSpawn(op.spawn);
     this.deps.clearRestartTimer();
+    if (this.interrupted(op)) return;
     this.deps.grant(staged);
     const confirmed = await this.awaitBarrier(
       op,
@@ -208,7 +224,7 @@ export class VersionSwitchPhases {
       'confirm grant',
       this.deps.startTimeoutMs,
     );
-    if (op.abortError !== undefined || op.promotedLost) return;
+    if (this.interrupted(op) || op.promotedLost) return;
     if (!confirmed) {
       this.deps.lose(staged, 'grant acknowledgement timed out');
       return;
@@ -218,9 +234,10 @@ export class VersionSwitchPhases {
     if (staged.declaredMaxDurationMs !== undefined) {
       this.deps.adoptCeiling(staged.declaredMaxDurationMs);
     }
-    this.deps.logger.info({ pid: staged.pid }, 'replacement server ready');
-    this.deps.pump();
-    if (op.promotedLost) {
+    this.deps.pump(() => {
+      this.deps.logger.info({ pid: staged.pid }, 'replacement server ready');
+    });
+    if (this.interrupted(op) || op.promotedLost) {
       // The first flush killed the promoted process; `onServerLost` already
       // took the crash path (restart scheduled), so this is not a completed
       // switch and `finishSwitch` rejects it.
