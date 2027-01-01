@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { withDeadline } from '@fokink/mud-test-support';
 
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';
-import { pumpLines, startPortal, write, writeError } from '../support.ts';
+import { pumpLines, startPortal, write } from '../support.ts';
 import type { PortalData, PortalHandle } from '../support.ts';
 import {
   clientSessionId,
@@ -313,8 +313,15 @@ export async function collectResults(
   );
 }
 
+interface StoppableGenerator {
+  readonly plan: Pick<GeneratorPlan, 'index'>;
+  readonly child: Pick<GeneratorProcess, 'pid' | 'kill'>;
+  readonly exited: Promise<number>;
+  readonly status: { readonly exited: boolean };
+}
+
 async function waitForExit(
-  handle: GeneratorHandle,
+  handle: StoppableGenerator,
   timeoutMs: number,
 ): Promise<void> {
   if (handle.status.exited) {
@@ -327,9 +334,10 @@ async function waitForExit(
   ).catch(() => undefined);
 }
 
+/** Unconfirmed generators can still write their results under the scratch tree. */
 export async function stopGenerators(
-  generators: readonly GeneratorHandle[],
-): Promise<void> {
+  generators: readonly StoppableGenerator[],
+): Promise<readonly number[]> {
   const pending = generators.filter((handle) => !handle.status.exited);
   if (pending.length > 0) {
     write(
@@ -360,19 +368,14 @@ export async function stopGenerators(
       await Promise.all(
         survivors.map((handle) => waitForExit(handle, GENERATOR_KILL_WAIT_MS)),
       );
-      const leftovers = survivors.filter((handle) => !handle.status.exited);
-      if (leftovers.length > 0) {
-        writeError(
-          `load benchmark cleanup failed: generator pid(s) ${leftovers
-            .map((handle) => handle.child.pid)
-            .join(', ')} did not exit`,
-        );
-        process.exitCode = 1;
-      }
     }
   }
-  const exited = generators.filter((handle) => handle.status.exited).length;
+  const leftovers = generators
+    .filter((handle) => !handle.status.exited)
+    .map((handle) => handle.child.pid);
+  const exited = generators.length - leftovers.length;
   write(
     `cleanup: generators ${generators.length === 0 ? 'none' : `${exited}/${generators.length} exited`}`,
   );
+  return leftovers;
 }

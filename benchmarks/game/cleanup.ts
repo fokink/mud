@@ -60,6 +60,8 @@ export function portalData(
     /** The load run owns the scratch tree, never a separate LOAD_DATA_DIR. */
     readonly scratchDirectory?: string;
     readonly keepReason?: () => string | undefined;
+    /** Integration fixtures own their directory and supply its disposer. */
+    readonly remove?: () => void;
     /** Load counters are written during shutdown and must be read before removal. */
     readonly afterStop?: () => void;
   } = {},
@@ -76,7 +78,8 @@ export function portalData(
         const keep = options.keepReason?.();
         if (keep !== undefined) reasons.push(keep);
         if (reasons.length > 0) return `kept ${label} (${reasons.join('; ')})`;
-        rmSync(target, { recursive: true, force: true });
+        if (options.remove !== undefined) options.remove();
+        else rmSync(target, { recursive: true, force: true });
       } catch (cause) {
         throw new Error(
           `cleanup failed for ${label}: ${messageOf(cause)}; kept ${label}`,

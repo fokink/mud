@@ -333,7 +333,7 @@ export async function startPortal(
   };
 }
 
-async function failStart(
+export async function failStart(
   cause: unknown,
   data: PortalData,
   stop?: PortalHandle['stop'],
@@ -357,17 +357,30 @@ async function failStart(
 /** Keep the live PID set, not a snapshot: the pump also sees replacements. */
 export function createPortalStop(
   child: PortalProcess,
-  serverPids: ReadonlySet<number>,
+  serverPids: ReadonlySet<number> | readonly number[],
   stdoutPump: Promise<void>,
   data: PortalData,
+  {
+    exitTimeoutMs,
+    stderrPump,
+  }: {
+    /** Fixtures can shorten all three process waits without shortening drain. */
+    exitTimeoutMs?: number;
+    stderrPump?: Promise<void>;
+  } = {},
 ): PortalHandle['stop'] {
+  // A rejected stderr pump must not prevent the last stdout PID from arriving.
+  const drained = Promise.allSettled([stdoutPump, stderrPump]);
   let stopped: Promise<PortalStopResult> | undefined;
   return () => {
     stopped ??= (async () => {
       let exitCode: PortalStopOutcome['exitCode'];
       try {
         child.kill('SIGTERM');
-        exitCode = await waitForExit(child, portalStopBudgetMs());
+        exitCode = await waitForExit(
+          child,
+          exitTimeoutMs ?? portalStopBudgetMs(),
+        );
       } catch {
         // A failed signal or exit observation must not skip the Server reap.
       }
@@ -375,16 +388,27 @@ export function createPortalStop(
       if (forced) {
         try {
           child.kill('SIGKILL');
-          exitCode = await waitForExit(child, FORCE_EXIT_TIMEOUT_MS);
+          exitCode = await waitForExit(
+            child,
+            exitTimeoutMs ?? FORCE_EXIT_TIMEOUT_MS,
+          );
         } catch {
           // The exit remains unconfirmed; retain the scene even without PIDs.
         }
       }
       // Child exit may beat the final log chunk. A Server sharing the pipe
       // can also keep it open; bound the drain and retain an uncertain scene.
-      await withDeadline(stdoutPump, 2000, 'Portal stdout drain').catch(() => {
+      const outputResults = await withDeadline(
+        drained,
+        2000,
+        'Portal output drain',
+      ).catch(() => undefined);
+      if (
+        outputResults === undefined ||
+        outputResults.some((result) => result.status === 'rejected')
+      ) {
         forced = true;
-      });
+      }
       for (const pid of serverPids) {
         if (isProcessAlive(pid)) {
           // A Server outliving the Portal must not become an orphan writer;
@@ -393,7 +417,8 @@ export function createPortalStop(
           killQuietly(pid);
         }
       }
-      const exitDeadline = Date.now() + SERVER_EXIT_TIMEOUT_MS;
+      const exitDeadline =
+        Date.now() + (exitTimeoutMs ?? SERVER_EXIT_TIMEOUT_MS);
       while (
         [...serverPids].some((pid) => isProcessAlive(pid)) &&
         Date.now() < exitDeadline
