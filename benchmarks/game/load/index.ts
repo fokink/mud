@@ -226,12 +226,15 @@ async function main(): Promise<void> {
       resources = sampler?.stop();
     });
     await captureCleanup(async () => {
-      const leftovers = await stopGenerators(generators);
+      const { leftovers, progressFailures } = await stopGenerators(generators);
       if (leftovers.length > 0) {
         const reason = `generator pid(s) ${leftovers.join(', ')} did not exit`;
         keepReasons.push(reason);
-        throw new Error(`load benchmark cleanup failed: ${reason}`);
+        cleanupFailures.push(
+          new Error(`load benchmark cleanup failed: ${reason}`),
+        );
       }
+      cleanupFailures.push(...progressFailures);
     });
     await captureCleanup(async () => {
       backlog = await finishBacklog?.();

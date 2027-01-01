@@ -337,10 +337,23 @@ async function waitForExit(
 /** Unconfirmed generators can still write their results under the scratch tree. */
 export async function stopGenerators(
   generators: readonly StoppableGenerator[],
-): Promise<readonly number[]> {
+): Promise<{
+  readonly leftovers: readonly number[];
+  readonly progressFailures: readonly unknown[];
+}> {
+  // A closed stdout must not interrupt either signal wait or hide live writers.
+  const progressFailures: unknown[] = [];
+  function progress(line: string): void {
+    try {
+      write(line);
+    } catch (error) {
+      progressFailures.push(error);
+    }
+  }
+
   const pending = generators.filter((handle) => !handle.status.exited);
   if (pending.length > 0) {
-    write(
+    progress(
       `cleanup: stopping ${pending.length} generator process(es) with SIGTERM`,
     );
     for (const handle of pending) {
@@ -362,7 +375,7 @@ export async function stopGenerators(
       }
     }
     if (survivors.length > 0) {
-      write(
+      progress(
         `cleanup: SIGKILLed ${survivors.length} generator process(es) after the SIGTERM wait`,
       );
       await Promise.all(
@@ -374,8 +387,8 @@ export async function stopGenerators(
     .filter((handle) => !handle.status.exited)
     .map((handle) => handle.child.pid);
   const exited = generators.length - leftovers.length;
-  write(
+  progress(
     `cleanup: generators ${generators.length === 0 ? 'none' : `${exited}/${generators.length} exited`}`,
   );
-  return leftovers;
+  return { leftovers, progressFailures };
 }

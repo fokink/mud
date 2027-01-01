@@ -39,19 +39,22 @@ test('generator cleanup reports only PIDs that outlast both signal waits', async
     await advanceTimersByTime(1);
     expect(signals.slice(3)).toEqual(['456:SIGKILL', '789:SIGKILL']);
     await advanceTimersByTime(3000);
-    expect(await stopping).toEqual([789]);
+    expect(await stopping).toEqual({ leftovers: [789], progressFailures: [] });
   });
 });
 
 const loadTimeoutMs = portalStopBudgetMs() + 35_000;
 
 test.each([
-  { external: false, keep: false },
-  { external: true, keep: false },
-  { external: true, keep: true },
+  { external: false, keep: false, closeAfter: '' },
+  { external: true, keep: false, closeAfter: '' },
+  { external: true, keep: true, closeAfter: '' },
+  { external: false, keep: false, closeAfter: 'spawn' },
+  { external: true, keep: false, closeAfter: 'SIGTERM' },
+  { external: true, keep: false, closeAfter: 'SIGKILL' },
 ])(
-  'load retains scratch and reports setup and surviving generator failures (external=$external, keep=$keep)',
-  ({ external, keep }) => {
+  'load retains scratch and reports setup and surviving generator failures (external=$external, keep=$keep, closeAfter=$closeAfter)',
+  ({ external, keep, closeAfter }) => {
     const sandbox = tempDatabase();
     try {
       const child = Bun.spawnSync({
@@ -61,6 +64,7 @@ test.each([
           '--preload',
           join(import.meta.dir, '../fixtures/load-stuck-generator.ts'),
           join(import.meta.dir, '../../../game/load/index.ts'),
+          closeAfter,
         ],
         env: {
           TMPDIR: sandbox.directory,
@@ -75,15 +79,23 @@ test.each([
       const output = child.stdout.toString();
       const reason = 'generator pid(s) 9876 did not exit';
       expect(child.exitCode).toBe(1);
-      expect(child.stderr.toString()).toBe(
-        `load benchmark failed: injected generator setup failure; load benchmark cleanup failed: ${reason}\n`,
-      );
+      const diagnostic = `load benchmark failed: injected generator setup failure; load benchmark cleanup failed: ${reason}`;
+      const stderr = child.stderr.toString();
+      if (closeAfter) {
+        expect(stderr).toContain('waited for SIGTERM\nwaited for SIGKILL\n');
+        expect(stderr).toContain(diagnostic);
+        expect(stderr).toContain('EBADF');
+      } else {
+        expect(stderr).toBe(`${diagnostic}\n`);
+      }
       const retained = readdirSync(sandbox.directory);
       expect(retained).toHaveLength(1);
       const scratch = join(sandbox.directory, retained[0]);
-      expect(output).toContain(
-        `cleanup: kept ${scratch} (${keep ? 'LOAD_KEEP=1; ' : ''}${reason})`,
-      );
+      if (!closeAfter) {
+        expect(output).toContain(
+          `cleanup: kept ${scratch} (${keep ? 'LOAD_KEEP=1; ' : ''}${reason})`,
+        );
+      }
       expect(existsSync(join(scratch, 'results'))).toBe(true);
       expect(existsSync(join(scratch, 'data'))).toBe(!external);
       expect(output).not.toContain('summary:');
