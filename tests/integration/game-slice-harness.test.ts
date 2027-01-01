@@ -18,7 +18,10 @@ import {
   stopBudgetMs,
 } from './support/game-slice-harness.ts';
 import type { RunningPortal } from './support/game-slice-harness.ts';
-import { realProcessTestTimeout } from './support/two-process-harness.ts';
+import {
+  killPids,
+  realProcessTestTimeout,
+} from './support/two-process-harness.ts';
 
 const FIXTURE_EXIT_TIMEOUT_MS = 1000;
 const STARTUP_EXIT_TIMEOUT_MS = 100;
@@ -284,20 +287,37 @@ describe('game slice Portal lifecycle checks', () => {
         }
         expect(existsSync(database.directory)).toBe(replacement !== undefined);
       } finally {
-        if (replacement !== undefined) {
-          replacement.kill('SIGKILL');
-          await withDeadline(
-            replacement.exited,
-            FIXTURE_EXIT_TIMEOUT_MS,
-            'replacement Server exit',
-          );
+        const portalPid = Number(observed[0]);
+        const needsPortalReap =
+          Number.isSafeInteger(portalPid) &&
+          portalPid > 0 &&
+          isProcessAlive(portalPid);
+        try {
+          if (needsPortalReap) {
+            killPids([portalPid]);
+            await waitForProcessExits(
+              [portalPid],
+              FIXTURE_EXIT_TIMEOUT_MS,
+              'startup observer Portal exit',
+            );
+          }
+        } finally {
+          if (replacement !== undefined) {
+            replacement.kill('SIGKILL');
+            await withDeadline(
+              replacement.exited,
+              FIXTURE_EXIT_TIMEOUT_MS,
+              'replacement Server exit',
+            );
+          }
         }
-        database.remove();
+        // Preserve the orphan scene if the harness failed to stop the Portal.
+        if (!needsPortalReap || replacement === undefined) database.remove();
       }
     },
     realProcessTestTimeout({
       waitsMs: [startPortalBudgetMs(FIXTURE_EXIT_TIMEOUT_MS)],
-      cleanupMs: FIXTURE_EXIT_TIMEOUT_MS,
+      cleanupMs: 2 * FIXTURE_EXIT_TIMEOUT_MS,
     }),
   );
 
