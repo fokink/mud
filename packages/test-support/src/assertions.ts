@@ -13,7 +13,11 @@ export async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
 
 const TIMED_OUT = Symbol('timed out');
 
-/** Rejects with `${description} within ${timeoutMs}ms` if `promise` is slower. */
+/**
+ * Rejects with `${description} within ${timeoutMs}ms` if `promise` is slower.
+ * This bounds the wait, not the work. The caller still owns cancellation and
+ * must await cleanup before the test finishes, even on timeout.
+ */
 export function withDeadline<T>(
   promise: Promise<T>,
   timeoutMs: number,

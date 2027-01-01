@@ -14,7 +14,11 @@ export async function advanceTimersByTime(ms: number): Promise<void> {
   await nextTurn();
 }
 
-/** Own the fake clock for one operation, including its failure path. */
+/**
+ * Serial tests only. Bun's fake clock affects every test in the same global,
+ * even those expecting real time. The guard rejects a second owner; cleanup
+ * in `finally` or `afterEach` cannot isolate tests that overlap.
+ */
 export async function withFakeTimers<T>(run: () => Promise<T>): Promise<T> {
   if (vi.isFakeTimers()) {
     throw new Error('Fake timers are already active');

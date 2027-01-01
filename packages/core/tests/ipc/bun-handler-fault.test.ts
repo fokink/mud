@@ -34,7 +34,8 @@ if (process.argv[1] === 'replay') {
 `;
 
 describe('real process handler faults', () => {
-  test.each(['arrival', 'replay'])(
+  // Each row owns a child: the process-level message listener lives there.
+  test.concurrent.each(['arrival', 'replay'])(
     'the Server endpoint handles a fault during %s, cleans up, and exits with failure',
     async (delivery) => {
       const disconnected = Promise.withResolvers<void>();

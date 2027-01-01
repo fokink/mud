@@ -81,8 +81,10 @@ function expectGone(pid: number): void {
   expect(code).toBe('ESRCH');
 }
 
+// Each switch owns its SQLite directory, ephemeral listener and Server PIDs.
+// Check ordering against that Portal's log, never against elapsed wall time.
 describe('version switch with real processes', () => {
-  test(
+  test.concurrent(
     'switchTo replaces the Server without dropping a live WebSocket',
     async () => {
       const database = tempDatabase({ prefix: 'mud-version-switch-' });
@@ -235,7 +237,7 @@ describe('version switch with real processes', () => {
     }),
   );
 
-  test(
+  test.concurrent(
     'a replacement that fails to boot is rejected and leaves the old process serving',
     async () => {
       const database = tempDatabase({ prefix: 'mud-version-switch-' });
