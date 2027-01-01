@@ -16,11 +16,14 @@
 
 跨包复用的辅助函数放在 [`@fokink/mud-test-support`](../packages/test-support/src/index.ts)，只以 `workspace:*` 声明在 `devDependencies` 中。生产代码和示例的非测试代码不得依赖测试目录、`bun:test` 或共享测试包。基准的非测试代码中，只有 [lint 规则](../.oxlintrc.json)列出的文件可按名静态导入指定工具。
 
+为便于静态检查，示例和基准的非测试代码不得使用 `require()` 或 `createRequire()`；[动态 `import()`](../tests/architecture/restrict-test-support-imports.ts) 只接受字符串字面量，且不得指向共享测试包。
+
 ## 让每个用例都能单独运行
 
 每例创建自己的实例、连接、子进程和观察器。不要让前一个用例负责准备数据，也不要假设另一个文件还没开始运行。
 
-- **端口**：真实回环监听绑定 `127.0.0.1:0`，把监听器返回的实际端口传给客户端。不要先找一个空闲端口再重新绑定，期间别的用例可能抢先占用。
+- **普通回环监听**：绑定 `127.0.0.1:0`，把监听器返回的实际端口传给客户端。不要先找空闲端口再绑定，以免被别的用例抢占。
+- **重绑同一端口**：验证 [`EADDRINUSE` 后重试](../packages/connector-telnet/tests/telnet-transport.lifecycle.test.ts)等场景时，各次绑定都用 [`rebindHostname()`](../packages/test-support/src/process.ts) 返回的同一地址。它依赖 Linux 的 `127/8` 回环路由，按 PID 生成独立地址，避免并行测试进程抢占刚释放的端口。
 - **文件和数据**：用 `mkdtemp` 为每例创建临时目录。SQLite 可直接用 [tempDatabase](../packages/test-support/src/temp-db.ts)，关库后调用 `remove()`。不要共享数据库表或结果目录。
 - **全局状态**：不要共享可变的模块变量、`process.env`、工作目录（`cwd`）、spy 或 mock。优先给子进程单独传 `env` 和 `cwd`。必须改全局状态时，保持串行并恢复原值；`beforeEach`、`afterEach` 只是钩子，不会隔离全局状态。
 
