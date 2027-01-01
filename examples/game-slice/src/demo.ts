@@ -69,7 +69,7 @@ function assert(condition: unknown, message: string): asserts condition {
 
 // The demo shares its rooms with other players. Match the whole action before
 // consuming the event, including when it arrived before the command response.
-function greetingFrom(player: string) {
+export function greetingFrom(player: string) {
   return ({ event, payload }: GameEvent): boolean => {
     if (
       event !== 'room.say' ||
@@ -262,9 +262,11 @@ async function main(): Promise<void> {
   write('demo: all assertions passed');
 }
 
-try {
-  await main();
-} catch (error) {
-  writeError(`demo failed: ${messageOf(error)}`);
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    writeError(`demo failed: ${messageOf(error)}`);
+    process.exitCode = 1;
+  }
 }

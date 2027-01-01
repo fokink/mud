@@ -9,10 +9,21 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { withDeadline } from '@fokink/mud-test-support';
+import { rejectionOf, withDeadline } from '@fokink/mud-test-support';
 
-import { SERVER_EXIT_TIMEOUT_MS } from '../../examples/game-slice/hot-switch/config.ts';
-import { cleanUp } from '../../examples/game-slice/hot-switch/lifecycle.ts';
+import {
+  FORCE_EXIT_TIMEOUT_MS,
+  PORTAL_READY_TIMEOUT_MS,
+  SERVER_EXIT_TIMEOUT_MS,
+} from '../../examples/game-slice/hot-switch/config.ts';
+import {
+  cleanUp,
+  finish,
+} from '../../examples/game-slice/hot-switch/lifecycle.ts';
+import {
+  awaitPortalReady,
+  spawnPortal,
+} from '../../examples/game-slice/hot-switch/portal.ts';
 import type {
   PortalProcessHandle,
   RunningPortal,
@@ -25,6 +36,19 @@ import {
   WORKSPACE,
 } from './support/game-slice-hot-switch.lifecycle.ts';
 import { realProcessTestTimeout } from './support/two-process-harness.ts';
+
+function trackFixture(
+  child: PortalProcessHandle['child'],
+  dataDirectory: string,
+): PortalProcessHandle {
+  // Keep the real stdout pump, killNow and EOF barrier, replacing only the entry point.
+  const spawn = spyOn(Bun, 'spawn').mockReturnValueOnce(child);
+  try {
+    return spawnPortal(dataDirectory);
+  } finally {
+    spawn.mockRestore();
+  }
+}
 
 describe('hot-switch drill lifecycle', () => {
   test.each([
@@ -102,21 +126,19 @@ describe('hot-switch drill lifecycle', () => {
         stdout: 'pipe',
         stderr: 'inherit',
       });
-      const spawned: PortalProcessHandle = {
-        child,
-        logPids: new Set(),
-        grantedPid: undefined,
-        ready: Promise.resolve({ url: '', controlUrl: '' }),
-        pump: Promise.resolve(),
-        killNow: () => {
-          if (child.exitCode === null) child.kill('SIGKILL');
-        },
-        waitExited: async () => {
-          await child.exited;
-          return true;
-        },
-      };
       try {
+        const spawned = trackFixture(child, dataDirectory);
+        void spawned.ready.catch(() => undefined);
+        if (outcome === 'exit 1') {
+          // cleanUp calls killNow immediately; let the nonzero exit win first.
+          await withDeadline(
+            child.exited,
+            UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+            'natural Portal failure',
+          );
+          expect(child.exitCode).toBe(1);
+          expect(child.signalCode).toBeNull();
+        }
         const problems = await cleanUp({
           run: undefined,
           portal: undefined,
@@ -124,10 +146,16 @@ describe('hot-switch drill lifecycle', () => {
           dataDirectory,
           startupFailure: true,
         });
+        if (outcome === 'SIGKILL') {
+          expect(child.exitCode).toBeNull();
+          expect(child.signalCode).toBe('SIGKILL');
+        }
         expect(existsSync(dataDirectory)).toBe(true);
         expect(problems.join('\n')).toContain(`preserved ${dataDirectory}`);
       } finally {
-        if (child.exitCode === null) child.kill('SIGKILL');
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
         await withDeadline(
           child.exited,
           UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
@@ -136,6 +164,115 @@ describe('hot-switch drill lifecycle', () => {
         rmSync(dataDirectory, { recursive: true, force: true });
       }
     },
+    realProcessTestTimeout({
+      waitsMs: [
+        UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+        FORCE_EXIT_TIMEOUT_MS,
+        SERVER_EXIT_TIMEOUT_MS,
+      ],
+      cleanupMs: UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+    }),
+  );
+
+  test.each(['live Server', 'no Server'] as const)(
+    'finish after an unready Portal exits zero (%s)',
+    async (outcome) => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-startup-zero-'));
+      const previousExitCode = process.exitCode ?? 0;
+      using output = spyOn(support, 'write').mockReturnValue(undefined);
+      using errors = spyOn(support, 'writeError').mockReturnValue(undefined);
+      let server: Bun.Subprocess<'ignore', 'ignore', 'inherit'> | undefined;
+      let child: PortalProcessHandle['child'] | undefined;
+      try {
+        let line = '';
+        if (outcome === 'live Server') {
+          server = Bun.spawn({
+            cmd: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
+            stdin: 'ignore',
+            stdout: 'ignore',
+            stderr: 'inherit',
+          });
+          line = JSON.stringify({
+            msg: 'server process ready',
+            pid: server.pid,
+          });
+        }
+        child = Bun.spawn({
+          cmd: [process.execPath, '-e', 'console.log(process.argv[1])', line],
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'inherit',
+        });
+        await withDeadline(
+          child.exited,
+          UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+          'unready Portal exit',
+        );
+        expect(child.exitCode).toBe(0);
+        expect(child.signalCode).toBeNull();
+        const handle = trackFixture(child, dataDirectory);
+        const failure = await rejectionOf(awaitPortalReady(handle));
+        expect(failure.message).toContain('portal stdout closed');
+        expect(handle.grantedPid).toBeUndefined();
+        if (server !== undefined) {
+          expect([...handle.logPids]).toEqual([server.pid]);
+          // Reap before finish: its second killNow cannot rediscover the forced exit.
+          await withDeadline(
+            server.exited,
+            UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+            'Server reaped at readiness failure',
+          );
+          expect(server.exitCode).toBeNull();
+          expect(server.signalCode).toBe('SIGKILL');
+        }
+        await finish({
+          run: undefined,
+          portal: undefined,
+          process: handle,
+          dataDirectory,
+          elapsedMs: 1,
+          preRunFailure: failure.message,
+        });
+        expect(process.exitCode).toBe(1);
+        if (server !== undefined) {
+          expect(existsSync(dataDirectory)).toBe(true);
+          expect(errors.mock.calls.flat().join('\n')).toContain(
+            `preserved ${dataDirectory}`,
+          );
+          expect(output).not.toHaveBeenCalledWith(
+            `cleanup: removed ${dataDirectory}`,
+          );
+        } else {
+          expect(existsSync(dataDirectory)).toBe(false);
+          expect(errors).not.toHaveBeenCalled();
+          expect(output).toHaveBeenCalledWith(
+            `cleanup: removed ${dataDirectory}`,
+          );
+        }
+      } finally {
+        process.exitCode = previousExitCode;
+        for (const fixture of [child, server]) {
+          if (fixture?.exitCode === null && fixture.signalCode === null) {
+            fixture.kill('SIGKILL');
+          }
+        }
+        await withDeadline(
+          Promise.all([child?.exited, server?.exited]),
+          UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+          'startup fixtures exit',
+        );
+        rmSync(dataDirectory, { recursive: true, force: true });
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [
+        2 * UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+        PORTAL_READY_TIMEOUT_MS,
+        2 * FORCE_EXIT_TIMEOUT_MS, // awaitPortalReady and finish each wait for EOF.
+        SERVER_EXIT_TIMEOUT_MS,
+      ],
+      cleanupMs: UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+    }),
   );
 
   test(
@@ -154,6 +291,7 @@ describe('hot-switch drill lifecycle', () => {
         grantedPid: undefined,
         ready: Promise.resolve({ url: '', controlUrl: '' }),
         pump: Promise.resolve(),
+        forcedServerCleanup: false,
         killNow: () => child.kill('SIGKILL'),
         waitExited: () => Promise.resolve(false),
       };

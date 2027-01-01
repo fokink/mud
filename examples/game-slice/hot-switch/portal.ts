@@ -43,6 +43,8 @@ export interface PortalProcessHandle {
     readonly controlUrl: string;
   }>;
   readonly pump: Promise<void>;
+  /** Remains true across the readiness failure and the subsequent cleanup. */
+  readonly forcedServerCleanup: boolean;
   killNow(): void;
   /** True when the Portal exited and inherited stdout reached EOF within the bound. */
   waitExited(timeoutMs: number): Promise<boolean>;
@@ -83,13 +85,6 @@ async function waitForExit(
   }
 }
 
-function killChildAndPids(child: PortalProcess, pids: Iterable<number>): void {
-  child.kill('SIGKILL');
-  for (const pid of pids) {
-    killQuietly(pid);
-  }
-}
-
 /**
  * Spawns the Portal and starts reading its stdout synchronously. The handle is
  * returned before the child is ready, so a signal in the startup window can
@@ -113,6 +108,7 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
   });
 
   const logPids = new Set<number>();
+  let forcedServerCleanup = false;
   let grantedPid: number | undefined;
   const ready = Promise.withResolvers<{
     readonly url: string;
@@ -173,8 +169,14 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
     },
     ready: ready.promise,
     pump,
+    get forcedServerCleanup() {
+      return forcedServerCleanup;
+    },
     killNow: () => {
-      killChildAndPids(child, logPids);
+      child.kill('SIGKILL');
+      for (const pid of logPids) {
+        if (killQuietly(pid)) forcedServerCleanup = true;
+      }
     },
     waitExited: async (timeoutMs) => {
       try {

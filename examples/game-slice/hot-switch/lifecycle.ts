@@ -127,7 +127,7 @@ export interface CleanupOptions {
   readonly portal: RunningPortal | undefined;
   readonly process?: PortalProcessHandle;
   readonly dataDirectory: string;
-  /** A pre-ready failure must not treat a signaled child as clean. */
+  /** Normal cleanup of a failed startup requires an unforced zero exit. */
   readonly startupFailure?: boolean;
 }
 
@@ -151,12 +151,12 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
         spawned.logPids,
         Date.now() + SERVER_EXIT_TIMEOUT_MS,
       );
-      // `waitExited` only proves that the Portal and inherited stdout ended;
-      // Bun reports a signal as e.g. exited=137 with exitCode=null. When startup
-      // itself failed, only a real zero exit permits removing the evidence.
-      exitsConfirmed = options.startupFailure
-        ? exited && exitCode === 0 && survivors.length === 0
-        : exited && survivors.length === 0;
+      exitsConfirmed = exited && survivors.length === 0;
+      // A signal leaves exitCode null. Even a real zero exit can hide a Server
+      // that awaitPortalReady already had to kill before finish ran.
+      if (options.startupFailure) {
+        cleanExit = exitCode === 0 && !spawned.forcedServerCleanup;
+      }
     } catch (error) {
       problems.push(
         `cleanup: could not stop the starting Portal: ${messageOf(error)}`,

@@ -15,6 +15,7 @@ import {
   GameClient,
   GameClientError,
 } from '../../examples/game-slice/src/client-lib.ts';
+import { greetingFrom } from '../../examples/game-slice/src/demo.ts';
 import { gameExtension } from '../../examples/game-slice/src/game.ts';
 import {
   clearPlayerSessionIfHolder,
@@ -343,6 +344,19 @@ describe('game slice demo against a real Portal', () => {
       cleanupMs: stopBudgetMs() + cleanupPortalBudgetMs(),
     }),
   );
+});
+
+test('demo greeting accepts v1 and v2 but not v3', () => {
+  const matches = greetingFrom('alice');
+  const accepts = (text: string): boolean =>
+    matches({
+      eventId: 'say:0',
+      event: 'room.say',
+      payload: { from: 'alice', text },
+    });
+  expect(accepts('[v3] hello bob')).toBe(false);
+  expect(accepts('[v2] hello bob')).toBe(true);
+  expect(accepts('hello bob')).toBe(true);
 });
 
 describe('game slice demo cleanup', () => {
