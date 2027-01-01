@@ -15,6 +15,7 @@ import {
   Histogram,
   eventWindowIndex,
   goStartMsOf,
+  isLoadSender,
   maxEventWindowIndex,
   measurementWindow,
   parseLoadResultJson,
@@ -85,6 +86,22 @@ function loadConfig(clients: number, senders: number): MainConfig {
 }
 
 describe('generator plans', () => {
+  test('sender names must be canonical and in the sending prefix of their global partition', () => {
+    const layout = loadConfig(10, 6);
+    expect(isLoadSender('load-0-3', layout)).toBe(true);
+    expect(isLoadSender('load-1-1', layout)).toBe(true);
+    for (const name of [
+      'load-0-4',
+      'load-1-2',
+      'load-2-0',
+      'load-3-0',
+      'load-00-0',
+      'load-1-01',
+    ]) {
+      expect(isLoadSender(name, layout)).toBe(false);
+    }
+  });
+
   test('allocates senders by global order across generator boundaries', () => {
     const plans = planGenerators(loadConfig(10, 6), '/tmp/load-results');
 
@@ -119,20 +136,23 @@ interface LoadResultFixture extends Record<string, unknown> {
   readonly events: Record<string, unknown>;
 }
 
-function loadResultFixture(): LoadResultFixture {
+function loadResultFixture(senders: 0 | 1 = 1): LoadResultFixture {
   const histogram = emptyResultHistogram();
   const command = (): unknown => ({ count: 0, errors: 0, histogram });
+  const who = new Histogram();
+  if (senders > 0) who.record(1000);
   return {
     version: 1,
     generator: 0,
     clients: 2,
-    senders: 1,
+    senders,
+    measuredSenders: senders,
     setupMs: 5,
     measuredFromMs: 10,
     measuredUntilMs: 20,
     commands: {
       look: command(),
-      who: command(),
+      who: { count: who.count, errors: 0, histogram: who.toJson() },
       move: command(),
       say: command(),
     },
@@ -172,7 +192,7 @@ describe('load result parsing', () => {
   });
 
   test('a listener-only generator preserves zero senders', () => {
-    const result = { ...loadResultFixture(), senders: 0 };
+    const result = loadResultFixture(0);
 
     expect(parseLoadResultJson(result).senders).toBe(0);
   });
@@ -704,6 +724,69 @@ describe('load result count conservation', () => {
     expect(() => parseLoadResultJson(bad)).toThrow('commands.look.count');
     expect(() => aggregateResults([bad])).toThrow('commands.look.count');
     expect(() => parseLoadResultJson(null)).toThrow('not an object');
+  });
+
+  test('rejects a valid report with a missing sender even when another sender made multiple calls', () => {
+    const histogram = new Histogram();
+    histogram.record(1000);
+    histogram.record(2000);
+    const bad = {
+      ...result,
+      senders: 2,
+      measuredSenders: 1,
+      measurementValid: true,
+      commands: {
+        ...commands,
+        look: { count: 2, errors: 0, histogram: histogram.toJson() },
+      },
+    };
+    expect(() => parseLoadResultJson(bad)).toThrow('measurementValid');
+    expect(() => aggregateResults([bad])).toThrow('measurementValid');
+  });
+
+  test('rejects a valid report with no measured commands', () => {
+    const bad = { ...parseLoadResultJson(loadResultFixture(0)), senders: 1 };
+    for (const measuredSenders of [0, 1]) {
+      const contradictory = { ...bad, measuredSenders };
+      expect(() => parseLoadResultJson(contradictory)).toThrow(
+        'measurementValid',
+      );
+      expect(() => aggregateResults([contradictory])).toThrow(
+        'measurementValid',
+      );
+    }
+  });
+
+  test('rejects matching command and histogram counts with empty buckets before merging', () => {
+    const histogram = { ...commands.look.histogram, count: 100 };
+    const bad = {
+      ...result,
+      commands: {
+        ...commands,
+        look: { ...commands.look, count: 100, histogram },
+      },
+    };
+    expect(() => parseLoadResultJson(bad)).toThrow(
+      'does not match its buckets',
+    );
+    expect(() => aggregateResults([bad])).toThrow('does not match its buckets');
+  });
+
+  test('direct aggregation rejects a sparse histogram even when its populated buckets sum to the count', () => {
+    const counts: number[] = [];
+    counts[1] = 100; // Bucket zero is missing, not a zero count.
+    counts.push(...commands.look.histogram.counts.slice(2));
+    const histogram = { ...commands.look.histogram, counts, count: 100 };
+    const bad = {
+      ...result,
+      commands: {
+        ...commands,
+        look: { ...commands.look, count: 100, histogram },
+      },
+    };
+    const missing = 'commands.look.histogram.counts[0]';
+    expect(() => parseLoadResultJson(bad)).toThrow(missing);
+    expect(() => aggregateResults([bad])).toThrow(missing);
   });
 
   test('rejects inconsistent error, event, say and window counts', () => {

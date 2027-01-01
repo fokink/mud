@@ -22,7 +22,7 @@ import {
   assertAccounting,
   disconnected,
   totalCounts,
-  maxEventWindowIndex,
+  parseLoadResultJson,
   roomForIndex,
   mixText,
 } from './support.ts';
@@ -126,7 +126,15 @@ export function aggregateResults(
     rooms: {},
   };
   const eventWindows = new Map<number, AggregateEventWindow>();
-  for (const result of results) {
+  for (const input of results) {
+    // Direct callers must satisfy the same per-generator checks as result
+    // files, including bucket sums before any histograms can mask each other.
+    const result = parseLoadResultJson(input);
+    if (!result.measurementValid) {
+      throw new Error(
+        `generator ${result.generator} reported an invalid measurement`,
+      );
+    }
     aggregate.generators += 1;
     aggregate.clients += result.clients;
     aggregate.senders += result.senders;
@@ -159,26 +167,7 @@ export function aggregateResults(
     events.lateEpoch += partEvents.lateEpoch;
     events.unparsed += partEvents.unparsed;
     events.histogram.mergeJson(partEvents.histogram);
-    const maximum = maxEventWindowIndex(
-      result.measuredFromMs,
-      result.measuredUntilMs,
-    );
-    let windowSamples = 0;
     for (const part of partEvents.windows) {
-      if (part.index > maximum) {
-        throw new Error(
-          `generator ${result.generator} event window ${part.index} exceeds its measurement window (max ${maximum})`,
-        );
-      }
-      const expectedFromMs =
-        result.measuredFromMs + part.index * EVENT_WINDOW_MS;
-      const expectedUntilMs = expectedFromMs + EVENT_WINDOW_MS;
-      if (part.fromMs !== expectedFromMs || part.untilMs !== expectedUntilMs) {
-        throw new Error(
-          `generator ${result.generator} event window ${part.index} spans ${part.fromMs}-${part.untilMs} ms, expected ${expectedFromMs}-${expectedUntilMs} ms from its measurement start`,
-        );
-      }
-      windowSamples += part.histogram.count;
       const known = eventWindows.get(part.index);
       if (known === undefined) {
         const histogram = new Histogram();
@@ -198,12 +187,6 @@ export function aggregateResults(
         known.histogram.mergeJson(part.histogram);
       }
     }
-    if (windowSamples !== partEvents.received) {
-      throw new Error(
-        `generator ${result.generator} event windows hold ${windowSamples} samples but it reported ${partEvents.received} received events`,
-      );
-    }
-    assertAccounting(result);
     mergeCounts(aggregate.errors, result.errors);
     mergeCounts(aggregate.initialRooms, result.initialRooms);
     mergeCounts(aggregate.rooms, result.rooms);
@@ -293,10 +276,10 @@ export function observedGaps(
     expected += count * Math.max(0, (initialRooms[room] ?? 0) - 1);
   }
   if (expected === 0) return undefined;
-  return Math.max(
-    events.gaps,
-    expected - (events.received - events.duplicates),
-  );
+  // Wrong-room arrivals are latency samples, but never enter deduplication
+  // and cannot stand in for a delivery to a fixed same-room receiver.
+  const unique = events.received - events.staleRoom - events.duplicates;
+  return Math.max(events.gaps, expected - unique);
 }
 
 function gapText(aggregate: Aggregate, config: MainConfig): string {
@@ -337,7 +320,7 @@ export function printPerGenerator(results: readonly LoadResultJson[]): void {
       0,
     );
     write(
-      `  ${result.generator}: clients ${integerText(result.clients)} (senders ${integerText(result.senders)}, listeners ${integerText(result.clients - result.senders)}), setup ${(result.setupMs / 1000).toFixed(2)} s, window ${((result.measuredUntilMs - result.measuredFromMs) / 1000).toFixed(2)} s, ops ${integerText(successes)}, errors ${integerText(totalCounts(result.errors))}, disconnects: ${connectionText('senders', result.senders, result.senderDisconnects)}; ${connectionText('listeners', result.clients - result.senders, result.listenerDisconnects)}; valid ${result.measurementValid}`,
+      `  ${result.generator}: clients ${integerText(result.clients)} (senders ${integerText(result.senders)}, listeners ${integerText(result.clients - result.senders)}), setup ${(result.setupMs / 1000).toFixed(2)} s, window ${((result.measuredUntilMs - result.measuredFromMs) / 1000).toFixed(2)} s, ops ${integerText(successes)}, errors ${integerText(totalCounts(result.errors))}, disconnects: ${connectionText('senders', result.senders, result.senderDisconnects)}; ${connectionText('listeners', result.clients - result.senders, result.listenerDisconnects)}; measured senders ${result.measuredSenders}/${result.senders}; valid ${result.measurementValid}`,
     );
   }
 }

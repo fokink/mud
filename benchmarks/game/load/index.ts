@@ -205,7 +205,7 @@ async function main(): Promise<void> {
     );
     const setupStartedMs = Date.now();
     for (const plan of plans) {
-      generators.push(spawnGenerator(plan, url, config.shared));
+      generators.push(spawnGenerator(plan, url, config));
     }
     await waitForReady(generators);
     write(
@@ -224,7 +224,7 @@ async function main(): Promise<void> {
     printPerGenerator(results);
     if (results.some((result) => !result.measurementValid)) {
       throw new Error(
-        'invalid measurement: disconnected clients or no sender entered the measurement window',
+        'invalid measurement: disconnected clients or a sender issued no command in the measurement window',
       );
     }
     const aggregate = aggregateResults(results);

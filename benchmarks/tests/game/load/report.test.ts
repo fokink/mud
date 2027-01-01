@@ -61,6 +61,7 @@ function aggregateOf(options: {
     generator: 0,
     clients: 2,
     senders: 1,
+    measuredSenders: 1,
     setupMs: 1,
     measuredFromMs: FROM_MS,
     measuredUntilMs: FROM_MS + 10_000,
@@ -226,7 +227,7 @@ describe('latency above the histogram range', () => {
 });
 
 test('no comparable receiver yields n/a; only fixed rooms can reconcile missing tails', () => {
-  const aggregate = aggregateOf({ eventNs: [1000, 2000] });
+  const aggregate = aggregateOf({ lookNs: [1000], eventNs: [1000, 2000] });
   expect(buildSummary(aggregate, CONFIG)).toContain(
     'observed sequence gaps n/a',
   );
@@ -254,7 +255,7 @@ test('no comparable receiver yields n/a; only fixed rooms can reconcile missing 
 });
 
 test('initial and time-weighted window occupancy are distinct from final rooms', () => {
-  const aggregate = aggregateOf({});
+  const aggregate = aggregateOf({ lookNs: [1000] });
   aggregate.roomMs.square = 15000;
   aggregate.roomMs.market = 5000;
   aggregate.rooms.square = 1;

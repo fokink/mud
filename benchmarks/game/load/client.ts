@@ -32,9 +32,12 @@ import {
   clientName,
   effectiveThinkMs,
   envIntegerRequired,
+  generatorAllocation,
   goStartMsOf,
+  isLoadSender,
   measurementWindow,
   pickCommand,
+  readLoadLayout,
   readSharedLoadConfig,
   roomForIndex,
 } from './support.ts';
@@ -43,17 +46,17 @@ import type {
   CommandResultJson,
   Disconnects,
   EventResultJson,
+  LoadLayout,
   LoadResultJson,
   SharedLoadConfig,
 } from './support.ts';
 
 /**
- * One load generator process: it owns `LOAD_GENERATOR_CLIENTS` WebSocket
- * clients for the whole run, so those clients share this event loop and no
- * other process's. The coordinator gives it a room target and result path,
+ * One load generator process owns one contiguous partition of clients for
+ * the whole run. The coordinator gives it the global layout and result path,
  * waits for the `ready` line, then releases the measurement barrier over
- * stdin. The first `LOAD_GENERATOR_SENDERS` local clients run the command
- * loop; the rest stay connected, drain events and send nothing.
+ * stdin. Each process uses the same partition rule to recognize senders
+ * locally and in events from other processes.
  *
  * `game-slice` has no separate `who` handler; the interactive client maps
  * `who` to `game.look` and prints the player list. This generator does the
@@ -78,6 +81,7 @@ const ROOM_GRAPH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 
 interface GeneratorConfig {
   readonly shared: SharedLoadConfig;
+  readonly layout: LoadLayout;
   readonly url: string;
   readonly generator: number;
   readonly clients: number;
@@ -96,20 +100,20 @@ function readGeneratorConfig(): GeneratorConfig {
   if (resultFile === undefined || resultFile.length === 0) {
     throw new Error('LOAD_GENERATOR_RESULT is required by a load generator');
   }
-  const clients = envIntegerRequired('LOAD_GENERATOR_CLIENTS', 1);
-  const senders = envIntegerRequired('LOAD_GENERATOR_SENDERS', 0);
-  if (senders > clients) {
-    throw new Error(
-      `LOAD_GENERATOR_SENDERS (${senders}) must not exceed LOAD_GENERATOR_CLIENTS (${clients})`,
-    );
+  const layout = readLoadLayout();
+  const generator = envIntegerRequired('LOAD_GENERATOR_INDEX', 0);
+  if (generator >= layout.generators) {
+    throw new Error('LOAD_GENERATOR_INDEX is outside LOAD_GENERATORS');
   }
+  const { clients, senders, offset } = generatorAllocation(layout, generator);
   return {
     shared,
+    layout,
     url: shared.externalUrl,
-    generator: envIntegerRequired('LOAD_GENERATOR_INDEX', 0),
+    generator,
     clients,
     senders,
-    globalOffset: envIntegerRequired('LOAD_GENERATOR_OFFSET', 0),
+    globalOffset: offset,
     resultFile,
   };
 }
@@ -118,12 +122,13 @@ interface ClientRuntime {
   readonly client: GameClient;
   readonly name: string;
   readonly listener: boolean;
+  issuedMeasuredCommand: boolean;
   room: string;
   /** Incremented on every room change; part of the say token. */
   epoch: number;
   /** Next say seq; advances only when the Server accepts the say. */
   readonly saySequence: SaySequence;
-  /** Last (epoch, seq) seen per sender, for within-epoch gap detection. */
+  /** Sender epochs observed during this uninterrupted stay in a room. */
   readonly seenBySender: Map<string, SenderArrivals>;
   /** The first lifecycle phase in which this connection closed. */
   closedStage: keyof Disconnects | undefined;
@@ -214,7 +219,6 @@ function sayTokenOf(text: string): SayToken | undefined {
   if (
     !runTag ||
     sender === undefined ||
-    !/^load-\d+-\d+$/.test(sender) ||
     epochText === undefined ||
     seqText === undefined ||
     sentText === undefined ||
@@ -238,7 +242,7 @@ function sayTokenOf(text: string): SayToken | undefined {
 
 function handleEvent(
   runtime: ClientRuntime,
-  config: SharedLoadConfig,
+  config: GeneratorConfig,
   stats: GeneratorStats,
   event: GameEvent,
   arrivedAtMs: number,
@@ -252,28 +256,25 @@ function handleEvent(
   }
   const say = roomSay(event.payload);
   const token = say === undefined ? undefined : sayTokenOf(say.text);
-  if (token === undefined || say?.from !== token.sender) {
+  if (
+    token === undefined ||
+    say?.from !== token.sender ||
+    !isLoadSender(token.sender, config.layout)
+  ) {
     // Without a trustworthy token there is no send time. Use arrival time.
     if (withinMeasuredWindow(arrivedAtMs, measurement)) {
       stats.events.unparsed += 1;
     }
     return;
   }
-  if (token.runTag !== config.runTag || token.sender === runtime.name) {
+  if (token.runTag !== config.shared.runTag || token.sender === runtime.name) {
     return;
   }
   if (!withinMeasuredWindow(token.sentAtMs, measurement)) {
     return;
   }
-  // The Server emits room.say only to sessions in the sender's room at send
-  // time, so every arrival is a same-room delivery even if the receiver moved
-  // while the event was queued. Count that move separately but keep the
-  // sample: dropping it would bias latency toward the events that outran a
-  // receiver's move.
-  if (token.room !== runtime.room) {
-    stats.events.staleRoom += 1;
-  }
-
+  // Keep raw arrivals even when rooms differ: a receiver can move while a
+  // frame is queued, so excluding those samples would bias latency downward.
   const latencyNs = Math.max(0, arrivedAtMs - token.sentAtMs) * 1e6;
   stats.events.received += 1;
   stats.events.histogram.record(latencyNs);
@@ -287,15 +288,17 @@ function handleEvent(
   );
 
   if (token.room !== runtime.room) {
-    // Gap tracking needs a stable receiver room; a queued event that arrived
-    // after the move would otherwise repopulate the map for a room we left.
+    // Only same-room arrivals count towards reconciliation. A queued frame
+    // from a previous room must not repopulate the receiver's sequence map.
+    stats.events.staleRoom += 1;
     return;
   }
 
   // Rejected attempts never consume a seq. A later arrival may still fill
   // a hole; only the net count after drain is reported.
+  const seen = runtime.seenBySender.get(token.sender);
   const sameEpoch =
-    runtime.seenBySender.get(token.sender)?.epoch === token.epoch;
+    seen?.epoch === token.epoch || seen?.previous?.has(token.epoch);
   const arrival = observeArrival(
     runtime.seenBySender,
     token.sender,
@@ -477,6 +480,7 @@ async function setupClient(
     client,
     name,
     listener: index >= config.senders,
+    issuedMeasuredCommand: false,
     room: '',
     epoch: 0,
     saySequence: { nextSeq: 0 },
@@ -500,7 +504,7 @@ async function setupClient(
       }
     });
   client.onEvent((event) => {
-    handleEvent(runtime, config.shared, stats, event, Date.now());
+    handleEvent(runtime, config, stats, event, Date.now());
   });
   try {
     const login = await client.call('game.login', { name });
@@ -611,6 +615,7 @@ async function clientLoop(
       return;
     }
     const measured = issueAtMs >= measurement.fromMs;
+    if (measured) runtime.issuedMeasuredCommand = true;
     const command = pickCommand(config.shared.mix);
     // oxlint-disable-next-line eslint/no-await-in-loop -- one in-flight request per client is the measured model
     const outcome = await executeCommand(
@@ -723,23 +728,23 @@ function resultJson(
 ): LoadResultJson {
   const senderDisconnects = { setup: 0, warmup: 0, measurement: 0 };
   const listenerDisconnects = { setup: 0, warmup: 0, measurement: 0 };
+  let measuredSenders = 0;
   for (const runtime of clients) {
+    if (runtime.issuedMeasuredCommand) measuredSenders += 1;
     if (runtime.closedStage !== undefined) {
       const counts = runtime.listener ? listenerDisconnects : senderDisconnects;
       counts[runtime.closedStage] += 1;
     }
   }
   const measurementValid =
-    clients.every((runtime) => runtime.closedStage === undefined) &&
-    (config.senders === 0 ||
-      Object.values(stats.commands).some(
-        (command) => command.count + command.errors > 0,
-      ));
+    measuredSenders === config.senders &&
+    clients.every((runtime) => runtime.closedStage === undefined);
   return {
     version: 1,
     generator: config.generator,
     clients: config.clients,
     senders: config.senders,
+    measuredSenders,
     setupMs,
     measuredFromMs,
     measuredUntilMs,
@@ -796,7 +801,7 @@ async function runGenerator(config: GeneratorConfig): Promise<void> {
     measurement.untilMs = measuredUntilMs;
     measurement.active = true;
     for (const { runtime, event, arrivedAtMs } of beforeGo) {
-      handleEvent(runtime, config.shared, stats, event, arrivedAtMs);
+      handleEvent(runtime, config, stats, event, arrivedAtMs);
     }
     beforeGo = undefined;
 

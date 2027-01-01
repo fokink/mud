@@ -10,10 +10,10 @@ import { pumpLines, startPortal, write, writeError } from '../support.ts';
 import type { PortalHandle } from '../support.ts';
 import {
   clientSessionId,
+  generatorAllocation,
   measurementBudgetMs,
   mixText,
   parseLoadResultJson,
-  senderClientsFor,
 } from './support.ts';
 import type {
   LoadResultJson,
@@ -105,20 +105,13 @@ export function planGenerators(
   config: MainConfig,
   resultsDir: string,
 ): readonly GeneratorPlan[] {
-  const base = Math.floor(config.clients / config.generators);
-  const extra = config.clients % config.generators;
   const plans: GeneratorPlan[] = [];
-  let offset = 0;
   for (let index = 0; index < config.generators; index += 1) {
-    const clients = base + (index < extra ? 1 : 0);
     plans.push({
       index,
-      clients,
-      senders: senderClientsFor(offset, clients, config.senders),
-      offset,
+      ...generatorAllocation(config, index),
       resultFile: join(resultsDir, `generator-${index}.json`),
     });
-    offset += clients;
   }
   return plans;
 }
@@ -148,8 +141,9 @@ export interface GeneratorHandle {
 export function spawnGenerator(
   plan: GeneratorPlan,
   url: string,
-  shared: SharedLoadConfig,
+  config: MainConfig,
 ): GeneratorHandle {
+  const { shared } = config;
   const child = Bun.spawn({
     cmd: [process.execPath, 'run', CLIENT_ENTRY],
     stdin: 'pipe',
@@ -167,10 +161,10 @@ export function spawnGenerator(
       LOAD_MIX: mixText(shared.mix),
       LOAD_RUN_TAG: shared.runTag,
       REQUEST_TIMEOUT_MS: String(shared.requestTimeoutMs),
+      LOAD_CLIENTS: String(config.clients),
+      LOAD_SENDERS: String(config.senders),
+      LOAD_GENERATORS: String(config.generators),
       LOAD_GENERATOR_INDEX: String(plan.index),
-      LOAD_GENERATOR_CLIENTS: String(plan.clients),
-      LOAD_GENERATOR_SENDERS: String(plan.senders),
-      LOAD_GENERATOR_OFFSET: String(plan.offset),
       LOAD_GENERATOR_RESULT: plan.resultFile,
     },
   });

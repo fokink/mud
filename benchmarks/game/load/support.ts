@@ -59,12 +59,15 @@ export interface SharedLoadConfig {
   readonly externalUrl: string | undefined;
 }
 
-export interface MainConfig {
-  readonly shared: SharedLoadConfig;
+export interface LoadLayout {
   readonly clients: number;
   /** First N global clients send commands; the rest only receive events. */
   readonly senders: number;
   readonly generators: number;
+}
+
+export interface MainConfig extends LoadLayout {
+  readonly shared: SharedLoadConfig;
   readonly dataDirectory: string | undefined;
   readonly keep: boolean;
   /** Spawn the benchmark-local counting Server; off uses the production entry. */
@@ -269,6 +272,29 @@ export function senderClientsFor(
   return Math.max(0, Math.min(clients, senders - offset));
 }
 
+/** First partitions receive the remainder, so offsets need no client list. */
+export function generatorAllocation(layout: LoadLayout, index: number) {
+  const base = Math.floor(layout.clients / layout.generators);
+  const extra = layout.clients % layout.generators;
+  const offset = index * base + Math.min(index, extra);
+  const clients = base + (index < extra ? 1 : 0);
+  return {
+    offset,
+    clients,
+    senders: senderClientsFor(offset, clients, layout.senders),
+  };
+}
+
+export function isLoadSender(name: string, layout: LoadLayout): boolean {
+  const match = /^load-(0|[1-9]\d*)-(0|[1-9]\d*)$/.exec(name);
+  if (match === null) return false;
+  const index = Number(match[1]);
+  return (
+    index < layout.generators &&
+    Number(match[2]) < generatorAllocation(layout, index).senders
+  );
+}
+
 /**
  * `LOAD_SENDERS` defaults to all clients, which keeps the original all-sender
  * load shape. More senders than clients is a configuration error.
@@ -400,8 +426,7 @@ export function readSharedLoadConfig(): SharedLoadConfig {
   return config;
 }
 
-export function readMainConfig(): MainConfig {
-  const shared = readSharedLoadConfig();
+export function readLoadLayout(): LoadLayout {
   const clients = envInteger('LOAD_CLIENTS', DEFAULT_CLIENTS, 1);
   const generatorsRaw = process.env.LOAD_GENERATORS?.trim();
   const generators =
@@ -413,12 +438,18 @@ export function readMainConfig(): MainConfig {
       `LOAD_GENERATORS (${generators}) must not exceed LOAD_CLIENTS (${clients})`,
     );
   }
-  const dataRaw = process.env.LOAD_DATA_DIR?.trim();
   return {
-    shared,
     clients,
     senders: parseSenderCount(clients, process.env.LOAD_SENDERS),
     generators,
+  };
+}
+
+export function readMainConfig(): MainConfig {
+  const dataRaw = process.env.LOAD_DATA_DIR?.trim();
+  return {
+    shared: readSharedLoadConfig(),
+    ...readLoadLayout(),
     dataDirectory:
       dataRaw !== undefined && dataRaw.length > 0
         ? resolve(dataRaw)
@@ -628,7 +659,9 @@ export function parseHistogramJson(
     );
   }
   let sum = 0;
-  const counts = rawCounts.map((entry, index) => {
+  // Direct aggregate inputs can be sparse; map would skip missing buckets
+  // that mergeJson then reads as undefined, poisoning the percentile ranks.
+  const counts = Array.from(rawCounts, (entry, index) => {
     if (
       typeof entry !== 'number' ||
       !Number.isSafeInteger(entry) ||
@@ -722,6 +755,8 @@ export interface LoadResultJson {
   readonly generator: number;
   readonly clients: number;
   readonly senders: number;
+  /** Distinct senders issuing at least one command in the window, including failures. */
+  readonly measuredSenders: number;
   readonly setupMs: number;
   readonly measuredFromMs: number;
   readonly measuredUntilMs: number;
@@ -893,14 +928,14 @@ export function assertAccounting(data: {
   if (events.received !== events.histogram.count) {
     throw new Error('events.received does not match its histogram');
   }
+  // Only same-room frames enter sequence tracking. A late epoch is an
+  // independent diagnostic: the frame can also be a duplicate or fill a hole.
+  const sameRoom = events.received - events.staleRoom;
   if (
     events.listenerGaps > events.gaps ||
-    events.listenerUnique + events.duplicates > events.received ||
-    events.comparisons +
-      events.staleRoom +
-      events.lateEpoch +
-      events.duplicates >
-      events.received
+    events.listenerUnique + events.duplicates > sameRoom ||
+    events.comparisons + events.duplicates > sameRoom ||
+    events.lateEpoch > sameRoom
   ) {
     throw new Error('event checks exceed observed events or gaps');
   }
@@ -940,6 +975,7 @@ export function parseLoadResultJson(value: unknown): LoadResultJson {
   if (measuredUntilMs < measuredFromMs) {
     throw new Error('result measurement window ends before it starts');
   }
+  const generator = readIntegerField(value, 'generator', 'result');
   const clients = readIntegerField(value, 'clients', 'result', 1);
   const senders = readIntegerField(value, 'senders', 'result');
   if (senders > clients) {
@@ -957,13 +993,16 @@ export function parseLoadResultJson(value: unknown): LoadResultJson {
     measuredUntilMs,
   );
   const errors = parseCountRecord(value.errors, 'errors');
-  assertAccounting({ commands, events, errors });
-  if (
-    events.windows.reduce((sum, window) => sum + window.histogram.count, 0) !==
-    events.received
-  ) {
-    throw new Error('event windows do not match received events');
+  const windowSamples = events.windows.reduce(
+    (sum, window) => sum + window.histogram.count,
+    0,
+  );
+  if (windowSamples !== events.received) {
+    throw new Error(
+      `generator ${generator} event windows hold ${windowSamples} samples but it reported events.received=${events.received}`,
+    );
   }
+  assertAccounting({ commands, events, errors });
   const senderDisconnects = parseDisconnects(
     value.senderDisconnects,
     'senderDisconnects',
@@ -974,13 +1013,23 @@ export function parseLoadResultJson(value: unknown): LoadResultJson {
     'listenerDisconnects',
     clients - senders,
   );
+  const measuredSenders = readIntegerField(value, 'measuredSenders', 'result');
+  const attempts = COMMAND_NAMES.reduce(
+    (sum, name) => sum + commands[name].count + commands[name].errors,
+    0,
+  );
   const measurementValid = value.measurementValid;
   if (
     typeof measurementValid !== 'boolean' ||
+    measuredSenders > senders ||
+    measuredSenders > attempts ||
+    (measuredSenders === 0 && attempts > 0) ||
     (measurementValid &&
-      disconnected(senderDisconnects) + disconnected(listenerDisconnects) > 0)
+      (measuredSenders !== senders ||
+        disconnected(senderDisconnects) + disconnected(listenerDisconnects) >
+          0))
   ) {
-    throw new Error('invalid result.measurementValid');
+    throw new Error('invalid result.measurementValid or measuredSenders');
   }
   const roomMs = parseCountRecord(value.roomMs, 'roomMs');
   const initialRooms = parseCountRecord(value.initialRooms, 'initialRooms');
@@ -989,9 +1038,10 @@ export function parseLoadResultJson(value: unknown): LoadResultJson {
     throw new Error('room counts do not match clients');
   return {
     version: 1,
-    generator: readIntegerField(value, 'generator', 'result'),
+    generator,
     clients,
     senders,
+    measuredSenders,
     setupMs: readNumberField(value, 'setupMs', 'result'),
     measuredFromMs,
     measuredUntilMs,
