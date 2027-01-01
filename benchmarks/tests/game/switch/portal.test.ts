@@ -67,9 +67,7 @@ test('control requires a successful HTTP status, boolean ok and a finite non-neg
   }
 });
 
-// Each entry gets its own Portal process tree, OS-assigned ports and data
-// directory. These are protocol checks, not timed benchmark windows.
-test.concurrent.each([
+test.each([
   'benchmarks/game/switch/portal.ts',
   'examples/game-slice/src/portal.ts',
 ])(
