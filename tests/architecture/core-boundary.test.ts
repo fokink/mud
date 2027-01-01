@@ -61,7 +61,7 @@ const testImports = new Set([
 // Only the package's tests/ tree may use test dependencies or implement doubles.
 const testOnly = /^tests\//;
 
-// The same runtime supplies both IPC (allowed) and concrete SQL/WS drivers.
+// The same runtime supplies both IPC (allowed) and concrete SQL/WS/TCP drivers.
 function isIpcTypeImport(node: ts.Node): boolean {
   if (!ts.isImportDeclaration(node)) return false;
   const clause = node.importClause;
@@ -493,6 +493,10 @@ describe('core package boundary (INV-015, INV-016)', () => {
 
   test.each([
     ["import '@fokink/mud-connector-ws';", '@fokink/mud-connector-ws'],
+    [
+      "import { TelnetTransport } from '@fokink/mud-connector-telnet';",
+      '@fokink/mud-connector-telnet',
+    ],
     ["import '@fokink/mud-test-support';", '@fokink/mud-test-support'],
     ["import type { Driver } from 'pg';", 'pg'],
     ["export * from 'node:sqlite';", 'node:sqlite'],
@@ -515,6 +519,7 @@ describe('core package boundary (INV-015, INV-016)', () => {
     ["import { SQL as Driver } from 'bun';", 'bun'],
     ["export { serve } from 'bun';", 'bun'],
     ['Bun.serve({});', 'Bun.serve'],
+    ['Bun.listen({});', 'Bun.listen'],
     ['new Bun.SQL();', 'Bun.SQL'],
     ['const { listen } = Bun;', 'Bun'],
     ['new WebSocket(url);', 'WebSocket'],
@@ -557,11 +562,12 @@ describe('core package boundary (INV-015, INV-016)', () => {
 
   test.each([
     ['dependencies', { '@fokink/mud-connector-ws': 'workspace:*' }],
+    ['devDependencies', { '@fokink/mud-connector-telnet': 'workspace:*' }],
     ['optionalDependencies', { '@fokink/mud-storage-sqlite': 'workspace:*' }],
     ['peerDependencies', { pg: '*' }],
     ['devDependencies', { '@fokink/mud-test-support': 'npm:ws' }],
     ['bundledDependencies', ['@fokink/mud-storage-postgres']],
-  ] as const)('rejects adapters declared in %s', async (field, value) => {
+  ] as const)('rejects adapters declared in %s: %j', async (field, value) => {
     const error = await rejectionOf(checkFixture({}, { [field]: value }));
     expect(error.message).toContain(`package.json: unexpected ${field}`);
   });

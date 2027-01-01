@@ -26,6 +26,7 @@ const minimumBun = '1.4.5';
 const publicPackages = [
   { name: '@fokink/mud-core', directory: 'core' },
   { name: '@fokink/mud-connector-ws', directory: 'connector-ws' },
+  { name: '@fokink/mud-connector-telnet', directory: 'connector-telnet' },
   { name: '@fokink/mud-storage-sqlite', directory: 'storage-sqlite' },
   { name: '@fokink/mud-storage-postgres', directory: 'storage-postgres' },
 ] as const;
@@ -33,6 +34,7 @@ const publicPackages = [
 const bumpAliases = [
   ['core', 'mud-core', '@fokink/mud-core'],
   ['connector-ws', 'mud-connector-ws', '@fokink/mud-connector-ws'],
+  ['connector-telnet', 'mud-connector-telnet', '@fokink/mud-connector-telnet'],
   ['storage-sqlite', 'mud-storage-sqlite', '@fokink/mud-storage-sqlite'],
   ['storage-postgres', 'mud-storage-postgres', '@fokink/mud-storage-postgres'],
 ] as const;
@@ -215,14 +217,16 @@ function parseDirectoryList(list: string): string[] {
   return list.match(/[A-Za-z0-9][A-Za-z0-9_-]*/g) ?? [];
 }
 
+function inlineCodeList(list: string): string[] {
+  return Array.from(list.matchAll(/`([^`]+)`/g), ([, item]) => item);
+}
+
 const tagOrderSentence = /多包发版时只为实际更新的包打\s+tag[^。]*。/g;
 
 function validateReleasing(source: string): void {
   const opening = /发布顺序为\s+(.+?)，/.exec(source);
   if (!opening) throw new Error('missing documented package order');
-  const openingNames = [...opening[1].matchAll(/`([^`]+)`/g)].map(
-    ([, name]) => name,
-  );
+  const openingNames = inlineCodeList(opening[1]);
   if (JSON.stringify(openingNames) !== JSON.stringify(canonicalNames)) {
     throw new Error('documented package order mismatch');
   }
@@ -232,23 +236,25 @@ function validateReleasing(source: string): void {
     '## 首次发布（bootstrap）',
     '## 每次发版',
   );
-  const bootstrapFences = extractCodeFences(bootstrap);
-  const bootstrapLoops: RegExpMatchArray[] = [];
-  for (const fence of bootstrapFences) {
-    bootstrapLoops.push(
-      ...fence.matchAll(/for[ \t]+pkg[ \t]+in[ \t]+([^;]+);[ \t]*do/g),
-    );
-  }
-  if (bootstrapLoops.length !== 1) {
-    throw new Error(
-      `expected one bootstrap package loop, got ${bootstrapLoops.length}`,
-    );
-  }
-  if (
-    JSON.stringify(parseDirectoryList(bootstrapLoops[0][1])) !==
-    JSON.stringify(canonicalDirectories)
-  ) {
-    throw new Error('bootstrap package order mismatch');
+  const smoke = source.slice(source.indexOf('## 发布验证'));
+  for (const [label, section] of Object.entries({ bootstrap, smoke })) {
+    const loops: RegExpMatchArray[] = [];
+    for (const fence of extractCodeFences(section)) {
+      loops.push(
+        ...fence.matchAll(/for[ \t]+pkg[ \t]+in[ \t]+([^;]+);[ \t]*do/g),
+      );
+    }
+    if (loops.length !== 1) {
+      throw new Error(
+        `expected one ${label} package loop, got ${loops.length}`,
+      );
+    }
+    if (
+      JSON.stringify(parseDirectoryList(loops[0][1])) !==
+      JSON.stringify(canonicalDirectories)
+    ) {
+      throw new Error(`${label} package order mismatch`);
+    }
   }
 
   const release = extractSection(source, '## 每次发版', '## 发布验证');
@@ -260,9 +266,7 @@ function validateReleasing(source: string): void {
   }
   const tagOrder = /按\s+(.+?)\s+的依赖顺序/.exec(tagSentences[0][0]);
   if (!tagOrder) throw new Error('missing tag dependency order list');
-  const tagItems = [...tagOrder[1].matchAll(/`([^`]+)`/g)].map(
-    ([, item]) => item,
-  );
+  const tagItems = inlineCodeList(tagOrder[1]);
   if (JSON.stringify(tagItems) !== JSON.stringify(canonicalDirectories)) {
     throw new Error('tag dependency order mismatch');
   }
@@ -572,6 +576,13 @@ test('documents stable-only npm publishing and passive prerelease sync', async (
     '### GitHub Release 的 Latest 约定',
     '### 写入与人工编辑保护',
   );
+  expect(latest).toContain(
+    '只有 `@fokink/mud-core` 的稳定新版显式设为 Latest（`make_latest=true`）',
+  );
+  const nonLatest = /^- (.+) 均显式设为非 Latest（`make_latest=false`）/m.exec(
+    latest,
+  );
+  expect(inlineCodeList(nonLatest?.[1] ?? '')).toEqual(canonicalNames.slice(1));
   expect(latest).toMatch(
     /npm 已有[^。]*`Skip`[^。]*`prerelease=true`、`make_latest=false`/,
   );
@@ -1147,6 +1158,15 @@ test('rejects documented order mutations without pre-filtering unknown items', a
   expect(loop).not.toBeNull();
   const withoutBootstrapLoop = releasing.replace(loop?.[0] ?? '', '');
   expect(() => validateReleasing(withoutBootstrapLoop)).toThrow();
+
+  const smoke = releasing.slice(releasing.indexOf('## 发布验证'));
+  const withoutTelnet = releasing.replace(
+    smoke,
+    smoke.replace(' connector-telnet ', ' '),
+  );
+  expect(() => validateReleasing(withoutTelnet)).toThrow(
+    'smoke package order mismatch',
+  );
 
   const withPrivateTag = releasing.replaceAll(tagOrderSentence, (sentence) =>
     sentence.replace('`core`', '`core`、`mud-test-support`'),

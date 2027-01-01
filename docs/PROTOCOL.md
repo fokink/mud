@@ -25,6 +25,14 @@
 
 客户端忽略未知帧类型，不因事件帧断开连接。合法事件帧中的未知事件名由应用处理。帧分流见 [parseFrame](../examples/game-slice/src/client-lib.ts) 和 [unknown frames do not settle calls](../examples/game-slice/tests/client-lib.test.ts)。
 
+### Telnet 行帧
+
+[TelnetTransport](../packages/connector-telnet/README.md) 在 TCP 字节流上以一行承载一帧，不改变上面的请求、响应和事件形状。
+
+- **接收**：移除 Telnet 命令，将 `IAC IAC` 还原为一个数据字节 `0xFF`。以 LF 结束一帧，仅去除紧邻 LF 的一个 CR，因而接受 LF 和 CRLF。按 UTF-8 解码，非法字节序列以 U+FFFD 替代。空行作为空字符串 `''` 交给连接层，不是有效的 JSON 请求。
+- **发送**：`send(string | Uint8Array)` 将字符串编码为 UTF-8，字节数组直接作为消息体。消息体含 CR 或 LF，或字节数超过 `maxMessageBytes` 时拒绝发送。每个 `0xFF`（IAC）写成 `0xFF 0xFF`，最后追加 CRLF。
+- **协商**：不启用任何选项。收到 `IAC WILL opt` 回复 `IAC DONT opt`，收到 `IAC DO opt` 回复 `IAC WONT opt`，忽略 `WONT`、`DONT` 和其他两字节命令。整体跳过 `IAC SB … IAC SE` 子协商；其中 `IAC IAC` 是转义数据，即使紧跟一个 `SE` 也不结束子协商。协商回复独立于行帧，不加 CRLF。
+
 ## 进程间握手顺序
 
 Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，不套用客户端 JSON。握手不协商协议版本，`ready` 和 `granted` 都不证明混版可用。协议变更时按[发布与退回](INTEGRATION.md#发布与退回)处理。
@@ -164,7 +172,10 @@ Server 只对获准请求按 method、入口 Session、`authorize` 的顺序检�
 
 码可枚举不代表客户端必能收到失败帧。断线或写出失败时可能只见日志。`encodeReply` 编码失败先记 error `INTERNAL_ERROR`，再尝试编码同 `id` 的错误响应；再次失败记 warn `TRANSPORT_SEND_FAILED`（`stage: 'encode'`），不写帧。发送失败或等待超时则记同一 warn 码（`stage: 'send'`），均含 `connectionId` 和 `reason`。见 [a fallback that cannot be encoded](../packages/core/tests/portal/connection-layer.events.outcome.test.ts)。下文其它诊断码不加入框架错误码集合。
 
-[WebSocket 适配包](../packages/connector-ws/src/close-codes.ts) 将 `connection-limit`、`event-backlog`、`refusal-backlog` 映射为 `1013`。传输可在 `close()` 内或之后报告断开，连接层[按相同规则处理这两种时序](../packages/core/tests/portal/connection-layer.queue.test.ts)（`with the report $report`）；其他传输自行映射。WS 自身发送队列溢出也尝试 `1013`，有时限的排队发送过期则终止连接，不等待关闭帧。见 [WsTransport.overflow / abandon](../packages/connector-ws/src/ws-transport.ts)、[maps the framework / send-backlog close code / drops it on timeout](../packages/connector-ws/tests/ws-transport.send.test.ts) 和[逐帧截止点](INTEGRATION.md#容量健康与部署)。
+`close(reason)` 的框架原因仅有 `connection-limit`、`event-backlog`、`refusal-backlog`。传输可在 `close()` 内或之后报告断开，连接层[按相同规则处理这两种时序](../packages/core/tests/portal/connection-layer.queue.test.ts)（`with the report $report`）。
+
+- [Telnet 适配包](#telnet-行帧)对这三种原因均关闭 TCP 连接，不向客户端发送关闭码或额外的行帧。发送队列溢出或排队帧过期也会断开连接。
+- [WebSocket 适配包](../packages/connector-ws/src/close-codes.ts)将这三种原因映射为 `1013`。自身发送队列溢出也尝试 `1013`，有时限的排队发送过期则终止连接，不等待关闭帧。见 [WsTransport.overflow / abandon](../packages/connector-ws/src/ws-transport.ts)、[maps the framework / send-backlog close code / drops it on timeout](../packages/connector-ws/tests/ws-transport.send.test.ts) 和[逐帧截止点](INTEGRATION.md#容量健康与部署)。
 
 ## 请求与存储日志
 

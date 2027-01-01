@@ -76,6 +76,7 @@ jobs:
           case "$package_name" in
             @fokink/mud-core) package_dir=core ;;
             @fokink/mud-connector-ws) package_dir=connector-ws ;;
+            @fokink/mud-connector-telnet) package_dir=connector-telnet ;;
             @fokink/mud-storage-sqlite) package_dir=storage-sqlite ;;
             @fokink/mud-storage-postgres) package_dir=storage-postgres ;;
             *)
@@ -133,6 +134,7 @@ jobs:
           case "$package_name" in
             @fokink/mud-core) package_dir=core ;;
             @fokink/mud-connector-ws) package_dir=connector-ws ;;
+            @fokink/mud-connector-telnet) package_dir=connector-telnet ;;
             @fokink/mud-storage-sqlite) package_dir=storage-sqlite ;;
             @fokink/mud-storage-postgres) package_dir=storage-postgres ;;
             *)

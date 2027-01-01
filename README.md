@@ -10,6 +10,7 @@
 
 - [@fokink/mud-core](packages/core/README.md)：连接层、请求调度、编解码器与传输、存储接口。
 - [@fokink/mud-connector-ws](packages/connector-ws/README.md)：WebSocket 传输。
+- [@fokink/mud-connector-telnet](packages/connector-telnet/README.md)：基于 TCP 的 Telnet 行帧传输。
 - [@fokink/mud-storage-sqlite](packages/storage-sqlite/README.md)：SQLite 单连接存储。
 - [@fokink/mud-storage-postgres](packages/storage-postgres/README.md)：PostgreSQL 连接池存储。
 
