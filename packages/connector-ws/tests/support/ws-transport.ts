@@ -284,7 +284,7 @@ export function lastPending(sent: readonly Tracked[]): Tracked {
 export const RAW_CLIENT_TIMEOUT_MS = 500;
 
 /**
- * A raw TCP client that completes the WebSocket handshake and then, by
+ * A raw TCP client that writes the WebSocket handshake request and then, by
  * default, never reads. A paused socket leaves the server's send buffer full,
  * which is the only reliable way to make Bun report backpressure.
  */
@@ -300,26 +300,29 @@ export function rawClient(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const clearWait = (removeError = false): void => {
+    const clearWait = (): void => {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
       }
       socket?.removeListener('connect', onConnect);
       socket?.removeListener('close', onClose);
-      if (removeError) {
-        socket?.removeListener('error', onError);
-      }
     };
     const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
-      clearWait(true);
+      clearWait();
+      // Only a handed-off socket keeps the one-shot guard against a later error.
+      socket?.removeListener('error', onError);
       socket?.destroy();
       reject(error);
     };
-    const onError = (): void => {
-      fail(new Error(`raw client failed to connect to port ${port}`));
+    const onError = (cause: Error): void => {
+      fail(
+        new Error(`raw client socket error connecting to port ${port}`, {
+          cause,
+        }),
+      );
     };
     const onClose = (): void => {
       fail(new Error(`raw client closed before connecting to port ${port}`));
@@ -333,10 +336,10 @@ export function rawClient(
             `Sec-WebSocket-Key: ${key}\r\n` +
             'Sec-WebSocket-Version: 13\r\n\r\n',
         );
-      } catch (error) {
+      } catch (cause) {
         fail(
-          new Error(`raw client failed to connect to port ${port}`, {
-            cause: error,
+          new Error(`raw client failed to write handshake to port ${port}`, {
+            cause,
           }),
         );
         return;
@@ -355,15 +358,13 @@ export function rawClient(
       timer = setTimeout(() => {
         fail(
           new Error(
-            `raw client failed to connect to port ${port} within ${RAW_CLIENT_TIMEOUT_MS}ms`,
+            `raw client timed out connecting to port ${port} after ${RAW_CLIENT_TIMEOUT_MS}ms`,
           ),
         );
       }, RAW_CLIENT_TIMEOUT_MS);
-    } catch (error) {
+    } catch (cause) {
       fail(
-        new Error(`raw client failed to connect to port ${port}`, {
-          cause: error,
-        }),
+        new Error(`raw client failed to start dial to port ${port}`, { cause }),
       );
     }
   });
@@ -389,9 +390,17 @@ export function clientFailure(url: string): Promise<void> {
   });
 }
 
+export interface StartedTransport {
+  transport: WsTransport;
+  recorded: Recorded;
+  hostname: string;
+  port: number;
+  url: string;
+}
+
 export async function startTransport(
   options: WsTransportOptions = {},
-): Promise<{ transport: WsTransport; recorded: Recorded; url: string }> {
+): Promise<StartedTransport> {
   const { hostname = DEFAULT_HOSTNAME } = options;
   const transport = new WsTransport(options);
   const { handlers, recorded } = recorder();
@@ -400,7 +409,13 @@ export async function startTransport(
   if (port === undefined) {
     throw new Error('expected the transport to bind a port');
   }
-  return { transport, recorded, url: `ws://${urlHostname(hostname)}:${port}/` };
+  return {
+    transport,
+    recorded,
+    hostname,
+    port,
+    url: `ws://${urlHostname(hostname)}:${port}/`,
+  };
 }
 
 export async function safeStop(transport: WsTransport): Promise<void> {
