@@ -2,7 +2,7 @@
 
 四个公开包**独立维护版本**。一次发版可以只更新其中一个包。发布顺序为 `@fokink/mud-core`、`@fokink/mud-connector-ws`、`@fokink/mud-storage-sqlite`、`@fokink/mud-storage-postgres`，保证先发 core 再发依赖方。仓库根包和 `@fokink/mud-test-support` 均为私有包（`private: true`），不发布到 npm。
 
-发布物是 TypeScript 源码，不构建，只支持 Bun >= 1.4.5。Node.js 和 npm 只用于发布。`npm publish` 不会改写 `workspace:^`，而 `bun publish` 不支持 npm 的 OIDC 认证。因此 CI 先用 `bun pm pack` 将工作区依赖改写为 semver 范围，再用 `npm publish` 上传生成的 tarball。
+发布物是 TypeScript 源码，不构建，只支持 Bun >= 1.4.5。`npm publish` 不会改写 `workspace:^`，而 `bun publish` 不支持 npm 的 OIDC 认证。因此 CI 先用 `bun pm pack` 将工作区依赖改写为 semver 范围，再用 `npm publish` 上传生成的 tarball。
 
 ## 首次发布（bootstrap）
 
@@ -119,8 +119,9 @@ GitHub Latest 是整个仓库的标记；npm dist-tag（如 `latest`）指向单
 ### 发布授权边界
 
 - Publish 顶层和 `test` job 只有 `contents: read`。`publish` job 依赖测试通过，除 `contents: read` 外仅有 npm Trusted Publisher 所需的 `id-token: write`。不要配置 `NPM_TOKEN` 或 `NODE_AUTH_TOKEN`，也不要把 npm token 放入仓库、环境或工作流变量。
-- Release 顶层不授予权限。`prepare` 只有 `contents: read` 和 `actions: read`，用 Bun 运行[发布说明脚本](../.github/scripts/release-notes.ts)。
-- 仅在 `prepare` 成功后运行的 `release` job 只有 `contents: write`，使用 GitHub 自带的 `github.token`，无需额外密钥。它用固定到提交 SHA 的 `actions/checkout` 从事件提交（`ref: ${{ github.sha }}`）仅稀疏检出受审的 [`.github/scripts/release-write.cjs`](../.github/scripts/release-write.cjs)，不保留凭据（`persist-credentials: false`）。写入脚本由 Node 直接运行，只使用内置模块和 `gh`，不安装依赖，不执行 `prepare` 脚本或其他仓库代码。
+- Release 顶层不授予权限。两个 job 都在 `Set up Bun` 步骤用固定到提交 SHA 的 `oven-sh/setup-bun` 安装 [`.bun-version`](../.bun-version) 指定的 Bun，并以 `bun --no-install --no-env-file` 运行脚本，不安装项目依赖或加载 `.env` 文件。
+- `prepare` 只有 `contents: read` 和 `actions: read`，用 Bun 运行 [`.github/scripts/release-notes.ts`](../.github/scripts/release-notes.ts)。
+- 仅在 `prepare` 成功后运行的 `release` job 只有 `contents: write`，使用 GitHub 自带的 `github.token`，无需额外密钥。它用固定到提交 SHA 的 `actions/checkout` 从事件提交（`ref: ${{ github.sha }}`）仅稀疏检出根目录的 `.bun-version` 和受审的 [`.github/scripts/release-write.ts`](../.github/scripts/release-write.ts)，不保留凭据（`persist-credentials: false`）。写入脚本由 Bun 直接运行，只使用内置模块和 `gh`，不执行 `prepare` 脚本或其他仓库代码。
 
 ## 发布验证
 

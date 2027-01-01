@@ -1,16 +1,16 @@
-// This is the only file checked out with write access. Keep it standalone:
-// Node built-ins only, and treat prepare outputs and gh responses as data.
-/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return -- This plain CommonJS entry runs without TypeScript or Node declarations; validate inputs at runtime. */
-const { spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+// This is the only script checked out with write access.
+// Use built-ins only; treat prepare outputs and gh responses as data.
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 const {
   GITHUB_REF: ref,
-  GITHUB_REF_NAME: tag,
-  GITHUB_SHA: sha,
-  PACKAGE_NAME: name,
+  GITHUB_REF_NAME: eventTag,
+  GITHUB_SHA: sha = '',
+  PACKAGE_NAME: name = '',
   PREPARED_SHA,
   BASE_TAG: base,
   NOTES_BASE64: encoded,
@@ -24,7 +24,8 @@ const packages = [
 const semver =
   /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$/;
 const fullSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
-function versionOf(value) {
+
+function versionOf(value: string | undefined) {
   if (!value?.startsWith(`${name}@`)) throw new Error('Unexpected package');
   const version = value.slice(name.length + 1);
   if (!semver.test(version)) throw new Error('Invalid package version');
@@ -32,12 +33,13 @@ function versionOf(value) {
 }
 if (
   !packages.includes(name) ||
-  ref !== `refs/tags/${tag}` ||
+  ref !== `refs/tags/${eventTag}` ||
   !fullSha.test(sha) ||
   sha !== PREPARED_SHA
 ) {
   throw new Error('Unexpected event or prepare outputs');
 }
+const tag = eventTag ?? '';
 const version = versionOf(tag);
 const prerelease = version.includes('-');
 if (base !== 'root') versionOf(base);
@@ -55,7 +57,7 @@ if (
   throw new Error('Invalid notes encoding or size');
 }
 
-function managed(body) {
+function managed(body: string | null) {
   const text = (body ?? '').replaceAll(/\r\n?/g, '\n');
   if (
     text.split('<!-- package-notes:').length !== 2 ||
@@ -78,15 +80,46 @@ function managed(body) {
 if (managed(notes) !== notes)
   throw new Error('Invalid generated notes marker or digest');
 
-function gh(...args) {
+function gh(...args: string[]) {
   return spawnSync('gh', args, {
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
     timeout: 60000,
   });
 }
+
 const root = 'repos/{owner}/{repo}';
-function api(path, allowMissing = false, ...args) {
+
+type GitRef = {
+  ref?: string;
+  sha?: string;
+  object: { type: string; sha: string };
+};
+type Release = {
+  id: number;
+  tag_name: unknown;
+  draft: unknown;
+  prerelease: unknown;
+  body: unknown;
+};
+type ApiResponse<T> = { data: T; headers: string };
+
+function api(path: `git/${string}`): ApiResponse<GitRef>;
+function api(path: `releases?${string}`): ApiResponse<Release[]>;
+function api(
+  path: `releases/tags/${string}`,
+  allowMissing: true,
+): ApiResponse<Release> | undefined;
+function api(
+  path: `releases/${string}`,
+  allowMissing?: false,
+  ...args: string[]
+): ApiResponse<Release>;
+function api(
+  path: string,
+  allowMissing = false,
+  ...args: string[]
+): ApiResponse<unknown> | undefined {
   const result = gh('api', '--include', `${root}/${path}`, ...args);
   const response =
     /^HTTP\/\S+ (\d{3})(?= |\r?\n)[^\r\n]*([\s\S]*?)\r?\n\r?\n([\s\S]*)$/.exec(
@@ -127,7 +160,7 @@ function verifyRef() {
 function latest() {
   if (name !== '@fokink/mud-core' || prerelease) return false;
   const current = version.split('.').map(BigInt);
-  const seen = new Set();
+  const seen = new Set<number>();
   for (let page = 1; ; page++) {
     const { data, headers } = api(`releases?per_page=100&page=${page}`);
     if (!Array.isArray(data) || data.length > 100)
@@ -160,8 +193,11 @@ function latest() {
   }
 }
 
-const lookup = `releases/tags/${encodeURIComponent(tag)}`;
-function validate(release) {
+const lookup = `releases/tags/${encodeURIComponent(tag)}` as const;
+
+function validate(
+  release: Release,
+): asserts release is Release & { body: string | null } {
   if (
     !Number.isSafeInteger(release.id) ||
     release.id <= 0 ||
@@ -183,11 +219,10 @@ if (existing) {
   validate(release);
   if (
     managed(release.body) !== notes ||
-    release.body.replaceAll(/\r\n?/g, '\n') !== notes
+    release.body?.replaceAll(/\r\n?/g, '\n') !== notes
   ) {
-    // oxlint-disable-next-line eslint/no-console -- emit the Actions warning annotation on stderr
-    console.warn(
-      '::warning::Unmanaged, edited or different notes; preserving existing Release text.',
+    process.stderr.write(
+      '::warning::Unmanaged, edited or different notes; preserving existing Release text.\n',
     );
   }
   // Never PATCH body, name or assets, even if the generated digest matches.
@@ -234,5 +269,4 @@ if (existing) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-// oxlint-disable-next-line eslint/no-console -- report the final Latest decision in the job log
-console.log(`${tag}: make_latest=${makeLatest}`);
+process.stdout.write(`${tag}: make_latest=${makeLatest}\n`);

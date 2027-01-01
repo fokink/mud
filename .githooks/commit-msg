@@ -6,4 +6,4 @@ case "$first_line" in
   "Merge "* | "Revert "* | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
 esac
 
-exec sh .github/scripts/check-title.sh "$first_line"
+exec bun .github/scripts/check-title.ts "$first_line"

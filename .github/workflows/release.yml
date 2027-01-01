@@ -49,13 +49,20 @@ jobs:
       queue: max
       cancel-in-progress: false
     steps:
-      - name: Checkout release-write.cjs
+      - name: Checkout release-write.ts and Bun version
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: .github/scripts/release-write.cjs
+          sparse-checkout: |
+            /.bun-version
+            .github/scripts/release-write.ts
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
 
       - name: Create GitHub Release
         shell: bash
@@ -66,4 +73,4 @@ jobs:
           PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
           BASE_TAG: ${{ needs.prepare.outputs.base }}
           NOTES_BASE64: ${{ needs.prepare.outputs.notes }}
-        run: node .github/scripts/release-write.cjs
+        run: bun --no-install --no-env-file .github/scripts/release-write.ts

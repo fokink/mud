@@ -10,11 +10,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { parseTag, semver } from '../../.github/scripts/release-notes/package';
-import { renderNotes } from '../../.github/scripts/release-notes/render';
+import {
+  parseTag,
+  renderNotes,
+  semver,
+} from '../../.github/scripts/release-notes.ts';
 
 const root = join(import.meta.dir, '../..');
-const writerPath = '.github/scripts/release-write.cjs';
+const writerPath = '.github/scripts/release-write.ts';
 const minimumBun = '1.4.5';
 
 // Canonical source: the public dependency order in docs/RELEASING.md. Keep it
@@ -380,6 +383,12 @@ test('separates tag triggers, permissions and queues without changing npm publis
   const gates = publish.job('test');
   const npm = publish.job('publish');
   expect(gates.data.permissions).toEqual(read);
+  const gateActions = gates.steps.filter((step) => step.uses);
+  expect(gateActions).toHaveLength(2);
+  const bun = gateActions[1];
+  expect(bun.uses).toMatch(/^oven-sh\/setup-bun@[a-f0-9]{40}$/);
+  expect(bun.run).toBeUndefined();
+  expect(bun.with).toEqual({ 'bun-version-file': '.bun-version' });
   expect(
     gates.steps.some((step) => step.run === 'sh scripts/ci.sh --skip-install'),
   ).toBe(true);
@@ -403,21 +412,17 @@ test('separates tag triggers, permissions and queues without changing npm publis
   expect(prepare.data.permissions).toEqual({ ...read, actions: 'read' });
   expect(prepare.data.concurrency).toBeUndefined();
   expect(prepare.data.needs).toBeUndefined();
+  expect(release.source).not.toMatch(/\bnode\b|<</i);
   expect(prepare.steps).toHaveLength(3);
-  const [checkout, bun, generate] = prepare.steps;
-  expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
-  expect(checkout.run).toBeUndefined();
-  expect(checkout.with).toEqual({
+  const [prepareCheckout, prepareBun, generate] = prepare.steps;
+  expect(prepareCheckout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
+  expect(prepareCheckout.run).toBeUndefined();
+  expect(prepareCheckout.with).toEqual({
     'fetch-depth': 0,
     'persist-credentials': false,
   });
-  expect(bun.uses).toMatch(/^oven-sh\/setup-bun@[a-f0-9]{40}$/);
-  expect(bun.run).toBeUndefined();
-  expect(bun.with).toEqual({ 'bun-version-file': '.bun-version' });
-  expect(gates.steps.map((step) => step.uses).filter(Boolean)).toEqual([
-    checkout.uses,
-    bun.uses,
-  ]);
+  expect(gateActions[0].uses).toBe(prepareCheckout.uses);
+  expect(prepareBun).toEqual(bun);
   expect(generate.id).toBe('prepare');
   expect(generate.uses).toBeUndefined();
   expect(generate.env).toEqual({ GH_TOKEN: '${{ github.token }}' });
@@ -440,16 +445,17 @@ test('separates tag triggers, permissions and queues without changing npm publis
     ...queue,
   });
   expect(writer.data['timeout-minutes']).toBe(10);
-  expect(writer.steps).toHaveLength(2);
-  const [writerCheckout, write] = writer.steps;
-  expect(writerCheckout.uses).toBe(checkout.uses);
+  expect(writer.steps).toHaveLength(3);
+  const [writerCheckout, writerBun, write] = writer.steps;
+  expect(writerCheckout.uses).toBe(prepareCheckout.uses);
   expect(writerCheckout.run).toBeUndefined();
   expect(writerCheckout.with).toEqual({
     ref: '${{ github.sha }}',
-    'sparse-checkout': writerPath,
+    'sparse-checkout': `/.bun-version\n${writerPath}\n`,
     'sparse-checkout-cone-mode': false,
     'persist-credentials': false,
   });
+  expect(writerBun).toEqual(bun);
   expect(write.name).toBe('Create GitHub Release');
   expect(write.uses).toBeUndefined();
   expect(write.shell).toBe('bash');
@@ -461,12 +467,24 @@ test('separates tag triggers, permissions and queues without changing npm publis
     BASE_TAG: '${{ needs.prepare.outputs.base }}',
     NOTES_BASE64: '${{ needs.prepare.outputs.notes }}',
   });
-  expect(write.run).toBe(`node ${writerPath}`);
-  expect(release.source).not.toMatch(/node --input-type=commonjs|<</);
+  expect(write.run).toBe(`bun --no-install --no-env-file ${writerPath}`);
   const writerSource = await readText(writerPath);
   expect(writerSource).not.toMatch(
-    /\$\{\{|\b(?:git checkout|bun|npm|npx|eval|import)\b|scripts\/|\brequire\s*\((?!['"]node:)/,
+    /\$\{\{|\b(?:git checkout|bun|Bun|npm|npx|eval|Function|require|export)\b|scripts\/|\bimport\b(?!\s*\{)/,
   );
+  expect(writerSource).toContain(
+    "import { spawnSync } from 'node:child_process';",
+  );
+  expect(writerSource.match(/\bspawnSync\s*\(/g)).toHaveLength(1);
+  expect(writerSource).toContain("spawnSync('gh', args,");
+  const { imports } = new Bun.Transpiler({ loader: 'ts' }).scan(writerSource);
+  expect(imports.map(({ path }) => path).toSorted()).toEqual([
+    'node:child_process',
+    'node:crypto',
+    'node:fs',
+    'node:os',
+    'node:path',
+  ]);
   for (const flag of [
     '--notes-file',
     '--verify-tag',
@@ -524,6 +542,8 @@ test('documents independent triggers, per-package notes and safe Latest recovery
   for (const term of [
     'publish.yml',
     'release.yml',
+    'Set up Bun',
+    'bun --no-install --no-env-file',
     writerPath,
     'persist-credentials: false',
     'ref: ${{ github.sha }}',
@@ -587,7 +607,8 @@ async function runStep(
     }
     const bin = join(temp, 'bin');
     mkdirSync(bin);
-    for (const name of ['bash', 'node', 'jq', 'cat', 'mktemp', 'rm']) {
+    if (github) symlinkSync(process.execPath, join(bin, 'bun'));
+    for (const name of ['bash', 'jq', 'cat', 'mktemp', 'rm']) {
       const path = Bun.which(name);
       if (!path) throw new Error(`release fixture requires ${name}`);
       symlinkSync(path, join(bin, name));
