@@ -409,6 +409,49 @@ describe('ConnectionLayer bounded input queue', () => {
     await layer.stop();
   });
 
+  test.each(['disconnect', 'backlog', 'shutdown'] as const)(
+    'a queued malformed frame respects the writer fence on %s',
+    async (end) => {
+      const h = sessionHarness({ maxQueuedEvents: 1 });
+      await h.layer.start();
+      const connection = h.transport.connect('c1');
+      const writes: unknown[] = [];
+      const send = connection.send.bind(connection);
+      connection.send = (frame) => {
+        writes.push(parseFrame(frame));
+        return send(frame);
+      };
+      const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+      await h.executing;
+      const bad = h.transport.receive('c1', 'not json');
+      if (end === 'disconnect') {
+        await h.transport.disconnect('c1');
+      } else if (end === 'backlog') {
+        h.transport.deferCloseReport('c1');
+        h.deliver(connectionEvent('e:0'));
+        h.deliver(connectionEvent('e:1'));
+        expect(h.transport.closedWith('c1')).toEqual({
+          reason: 'event-backlog',
+        });
+      } else {
+        void h.layer.stop();
+      }
+      h.controlled.release();
+      await Promise.all([running, bad]);
+      if (end === 'backlog') await h.transport.reportClose('c1');
+      await h.layer.stop();
+      // The already executing request retains its terminal result either way.
+      expect(writes).toMatchObject(
+        end === 'shutdown'
+          ? [
+              { id: 'run', ok: true },
+              { id: '', error: { code: 'INVALID_ENVELOPE' } },
+            ]
+          : [{ id: 'run', ok: true }],
+      );
+    },
+  );
+
   test('a dropped malformed frame releases its seat at shutdown', async () => {
     // Shutdown discards queued work without running it, so the seat is released
     // by the drop hook instead of the work itself. A double release here would
@@ -553,6 +596,43 @@ async function holdRefusals(
 }
 
 describe('ConnectionLayer refusal writes', () => {
+  test('contains a synchronous close failure when refusal sends overflow', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const closes: string[] = [];
+    connection.close = (reason) => {
+      closes.push(reason);
+      throw new Error('close threw');
+    };
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const held: HeldSends[] = [];
+    const replies = [running, queued];
+    try {
+      await holdRefusals(
+        h.transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        replies,
+      );
+      const over = h.transport.receive('c1', '{"id":"over","method":"work"}');
+      expect(closes).toEqual(['refusal-backlog']);
+      await over;
+      expect(refusalCloseFailures(h.logs())).toMatchObject([
+        { level: 'warn', connectionId: 'c1', reason: 'close threw' },
+      ]);
+    } finally {
+      for (const hold of held) hold.release();
+      h.controlled.release();
+      await Promise.all(replies);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang']);
+  });
+
   test('only settled refusal sends free capacity across timeout windows', async () => {
     vi.useFakeTimers();
     const h = sessionHarness({
@@ -621,6 +701,29 @@ describe('ConnectionLayer refusal writes', () => {
       vi.useRealTimers();
     }
     expect(h.controlled.finished).toEqual(['hang']);
+  });
+
+  test('a same-stack burst of fulfilled refusal sends keeps the waiting request', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    try {
+      const burst = Array.from({ length: 65 }, (_, i) =>
+        h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
+      );
+      await Promise.all(burst);
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+      expect(h.transport.sentTo('c1')).toHaveLength(65);
+    } finally {
+      h.controlled.release();
+      await Promise.all([running, queued]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
   });
 
   test('refusal writes that settle free their place under the bound', async () => {

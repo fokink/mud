@@ -143,6 +143,79 @@ describe('ConnectionLayer health', () => {
     await layer.stop();
   });
 
+  test('keeps the previous snapshot when the executor reuses a mutable report', async () => {
+    const report = { ...READY };
+    const layer = new ConnectionLayer({
+      transport: new FakeTransport(),
+      executor: stubExecutor(() => report),
+    });
+    await layer.start();
+    const before = layer.health();
+    report.state = 'recovering';
+    report.ready = false;
+    expect(layer.health()).toMatchObject({
+      state: 'degraded',
+      ready: false,
+      executor: report,
+    });
+    expect(before).toMatchObject({
+      state: 'ready',
+      ready: true,
+      executor: READY,
+    });
+    await layer.stop();
+  });
+
+  test('reads ready once per probe and contains a throwing getter', async () => {
+    let reads = 0;
+    const layer = new ConnectionLayer({
+      transport: new FakeTransport(),
+      executor: stubExecutor(() => ({
+        state: 'ready',
+        get ready() {
+          if (++reads > 1) throw new Error('ready unavailable');
+          return true;
+        },
+      })),
+    });
+    await layer.start();
+    try {
+      expect(layer.health()).toMatchObject({
+        state: 'ready',
+        ready: true,
+        executor: READY,
+      });
+      expect(layer.health()).toMatchObject({
+        state: 'degraded',
+        ready: false,
+        executor: { state: 'unknown', ready: false },
+      });
+      expect(reads).toBe(2);
+    } finally {
+      await layer.stop();
+    }
+  });
+
+  test.each([
+    { state: 'blocked', ready: true },
+    { state: 'ready', ready: false },
+  ] as const)(
+    'treats contradictory $state reports as unknown',
+    async (report) => {
+      const layer = new ConnectionLayer({
+        transport: new FakeTransport(),
+        executor: stubExecutor(() => report),
+      });
+      await layer.start();
+      expect(layer.health()).toMatchObject({
+        state: 'degraded',
+        ready: false,
+        executor: { state: 'unknown', ready: false },
+      });
+      await layer.stop();
+    },
+  );
+
   test('reports an unknown executor when its self-report is malformed', async () => {
     const layer = new ConnectionLayer({
       transport: new FakeTransport(),

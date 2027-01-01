@@ -11,6 +11,17 @@ import type {
   UnfinishedWrite,
 } from './event-write.ts';
 
+// Bun also reports non-promises as fulfilled. Custom thenables and overridden
+// `then` methods must still be observed through the normal send bound.
+export function isFulfilledSend(pending: Promise<void>): boolean {
+  return (
+    isPromise(pending) &&
+    Bun.peek.status(pending) === 'fulfilled' &&
+    Object.getPrototypeOf(pending) === Promise.prototype &&
+    !Object.hasOwn(pending, 'then')
+  );
+}
+
 interface RequestWork {
   readonly run: () => Promise<void>;
   readonly done: () => void;
@@ -138,15 +149,7 @@ export class ConnectionWriter {
       throw new Error('a previous write has not settled');
     }
     const pending = connection.send(frame);
-    // Only an already fulfilled native send has nothing left to race. Bun
-    // reports non-promises as fulfilled too; custom thenables and overridden
-    // `then` methods must still be observed through the normal bound.
-    if (
-      isPromise(pending) &&
-      Bun.peek.status(pending) === 'fulfilled' &&
-      Object.getPrototypeOf(pending) === Promise.prototype &&
-      !Object.hasOwn(pending, 'then')
-    ) {
+    if (isFulfilledSend(pending)) {
       return { status: 'settled', value: undefined };
     }
     const written = await this.sendBound.wait(pending, timeoutMs);

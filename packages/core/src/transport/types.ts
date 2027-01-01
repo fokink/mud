@@ -6,11 +6,11 @@ export type TransportCloseReason =
 
 export interface TransportConnection {
   /**
-   * MUST be unique for the life of the ConnectionLayer, and MUST NOT be reused
-   * by a later connection: the layer keys its active-connection table, Session
-   * routing, request-entry lookup and event delivery by this id. Reusing an id
-   * after a disconnect would let a late inbound message land on the replacement
-   * connection, and events addressed to the old connection be misrouted to it.
+   * MUST be a non-empty string, unique for the life of the ConnectionLayer.
+   * It MUST NOT be reused by a later connection: the layer keys its active
+   * connection table, Session routing, request-entry lookup and event delivery
+   * by this id. Reusing it after a disconnect would let a late inbound message
+   * land on the replacement connection and misroute events addressed to the old one.
    * The default WS transport mints a UUID, which satisfies this.
    */
   readonly id: string;

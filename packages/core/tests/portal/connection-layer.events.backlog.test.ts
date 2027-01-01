@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Buffer } from 'node:buffer';
 
-import { withDeadline, parseFrame } from '@fokink/mud-test-support';
+import { nextTurn, withDeadline, parseFrame } from '@fokink/mud-test-support';
 
 import { deliverServerEvent } from '../../src/portal/connection-events.ts';
 import { BACKLOG_CLOSED_REASON } from '../../src/portal/connection-state.ts';
@@ -574,6 +574,51 @@ describe('ConnectionLayer event backlog bounds', () => {
     await h.transport.receive('c2', '{"id":"after","method":"work"}');
     expect(frameLabels(h.transport.sentTo('c2'))).toEqual(['login', 'after']);
     expect(h.transport.closedWith('c2')).toBeUndefined();
+  });
+
+  test('a synchronous backlog close failure cannot swallow another connection’s reply or later events', async () => {
+    const h = sessionHarness({
+      maxQueuedEventBytes: 256,
+      createRequestId: () => 'request',
+      eventsOf: ({ method }) =>
+        method === 'emit'
+          ? [
+              {
+                targets: [{ kind: 'session', sessionId: 's1' }],
+                event: 'large',
+                payload: 'x'.repeat(256),
+              },
+              {
+                targets: [{ kind: 'connection', connectionId: 'sender' }],
+                event: 'small',
+                payload: null,
+              },
+            ]
+          : undefined,
+    });
+    await h.layer.start();
+    const holder = h.transport.connect('holder');
+    await h.transport.receive('holder', '{"id":"login","method":"bind"}');
+    holder.close = () => {
+      throw new Error('socket already gone');
+    };
+    h.transport.connect('sender');
+    try {
+      await h.transport.receive('sender', '{"id":"emit","method":"emit"}');
+      await nextTurn();
+      expect(frameLabels(h.transport.sentTo('sender'))).toEqual([
+        'emit',
+        'request:1',
+      ]);
+      expect(disconnectLines(h.logs())).toMatchObject([
+        { connectionId: 'holder', closeReason: 'event-backlog' },
+      ]);
+      expect(
+        h.logs().filter((line) => line.reason === 'socket already gone'),
+      ).toMatchObject([{ level: 'warn', connectionId: 'holder' }]);
+    } finally {
+      await h.layer.stop();
+    }
   });
 
   test('reports a close that the transport refuses after an overflow', async () => {

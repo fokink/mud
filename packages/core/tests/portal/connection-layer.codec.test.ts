@@ -7,8 +7,10 @@ import type { Codec } from '../../src/shared/codec.ts';
 import { JsonCodec } from '../../src/shared/codec.ts';
 import {
   Base64Codec,
+  fakeConnection,
   harness,
   lastFrame,
+  sessionHarness,
 } from '../support/connection-layer.ts';
 
 describe('ConnectionLayer codec', () => {
@@ -122,6 +124,50 @@ describe('ConnectionLayer codec', () => {
     expect(rejected).toHaveLength(1);
     expect(rejected[0]).not.toHaveProperty('clientRequestId');
   });
+
+  test.each([
+    { label: 'numeric id', id: 1, method: 'echo' },
+    { label: 'empty method', id: 'bad', method: '' },
+    { label: 'numeric method', id: 'bad', method: 1 },
+  ])(
+    'rejects a custom codec’s $label without correlation in every admission path',
+    async ({ id, method }) => {
+      const json = new JsonCodec();
+      // A custom decoder can violate its TypeScript contract at runtime.
+      const invalid: unknown = { id, method, payload: null };
+      const codec: Codec = {
+        encode: (frame) => json.encode(frame),
+        decode: () => invalid as ReturnType<Codec['decode']>,
+      };
+      let minted = 0;
+      const { layer, controlled, logs } = sessionHarness({
+        codec,
+        maxQueuedPerConnection: 1,
+        createRequestId: () => `req-${++minted}`,
+      });
+      await layer.start();
+      const { connection, sent } = fakeConnection('c1');
+      await layer.onConnect(connection);
+      const ordered = layer.onMessage(connection, 'ordered');
+      // The writer starts on a microtask; the first seat is still occupied.
+      const full = layer.onMessage(connection, 'full');
+      await Promise.all([ordered, full]);
+      const stopping = layer.stop();
+      await layer.onMessage(connection, 'late');
+      await stopping;
+      expect(sent.map(parseFrame)).toMatchObject([
+        { id: '', ok: false, error: { code: 'FRAMEWORK_QUEUE_FULL' } },
+        { id: '', ok: false, error: { code: 'INVALID_ENVELOPE' } },
+        { id: '', ok: false, error: { code: 'FRAMEWORK_SHUTDOWN' } },
+      ]);
+      expect(minted).toBe(0);
+      expect(controlled.requests).toEqual([]);
+      for (const line of logs()) {
+        expect(line).not.toHaveProperty('clientRequestId');
+        expect(line).not.toHaveProperty('requestId');
+      }
+    },
+  );
 
   test('answers a missing id or method with INVALID_ENVELOPE', async () => {
     const { transport } = await harness();

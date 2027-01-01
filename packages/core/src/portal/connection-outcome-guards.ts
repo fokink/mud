@@ -1,55 +1,60 @@
-import { isEventList } from '../shared/event-list.ts';
+import { checkEventList } from '../shared/event-list.ts';
 import type { ExecutorOutcome, SessionChange } from '../shared/executor.ts';
 import { isRecord, messageOf } from '../shared/validation.ts';
 import { INTERNAL_ERROR } from '../shared/wire-codes.ts';
 
 /**
- * A guard, not a normaliser. The executor is outside code, so a returned object
- * is not proof of the field the caller reads: a bare `{ok:false}` would throw on
- * `outcome.error.code` after the `execute()` try/catch and drop the request with
- * no frame at all. Repairing a malformed outcome is not this layer's
- * job: anything shaped wrongly is a framework failure, not a client-visible
- * business result.
+ * Snapshot the selected branch inside the caller's execute try/catch. A getter
+ * can change or throw on a second read, after binding has already taken effect.
+ * The result and event payloads themselves remain opaque to the framework.
  */
-export function isExecutorOutcome(value: unknown): value is ExecutorOutcome {
-  if (!isRecord(value)) {
-    return false;
+export function readExecutorOutcome(
+  value: unknown,
+): ExecutorOutcome | undefined {
+  if (!isRecord(value)) return undefined;
+  const ok = value.ok;
+  if (ok === false) {
+    const error = value.error;
+    if (!isRecord(error)) return undefined;
+    const { code, message } = error;
+    if (
+      typeof code !== 'string' ||
+      code.length === 0 ||
+      typeof message !== 'string'
+    ) {
+      return undefined;
+    }
+    return { ok, error: { code, message } };
   }
-  if (value.ok === true) {
-    return (
-      (value.sessionChange === undefined ||
-        isSessionChange(value.sessionChange)) &&
-      (value.events === undefined || isEventList(value.events))
-    );
+  if (ok !== true) return undefined;
+  const outcome: ExecutorOutcome = { ok, result: value.result };
+  const change = value.sessionChange;
+  if (change !== undefined) {
+    const checked = readSessionChange(change);
+    if (checked === undefined) return undefined;
+    outcome.sessionChange = checked;
   }
-  if (value.ok !== false) {
-    return false;
+  const events = value.events;
+  if (events !== undefined) {
+    const checked = checkEventList(events, 'outcome', 'events');
+    if (!checked.ok) return undefined;
+    outcome.events = checked.events;
   }
-  const error = value.error;
-  return (
-    isRecord(error) &&
-    typeof error.code === 'string' &&
-    error.code.length > 0 &&
-    typeof error.message === 'string'
-  );
+  return outcome;
 }
 
-/**
- * The same strictness as the IPC parser: a malformed change must not reach the
- * router, where a bad id or an unknown type would silently misroute a later
- * request.
- */
-export function isSessionChange(value: unknown): value is SessionChange {
-  if (!isRecord(value)) {
-    return false;
+function readSessionChange(value: unknown): SessionChange | undefined {
+  if (!isRecord(value)) return undefined;
+  const { type, sessionId } = value;
+  if (
+    type === 'bind' &&
+    typeof sessionId === 'string' &&
+    sessionId.length > 0
+  ) {
+    return { type, sessionId };
   }
-  if (value.type === 'bind') {
-    return typeof value.sessionId === 'string' && value.sessionId.length > 0;
-  }
-  if (value.type === 'unbind') {
-    return value.sessionId === undefined;
-  }
-  return false;
+  if (type === 'unbind' && sessionId === undefined) return { type };
+  return undefined;
 }
 
 /** Maps anything the executor threw, or a malformed result, to the failure path. */
