@@ -186,11 +186,15 @@ class ServerProcess {
       await this.begin();
     } catch (error) {
       this.parentWatch.stop();
-      // A subscription can throw after synchronously replaying activate. Stop
-      // that acquisition before a continuation can register extensions. A
-      // normal activation failure already owns its cleanup and signal.
+      // A subscription can throw after synchronously replaying activate and
+      // even a stop. Only a taken-over start has a stop settling completion;
+      // a failed activation also enters shutting-down, but never settles it.
       const target = this.closeTarget;
-      if (target !== undefined && this.phase !== 'shutting-down') {
+      if (target && 'startup' in target && target.startup.released) {
+        // Keep the original deadline and let shutdown send closed before we
+        // surface the subscription error, even when a disconnect rejects too.
+        await this.completion.promise.catch(() => undefined);
+      } else if (target !== undefined && this.phase !== 'shutting-down') {
         this.enterShuttingDown();
         await this.abort(target, messageOf(error), 'channel-closed');
       } else {

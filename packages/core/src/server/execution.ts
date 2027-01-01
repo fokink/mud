@@ -75,7 +75,8 @@ export class Admission {
   // The budget includes the pre-dispatch yield and synchronous setup hooks.
   readonly startedAt = performance.now();
   readonly done = Promise.withResolvers<void>();
-  cancelledCode?: string;
+  // The terminal error belongs to the admission, even if setup never reaches start.
+  cancellation?: RequestCancelledError;
   // Setup can synchronously re-enter cancel before there is a scope to abort.
   private state: 'pending' | 'settled' | ((code: string) => void) = 'pending';
   // The caller owns the pre-start window and reporting; the execution owns the
@@ -88,9 +89,13 @@ export class Admission {
     private readonly retire: () => void,
   ) {}
 
+  get cancelledCode(): string | undefined {
+    return this.cancellation?.code;
+  }
+
   cancel(code: string): 'pending' | 'running' | undefined {
     if (this.state === 'settled') return undefined;
-    this.cancelledCode = code;
+    this.cancellation = new RequestCancelledError(this.id, code);
     if (this.state === 'pending') {
       this.state = 'settled';
       return 'pending';
@@ -100,9 +105,7 @@ export class Admission {
   }
 
   start(interrupt: (code: string) => void): void {
-    if (this.cancelledCode !== undefined) {
-      throw new RequestCancelledError(this.id, this.cancelledCode);
-    }
+    if (this.cancellation) throw this.cancellation;
     this.state = interrupt;
   }
 
@@ -320,7 +323,7 @@ export class ServerExecution {
             )
           : timeout
             ? new FrameworkTimeoutError(id, timeoutMs)
-            : new RequestCancelledError(id, code);
+            : (entry.cancellation ?? new RequestCancelledError(id, code));
       terminal.reject(failure);
       controller.abort(reason);
       if (timeout) {

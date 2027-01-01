@@ -189,6 +189,7 @@ export class Dispatcher {
         fields.extension = identity.extension;
       }
       const logger = this.execution.logger.child(fields);
+      if (entry.cancellation) throw entry.cancellation;
       if (registered === undefined) {
         logger.warn({ method: name }, 'dispatch rejected: unknown method');
         throw new UnknownHandlerError(name);
@@ -258,6 +259,9 @@ export class Dispatcher {
       }
       if (buffer.events.length > 0) outcome.events = buffer.events;
       return outcome;
+    } catch (error) {
+      // A setup hook can cancel and then throw before Admission.start runs.
+      throw entry.cancellation ?? error;
     } finally {
       // Method, access and setup failures can settle without entering execute.
       entry.settle();
