@@ -11,13 +11,19 @@ import type {
   UnfinishedWrite,
 } from './event-write.ts';
 
+function dataValue(descriptor: PropertyDescriptor | undefined): unknown {
+  return descriptor && Object.hasOwn(descriptor, 'value')
+    ? descriptor.value
+    : undefined;
+}
+
 // Never use whatever was installed at import time as the native reference.
 // Reject unknown Bun representations, accessors and proxies without calling them.
 function looksBuiltin(value: unknown, name: 'Promise' | 'then'): boolean {
   return (
     typeof value === 'function' &&
     !isProxy(value) &&
-    Object.getOwnPropertyDescriptor(value, 'name')?.value === name &&
+    dataValue(Object.getOwnPropertyDescriptor(value, 'name')) === name &&
     Function.prototype.toString.call(value) ===
       `function ${name}() { [native code] }`
   );
@@ -27,57 +33,22 @@ function looksBuiltin(value: unknown, name: 'Promise' | 'then'): boolean {
 // subclass can shadow it even with a native-looking, renamed bound function.
 function isPromisePrototype(owner: object): boolean {
   if (owner === Promise.prototype) return true;
-  const ctor: unknown = Object.getOwnPropertyDescriptor(
-    owner,
-    'constructor',
-  )?.value;
+  const ctor = dataValue(Object.getOwnPropertyDescriptor(owner, 'constructor'));
   return (
     looksBuiltin(ctor, 'Promise') &&
-    Object.getOwnPropertyDescriptor(ctor, 'prototype')?.value === owner
+    dataValue(Object.getOwnPropertyDescriptor(ctor, 'prototype')) === owner
   );
 }
 
-// Bun prints the same native source for `then` and `then.bind(other)`, and
-// even a bound function can be renamed. A genuine then creates its result
-// from the receiver's species; a bound one ignores our private receiver.
-// Probe only native candidates on Promise.prototype, once per function.
-const checkedThen = new WeakMap<object, boolean>();
-
-function usesPromiseReceiver(then: unknown): boolean {
-  if (typeof then !== 'function') return false;
-  const known = checkedThen.get(then);
-  if (known !== undefined) return known;
-  if (!looksBuiltin(then, 'then')) return false;
-
-  // Stay conservative on re-entry. An unsettled probe schedules no reactions
-  // and neither it nor its child escapes the check.
-  checkedThen.set(then, false);
-  try {
-    class Probe extends Promise<void> {}
-    const receiver = new Probe(() => undefined);
-    const result: unknown = Reflect.apply(then, receiver, [
-      undefined,
-      () => undefined,
-    ]);
-    if (
-      !isPromise(result) ||
-      Reflect.getPrototypeOf(result) !== Probe.prototype
-    ) {
-      return false;
-    }
-    checkedThen.set(then, true);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// Bun also reports non-promises as fulfilled. Fall back to the normal bound
-// unless `then` is inherited unchanged, including through Promise subclasses.
+// Never call a candidate to verify it: a binding can ignore our receiver and
+// subscribe to a real write or run user code. On Bun a renamed binding installed
+// on Promise.prototype itself can match all intrinsic metadata. Such global
+// tampering is unsupported and indistinguishable here; we use the raw status.
 export function sendStatus(
   pending: Promise<void>,
 ): 'pending' | 'fulfilled' | 'rejected' {
-  if (!isPromise(pending)) return 'pending';
+  // Bun.peek also reports non-promises as fulfilled.
+  if (!isPromise(pending) || isProxy(pending)) return 'pending';
   const status = Bun.peek.status(pending);
   if (status === 'pending') return status;
   // Don't read a custom `then` getter before the bound observes the send.
@@ -87,7 +58,8 @@ export function sendStatus(
     if (isProxy(current)) return 'pending';
     const then = Object.getOwnPropertyDescriptor(current, 'then');
     if (then !== undefined) {
-      return isPromisePrototype(current) && usesPromiseReceiver(then.value)
+      return isPromisePrototype(current) &&
+        looksBuiltin(dataValue(then), 'then')
         ? status
         : 'pending';
     }
