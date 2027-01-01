@@ -3,7 +3,11 @@ import { existsSync } from 'node:fs';
 
 import { sleep, tempDatabase, withDeadline } from '@fokink/mud-test-support';
 
-import { portalData, portalStopFailed } from '../../game/cleanup.ts';
+import {
+  combineCleanupFailures,
+  portalData,
+  portalStopFailed,
+} from '../../game/cleanup.ts';
 import { createPortalStop, serverReadyFromLine } from '../../game/support.ts';
 
 describe('Server pids tracked for cleanup', () => {
@@ -61,6 +65,41 @@ describe('benchmark data directory cleanup', () => {
         database.remove();
       }
     },
+  );
+});
+
+test('a cleanup failure reports the retained directory', () => {
+  const database = tempDatabase();
+  try {
+    const data = portalData(database.directory, {
+      afterStop() {
+        throw new Error('counter read failed');
+      },
+    });
+    expect(() =>
+      data.cleanup({ exitCode: 0, forced: false, survivors: [] }),
+    ).toThrow(
+      `cleanup failed for data dir ${database.directory}: counter read failed; kept data dir ${database.directory}`,
+    );
+  } finally {
+    database.remove();
+  }
+});
+
+test('keeps both the run and unclaimed cleanup failures', () => {
+  const runFailure = new Error('sender-sessions write failed');
+  const cleanupFailure = new Error(
+    'cleanup failed for data dir fixture-data: permission denied; kept data dir fixture-data',
+  );
+  const combined = combineCleanupFailures(runFailure, [cleanupFailure]);
+  expect(combined).toBeInstanceOf(AggregateError);
+  if (!(combined instanceof AggregateError)) return;
+  expect(combined.message).toContain(runFailure.message);
+  expect(combined.message).toContain(cleanupFailure.message);
+  expect(combined.message).toContain('kept data dir fixture-data');
+  expect(combined.errors).toEqual([runFailure, cleanupFailure]);
+  expect(combineCleanupFailures(undefined, [cleanupFailure])).toBe(
+    cleanupFailure,
   );
 });
 

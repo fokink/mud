@@ -4,10 +4,15 @@ import { join, resolve } from 'node:path';
 
 import { messageOf } from '../../../packages/core/src/shared/validation.ts';
 import { environmentLine } from '../../environment.ts';
-import { portalData, stopAndReport } from '../cleanup.ts';
+import {
+  combineCleanupFailures,
+  portalData,
+  stopAndReport,
+} from '../cleanup.ts';
 import { integerText, write, writeError } from '../support.ts';
 import type { PortalData, PortalHandle } from '../support.ts';
 import { healthProbe, startBacklogSampling } from './backlog.ts';
+import type { BacklogReport } from './backlog.ts';
 import {
   collectResults,
   planGenerators,
@@ -29,6 +34,7 @@ import {
   printServerStats,
 } from './report.ts';
 import { ResourceSampler } from './resources.ts';
+import type { ResourceReport } from './resources.ts';
 import { readServerStatsFile } from './server-stats.ts';
 import type { ServerStatsRead } from './server-stats.ts';
 import {
@@ -117,6 +123,9 @@ async function main(): Promise<void> {
   let serverStats: ServerStatsRead | undefined;
   const generators: GeneratorHandle[] = [];
   let summary: string | undefined;
+  let primaryFailure: unknown;
+  let hasPrimaryFailure = false;
+  const cleanupFailures: unknown[] = [];
   try {
     const dirs = prepareDirectories(config);
     unclaimed = portalData(dirs.dataDir ?? dirs.scratchDir, {
@@ -194,35 +203,71 @@ async function main(): Promise<void> {
     const aggregate = aggregateResults(results);
     printAggregate(aggregate, config);
     summary = buildSummary(aggregate, config);
+  } catch (error) {
+    primaryFailure = error;
+    hasPrimaryFailure = true;
   } finally {
+    const captureCleanup = async (
+      operation: () => void | Promise<void>,
+    ): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    };
+    let resources: ResourceReport | undefined;
+    let backlog: BacklogReport | undefined;
+
     // Keep release polling out of the existing resource measurement.
-    const resources = sampler?.stop();
-    await stopGenerators(generators);
-    const backlog = await finishBacklog?.();
-    if (portal !== undefined) {
-      await stopAndReport(portal, 'load');
-    } else if (unclaimed !== undefined) {
-      // An external Portal or a setup error before spawn has no local writer.
-      write(`cleanup: ${unclaimed.cleanup('not spawned')}`);
-    }
-    if (backlog !== undefined || config.shared.externalUrl !== undefined) {
-      printBacklog(backlog);
-    }
-    if (resources !== undefined) {
-      printResources(resources);
-    }
-    if (config.shared.externalUrl !== undefined) {
-      write(
-        'server ipc/handler stats: skipped (LOAD_URL reuses an external Portal that does not run the benchmark Server entry)',
-      );
-    } else if (!config.serverStats) {
-      write(
-        'server ipc/handler stats: server-stats disabled (the production Server entry ran without the benchmark counting channel)',
-      );
-    } else if (serverStats !== undefined) {
-      printServerStats(serverStats, config.senders);
-    }
+    await captureCleanup(() => {
+      resources = sampler?.stop();
+    });
+    await captureCleanup(() => stopGenerators(generators));
+    await captureCleanup(async () => {
+      backlog = await finishBacklog?.();
+    });
+    await captureCleanup(async () => {
+      if (portal !== undefined) {
+        await stopAndReport(portal, 'load');
+      } else if (unclaimed !== undefined) {
+        // An external Portal or a setup error before spawn has no local writer.
+        write(`cleanup: ${unclaimed.cleanup('not spawned')}`);
+      }
+    });
+    await captureCleanup(() => {
+      if (backlog !== undefined || config.shared.externalUrl !== undefined) {
+        printBacklog(backlog);
+      }
+    });
+    await captureCleanup(() => {
+      if (resources !== undefined) {
+        printResources(resources);
+      }
+    });
+    await captureCleanup(() => {
+      if (config.shared.externalUrl !== undefined) {
+        write(
+          'server ipc/handler stats: skipped (LOAD_URL reuses an external Portal that does not run the benchmark Server entry)',
+        );
+      } else if (!config.serverStats) {
+        write(
+          'server ipc/handler stats: server-stats disabled (the production Server entry ran without the benchmark counting channel)',
+        );
+      } else if (serverStats !== undefined) {
+        printServerStats(serverStats, config.senders);
+      }
+    });
   }
+
+  if (cleanupFailures.length > 0) {
+    const combined = combineCleanupFailures(
+      hasPrimaryFailure ? primaryFailure : undefined,
+      cleanupFailures,
+    );
+    if (combined !== undefined) throw combined;
+  }
+  if (hasPrimaryFailure) throw primaryFailure;
 
   if (summary !== undefined) {
     write(summary);

@@ -17,7 +17,7 @@ import {
 } from '@fokink/mud-test-support';
 
 import { portalData } from '../../game/cleanup.ts';
-import { startPortal } from '../../game/support.ts';
+import { portalStopBudgetMs, startPortal } from '../../game/support.ts';
 import { startSwitchPortal } from '../../game/switch/support.ts';
 
 const entry = join(import.meta.dir, 'fixtures', 'unready-portal.ts');
@@ -106,8 +106,10 @@ test.each(['clean', 'orphan'])(
         ? Bun.spawn([process.execPath, '-e', 'setInterval(() => {}, 1000)'])
         : undefined;
     try {
-      const error = await rejectionOf(
-        startPortal({
+      let portal: Awaited<ReturnType<typeof startPortal>> | undefined;
+      let failure: unknown;
+      try {
+        portal = await startPortal({
           entry,
           data: portalData(dataDirectory),
           requestTimeoutMs: 5000,
@@ -118,8 +120,24 @@ test.each(['clean', 'orphan'])(
             PROBE_HOST: hostname,
             ORPHAN_PID: orphan?.pid.toString() ?? '',
           },
-        }),
-      );
+        });
+      } catch (error) {
+        failure = error;
+      }
+      if (portal !== undefined) {
+        // Keep an unexpected successful handle so this test cannot leak the
+        // Portal or Server when the fixture starts emitting a control line.
+        const stopped = await portal.stop();
+        expect(stopped.dataCleanup).toContain(
+          `${mode === 'clean' ? 'removed' : 'kept'} data dir ${dataDirectory}`,
+        );
+        expect(existsSync(dataDirectory)).toBe(mode !== 'clean');
+        throw new Error('expected startPortal to reject after missing control');
+      }
+      if (!(failure instanceof Error)) {
+        throw new Error(`non-Error rejection: ${String(failure)}`);
+      }
+      const error = failure;
       expect(error.message).toContain(
         'portal listening and control lines within 1000ms',
       );
@@ -154,5 +172,6 @@ test.each(['clean', 'orphan'])(
       rmSync(root, { recursive: true, force: true });
     }
   },
-  15_000,
+  // A graceful Portal stop may consume the full close/drain budget.
+  portalStopBudgetMs() + 5_000,
 );

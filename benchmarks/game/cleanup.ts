@@ -32,6 +32,27 @@ export function portalStopFailed(outcome: PortalStopOutcome): boolean {
   return stopProblems(outcome).length > 0;
 }
 
+/**
+ * Preserve the run failure when a later cleanup operation also fails. A single
+ * cleanup failure remains the original error so callers do not lose its type;
+ * two or more failures are rendered on one line for the benchmark CLI and kept
+ * as individual AggregateError causes for programmatic callers.
+ */
+export function combineCleanupFailures(
+  primary: unknown,
+  cleanup: readonly unknown[],
+): Error | undefined {
+  const failures = primary === undefined ? [...cleanup] : [primary, ...cleanup];
+  if (failures.length === 0) return undefined;
+  if (failures.length === 1) {
+    const [failure] = failures;
+    return failure instanceof Error
+      ? failure
+      : new Error(messageOf(failure), { cause: failure });
+  }
+  return new AggregateError(failures, failures.map(messageOf).join('; '));
+}
+
 /** Ownership passes to startPortal even when it never returns a handle. */
 export function portalData(
   directory: string,
@@ -57,9 +78,10 @@ export function portalData(
         if (reasons.length > 0) return `kept ${label} (${reasons.join('; ')})`;
         rmSync(target, { recursive: true, force: true });
       } catch (cause) {
-        throw new Error(`cleanup failed for ${label}: ${messageOf(cause)}`, {
-          cause,
-        });
+        throw new Error(
+          `cleanup failed for ${label}: ${messageOf(cause)}; kept ${label}`,
+          { cause },
+        );
       }
       return `removed ${label}`;
     },
