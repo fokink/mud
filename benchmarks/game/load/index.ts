@@ -262,8 +262,9 @@ async function main(): Promise<void> {
 
   if (cleanupFailures.length > 0) {
     const combined = combineCleanupFailures(
-      hasPrimaryFailure ? primaryFailure : undefined,
+      primaryFailure,
       cleanupFailures,
+      hasPrimaryFailure,
     );
     if (combined !== undefined) throw combined;
   }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { sleep, tempDatabase, withDeadline } from '@fokink/mud-test-support';
 
@@ -100,6 +101,65 @@ test('keeps both the run and unclaimed cleanup failures', () => {
     cleanupFailure,
   );
 });
+
+test('only the aggregate message flattens line breaks, preserving the original errors', () => {
+  const primary = new TypeError('write\u2028failed');
+  const cleanup = new Error('cleanup\u2029failed');
+  expect(combineCleanupFailures(primary, [])).toBe(primary);
+  const combined = combineCleanupFailures(primary, [cleanup]);
+  expect(combined).toBeInstanceOf(AggregateError);
+  if (!(combined instanceof AggregateError)) return;
+  expect(combined.message).toBe('write failed; cleanup failed');
+  expect(combined.errors).toHaveLength(2);
+  expect(combined.errors[0]).toBe(primary);
+  expect(combined.errors[1]).toBe(cleanup);
+  expect(primary.message).toBe('write\u2028failed');
+  expect(cleanup.message).toBe('cleanup\u2029failed');
+});
+
+test('a caught undefined remains the first cause, unlike an absent failure', () => {
+  const cleanup = new Error('cleanup failed');
+  const combined = combineCleanupFailures(undefined, [cleanup], true);
+  expect(combined).toBeInstanceOf(AggregateError);
+  if (!(combined instanceof AggregateError)) return;
+  expect(combined.errors).toHaveLength(2);
+  expect(combined.errors[0]).toBeUndefined();
+  expect(combined.errors[1]).toBe(cleanup);
+});
+
+test.each([
+  ['Error', 'sender-sessions.txt write failed'],
+  ['undefined', 'undefined'],
+])(
+  'load reports a sender list write throwing %s and unclaimed scratch cleanup on one line',
+  (reason, expected) => {
+    const sandbox = tempDatabase();
+    try {
+      const child = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          '--no-env-file',
+          '--preload',
+          join(import.meta.dir, 'fixtures/load-cleanup-failures.ts'),
+          join(import.meta.dir, '../../game/load/index.ts'),
+          reason,
+        ],
+        env: { TMPDIR: sandbox.directory, LOAD_SERVER_STATS: '1' },
+        timeout: 3000,
+      });
+      expect(child.exitCode).toBe(1);
+      const retained = readdirSync(sandbox.directory);
+      expect(retained).toHaveLength(1);
+      const scratch = join(sandbox.directory, retained[0]);
+      expect(existsSync(join(scratch, 'data'))).toBe(true);
+      expect(child.stderr.toString().replaceAll(scratch, '<scratch>')).toBe(
+        `load benchmark failed: ${expected}; cleanup failed for <scratch>: cannot remove <scratch>; kept <scratch>\n`,
+      );
+    } finally {
+      sandbox.remove();
+    }
+  },
+);
 
 describe('benchmark Portal stop classification', () => {
   test('a clean zero exit with no survivors is not a failure', () => {
