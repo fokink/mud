@@ -80,6 +80,20 @@ try {
 
 `start(handlers)` 成功后从 `transport.port` 取得监听端口，启动前和停止后为 `undefined`。绑定失败可重试，停止后不可重启。`transport.sendTimeoutMs` 返回实际配置。`stop()` 关闭监听和现有连接，使未结算的写入失败，等待在途回调结束，不为停服触发 `onDisconnect`。
 
+停服时请在回调外执行 `await transport.stop()`。不要在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()`：`stop()` 也要等当前回调结束，会形成循环等待。
+
 `connection.close(reason)` 仅接受 `connection-limit`、`event-backlog`、`refusal-backlog`，断开回调原样上报，不向客户端写入原因行。其他断开原因包括 `peer closed`、`idle timeout`、`message too large`、`send queue full`、`send timeout`、`handler failed` 和 `socket error`。
 
 本版不启用任何 Telnet 选项（包括 NAWS、TTYPE、CHARSET、MCCP、GMCP），不提供 TLS、客户端模式或连接级元数据。TCP 链路为明文，请将监听端置于受保护网络中。
+
+## 传输诊断日志
+
+配置 `logger` 后，以下[传输日志](https://github.com/fokink/mud/blob/main/docs/PROTOCOL.md#传输日志)均带 `transport: 'telnet'`，已知连接时另带 `connectionId`。日志中的 `code` 不是框架或客户端错误码。
+
+入站单帧超限记 warn `inbound message too large; terminating connection`，带 `code: 'TRANSPORT_MESSAGE_TOO_LARGE'`、`maxMessageBytes` 和 `reason: 'message too large'`。传输以 `message too large` 断开该连接，不对超长帧调用 `onMessage`。
+
+以下三条均为 error，带 `code: 'TRANSPORT_ERROR'` 和 `reason`（异常诊断文本）：
+
+- `telnet socket handler failed`：socket 回调出错，以 `socket error` 断开该连接。未知连接时不带 `connectionId`，只尝试终止 socket。
+- `telnet socket write failed`：出站写失败时，拒绝所有排队中的写入并以 `socket error` 断开该连接。
+- `telnet socket close failed`：`socket.end()` 抛错，改为尝试终止 socket，保留 `connection.close(reason)` 指定的断开原因。

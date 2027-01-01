@@ -200,6 +200,18 @@ Server 只对获准请求按 method、入口 Session、`authorize` 的顺序检�
 - [Server 运行](../packages/core/src/server/server-process.ts)：触发源安装或发送 `granted` 失败，记 error `WORK_GRANT_FAILED`（`code`、`generation`、`reason`），中止该代，`runServerProcess` 拒绝；发送抛错另记 `IPC_SEND_FAILED`。不合阶段或世代的控制消息、未知或重复的归还，记 warn `UNEXPECTED_IPC_MESSAGE`（`code`、`reason`）。见 [a failing trigger / an unapproved extension](../packages/core/tests/server/server-process.notices.test.ts)。
 - [Portal](../packages/core/src/portal/executor/ipc-inbound.ts)：许可确认前收到 `result`，记 warn `ipc message rejected`（`pid`、`reason: 'result before grant'`），不结算请求；不合阶段、来源或世代的 `granted` 记同名 warn，带本地 `generation`、`reason`。解析失败仍带 `pid`、`reason`。发送 `grant`、`credit` 或 `revoke` 抛错按[该代失效](../packages/core/src/portal/executor/server-supervisor.ts)处理；停服中不重启。
 
+## 传输日志
+
+[TelnetTransport](../packages/connector-telnet/src/telnet-transport.ts) 配置 `logger` 后，以下日志均带 `transport: 'telnet'`，已知连接时另带 `connectionId`。这些 `code` 仅用于传输诊断，不属于[框架或客户端错误码](#错误码语义)。
+
+入站单帧超限记 warn `inbound message too large; terminating connection`，带 `code: 'TRANSPORT_MESSAGE_TOO_LARGE'`、`maxMessageBytes` 和 `reason: 'message too large'`。传输以 `message too large` 断开该连接，不对超长帧调用 `onMessage`。见 [terminates only the overlong line](../packages/connector-telnet/tests/telnet-transport.message.test.ts)。
+
+以下三条均为 error，带 `code: 'TRANSPORT_ERROR'` 和 `reason`。这里的 `reason` 是异常诊断文本，不是 `onDisconnect` 收到的断开原因：
+
+- `telnet socket handler failed`：socket 回调出错，以 `socket error` 断开该连接。未知连接时不带 `connectionId`，只尝试终止 socket，不调用 `onDisconnect`。见 [contains an exception in a socket callback](../packages/connector-telnet/tests/telnet-transport.lifecycle.test.ts)。
+- `telnet socket write failed`：[SendQueue.drain](../packages/connector-telnet/src/send-queue.ts) 出站写失败时拒绝所有排队写，以 `socket error` 断开该连接。见 [contains a %s write and fails remaining frames](../packages/connector-telnet/tests/send-queue.test.ts)。
+- `telnet socket close failed`：`connection.close(reason)` 调用 `socket.end()` 时抛错，改为尝试终止 socket，保留原先指定的[断开原因](#错误码语义)。
+
 ## 积压日志
 
 准入点的容量告警与事件、拒绝写出积压分开记录：
