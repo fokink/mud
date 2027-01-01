@@ -6,16 +6,34 @@ import { dirname, join } from 'node:path';
 const root = join(import.meta.dir, '../..');
 const modules = new Bun.Glob('{packages,examples,benchmarks}/**/*.ts');
 const suite = /^(?:(?:packages|examples)\/[^/]+|benchmarks)\/tests\//;
-const testFile = /\.(?:test|spec|typecheck|support|fixture)\.ts$/;
+const testFile = /\.(?:test|spec|typecheck|support|helpers|fixture)\.ts$/;
 const testDirectory = /\/(?:tests?|__tests__|testing|fixtures)\//;
 
-test('keeps package, example and benchmark test modules under their own tests/ directory', () => {
+function misplacedTestModules(paths: Iterable<string>) {
   const misplaced = [];
-  for (const file of modules.scanSync({ cwd: root })) {
+  for (const file of paths) {
     if (file.includes('/node_modules/') || suite.test(file)) continue;
     if (testFile.test(file) || testDirectory.test(file)) misplaced.push(file);
   }
-  expect(misplaced).toEqual([]);
+  return misplaced;
+}
+
+test('keeps package, example and benchmark test modules under their own tests/ directory', () => {
+  expect(misplacedTestModules(modules.scanSync({ cwd: root }))).toEqual([]);
+});
+
+test.each([
+  [
+    'packages/demo/src/queue.helpers.ts',
+    'packages/demo/tests/queue.helpers.ts',
+  ],
+  [
+    'examples/demo/src/client.helpers.ts',
+    'examples/demo/tests/client.helpers.ts',
+  ],
+  ['benchmarks/game/load.helpers.ts', 'benchmarks/tests/game/load.helpers.ts'],
+])('reports %s as misplaced but allows %s', (outside, inside) => {
+  expect(misplacedTestModules([outside, inside])).toEqual([outside]);
 });
 
 async function lintImports(sources: Record<string, string>) {
