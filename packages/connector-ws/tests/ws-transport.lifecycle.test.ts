@@ -1,4 +1,6 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { describe, expect, spyOn, test, vi } from 'bun:test';
+import { getEventListeners } from 'node:events';
+import net from 'node:net';
 import type { Socket } from 'node:net';
 
 import { ConnectionLayer } from '@fokink/mud-core';
@@ -8,6 +10,7 @@ import {
   recordingLogger,
   rejectionOf,
   throwingLogger,
+  withDeadline,
 } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../src/ws-transport.ts';
@@ -15,6 +18,7 @@ import {
   clientFailure,
   first,
   rawClient,
+  RAW_CLIENT_TIMEOUT_MS,
   recorder,
   safeStop,
   startTransport,
@@ -60,6 +64,103 @@ describe('WsTransport lifecycle', () => {
       expect(transport.port).toBeGreaterThan(0);
     } finally {
       await safeStop(transport);
+    }
+  });
+
+  test('rejects a raw client closed before connect and destroys its socket', async () => {
+    const socket = new net.Socket();
+    const hostname = rebindHostname();
+    using dial = spyOn(net, 'connect').mockReturnValue(socket);
+    try {
+      const pending = rawClient(0, hostname);
+      const rejected = rejectionOf(pending);
+      socket.emit('close');
+      const error = await withDeadline(
+        rejected,
+        100,
+        'raw client close rejection',
+      );
+
+      expect(error.message).toBe(
+        'raw client closed before connecting to port 0',
+      );
+      expect(dial).toHaveBeenCalledTimes(1);
+      expect(socket.destroyed).toBe(true);
+      expect(getEventListeners(socket, 'error')).toHaveLength(0);
+      expect(getEventListeners(socket, 'close')).toHaveLength(0);
+      expect(getEventListeners(socket, 'connect')).toHaveLength(0);
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  test('rejects a raw client that never connects before its deadline', async () => {
+    vi.useFakeTimers();
+    const socket = new net.Socket();
+    using dial = spyOn(net, 'connect').mockReturnValue(socket);
+    try {
+      const pending = rawClient(0, rebindHostname());
+      const rejected = rejectionOf(pending);
+      vi.advanceTimersByTime(RAW_CLIENT_TIMEOUT_MS - 1);
+      expect(Bun.peek.status(pending)).toBe('pending');
+      vi.advanceTimersByTime(1);
+
+      const error = await rejected;
+      expect(error.message).toBe(
+        `raw client failed to connect to port 0 within ${RAW_CLIENT_TIMEOUT_MS}ms`,
+      );
+      expect(dial).toHaveBeenCalledTimes(1);
+      expect(socket.destroyed).toBe(true);
+      expect(getEventListeners(socket, 'error')).toHaveLength(0);
+      expect(getEventListeners(socket, 'close')).toHaveLength(0);
+      expect(getEventListeners(socket, 'connect')).toHaveLength(0);
+    } finally {
+      socket.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  test('destroys a timed-out dial before the hostname and port are rebound', async () => {
+    const hostname = rebindHostname();
+    const { transport } = await startTransport({ hostname });
+    const port = transport.port;
+    if (port === undefined) {
+      throw new Error('expected the transport to bind a port');
+    }
+
+    const connect = net.connect;
+    let socket: Socket | undefined;
+    using dial = spyOn(net, 'connect').mockImplementation(
+      (targetPort, targetHostname) => {
+        socket = connect(targetPort as number, targetHostname as string);
+        return socket;
+      },
+    );
+    try {
+      const pending = rawClient(port, hostname);
+      // Keep the real TCP socket open but isolate the connect callback, so the
+      // deadline path must destroy the unupgraded client before rebinding.
+      socket?.removeAllListeners('connect');
+      const error = await withDeadline(
+        rejectionOf(pending),
+        RAW_CLIENT_TIMEOUT_MS + 500,
+        'raw client timeout rejection',
+      );
+      expect(error.message).toBe(
+        `raw client failed to connect to port ${port} within ${RAW_CLIENT_TIMEOUT_MS}ms`,
+      );
+      expect(socket?.destroyed).toBe(true);
+      expect(dial).toHaveBeenCalledTimes(1);
+    } finally {
+      await safeStop(transport);
+    }
+
+    const rebound = new WsTransport({ hostname, port });
+    try {
+      await rebound.start(recorder().handlers);
+      expect(rebound.port).toBe(port);
+    } finally {
+      await safeStop(rebound);
     }
   });
 

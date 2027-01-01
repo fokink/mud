@@ -280,6 +280,9 @@ export function lastPending(sent: readonly Tracked[]): Tracked {
   return pending;
 }
 
+/** Keep a raw dial shorter than the enclosing test timeout, leaving room for cleanup. */
+export const RAW_CLIENT_TIMEOUT_MS = 500;
+
 /**
  * A raw TCP client that completes the WebSocket handshake and then, by
  * default, never reads. A paused socket leaves the server's send buffer full,
@@ -293,21 +296,76 @@ export function rawClient(
   const host = urlHostname(hostname);
   const authority = port === 80 ? host : `${host}:${port}`;
   return new Promise((resolve, reject) => {
-    const socket = net.connect(port, hostname, () => {
-      socket.write(
-        `GET / HTTP/1.1\r\nHost: ${authority}\r\nUpgrade: websocket\r\n` +
-          'Connection: Upgrade\r\n' +
-          `Sec-WebSocket-Key: ${key}\r\n` +
-          'Sec-WebSocket-Version: 13\r\n\r\n',
-      );
-    });
-    socket.pause();
-    socket.once('error', () => {
-      reject(new Error(`raw client failed to connect to port ${port}`));
-    });
-    socket.once('connect', () => {
+    let socket: net.Socket | undefined;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearWait = (removeError = false): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      socket?.removeListener('connect', onConnect);
+      socket?.removeListener('close', onClose);
+      if (removeError) {
+        socket?.removeListener('error', onError);
+      }
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearWait(true);
+      socket?.destroy();
+      reject(error);
+    };
+    const onError = (): void => {
+      fail(new Error(`raw client failed to connect to port ${port}`));
+    };
+    const onClose = (): void => {
+      fail(new Error(`raw client closed before connecting to port ${port}`));
+    };
+    const onConnect = (): void => {
+      if (settled || socket === undefined) return;
+      try {
+        socket.write(
+          `GET / HTTP/1.1\r\nHost: ${authority}\r\nUpgrade: websocket\r\n` +
+            'Connection: Upgrade\r\n' +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            'Sec-WebSocket-Version: 13\r\n\r\n',
+        );
+      } catch (error) {
+        fail(
+          new Error(`raw client failed to connect to port ${port}`, {
+            cause: error,
+          }),
+        );
+        return;
+      }
+      settled = true;
+      clearWait();
       resolve(socket);
-    });
+    };
+
+    try {
+      socket = net.connect(port, hostname);
+      socket.pause();
+      socket.once('error', onError);
+      socket.once('close', onClose);
+      socket.once('connect', onConnect);
+      timer = setTimeout(() => {
+        fail(
+          new Error(
+            `raw client failed to connect to port ${port} within ${RAW_CLIENT_TIMEOUT_MS}ms`,
+          ),
+        );
+      }, RAW_CLIENT_TIMEOUT_MS);
+    } catch (error) {
+      fail(
+        new Error(`raw client failed to connect to port ${port}`, {
+          cause: error,
+        }),
+      );
+    }
   });
 }
 
