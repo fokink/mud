@@ -142,6 +142,19 @@ export class SendQueue {
       return Promise.reject(closed);
     }
     const size = bytes ?? payloadBytes(payload);
+    if (size === 0 && typeof payload !== 'string') {
+      // Invalid views also report zero bytes. Creating the iterator validates
+      // the view without reading any bytes or mistaking it for an empty frame.
+      try {
+        Uint8Array.prototype.values.call(payload);
+      } catch (cause) {
+        return Promise.reject(
+          new TypeError('cannot send a detached or out-of-bounds Uint8Array', {
+            cause,
+          }),
+        );
+      }
+    }
     if (this.entries.length + 1 > this.maxQueuedFrames) {
       return this.overflow('maxQueuedFrames', size);
     }

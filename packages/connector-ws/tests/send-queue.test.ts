@@ -173,6 +173,39 @@ describe('SendQueue', () => {
     expect(queue.queuedBytes).toBe(0);
   });
 
+  test.each([false, true])(
+    'rejects detached and out-of-bounds views but accepts an empty view (queued: %p)',
+    async (queued) => {
+      const { sink, written } = fakeSink([queued ? -1 : 1, 0, 4]);
+      const queue = new SendQueue('c1', 1000, limits(), sink);
+      const detached = new Uint8Array(1);
+      detached.buffer.transfer();
+      const buffer = new ArrayBuffer(1, { maxByteLength: 2 });
+      const outOfBounds = new Uint8Array(buffer, 0, 1);
+      const tracking = new Uint8Array(buffer);
+      buffer.resize(0);
+
+      const head = queue.send('a');
+      const invalid = [detached, outOfBounds].map((view) =>
+        tracked(queue.send(view, payloadBytes(view))),
+      );
+      await Promise.resolve();
+      for (const sent of invalid) {
+        expect(sent.error()).toBeInstanceOf(TypeError);
+        expect(sent.error()?.message).toContain('detached or out-of-bounds');
+      }
+      expect(queue.depth).toBe(queued ? 1 : 0);
+      expect(written).toEqual(['a']);
+
+      const empty = queue.send(tracking);
+      const next = queue.send('next');
+      queue.drain();
+      await Promise.all([head, empty, next]);
+      expect(written).toEqual(['a', new Uint8Array(0), 'next']);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
+
   test.each([true, false])(
     'writes only the measured range of a growing shared view (queued: %p)',
     async (queued) => {

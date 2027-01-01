@@ -30,6 +30,8 @@ await transport.stop();
 
 `idleTimeoutSeconds` 默认 30，接受 0–960 的整数。Bun 将 1–7 秒上调到 8 秒，0 关闭超时和自动 Ping。该选项检测 WebSocket 连接是否存活：Bun 默认主动发送 Ping，客户端只要应答，即使没有应用消息也能保持连接。若需限制玩家无操作的时长，请在应用层单独计时。
 
+连接打开时，`connection.send()` 接受空字符串和有效的零长度 `Uint8Array`。如果调用时底层缓冲区已分离（detached），或缓冲区缩小导致视图越界，无论是否有背压，返回的 Promise 都以 `TypeError` 拒绝，不写出帧，也不影响同一连接上的其他发送。
+
 端口绑定失败后可重试 `start()`，也可重复调用 `stop()` 清理，不影响重试。首次启动前调用 `stop()` 仍会被拒绝；成功启动并停止后不可重启。
 
 停服时请在回调外执行 `await transport.stop()`。不要在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()`：`stop()` 也要等当前回调结束，会形成循环等待。
