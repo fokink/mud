@@ -25,8 +25,6 @@ interface ServerMessageContext {
     signal: string | null,
     reason: string,
   ): void;
-  /** Wakes the `closed` wait a `close()` may be parked on, for that Server only. */
-  resolveClosed(server: ServerState): void;
 }
 
 /**
@@ -104,30 +102,21 @@ function onClosed(
   server: ServerState,
   reason: string,
 ): void {
-  server.closedSignal.resolve();
   server.handshakePhase = 'sealed';
-  if (server.retiring) {
-    // The previous process finished its graceful close; the switch waits on
-    // its own signal for this before it may activate the replacement.
-    // A `close()` that took over may also be waiting, so wake it.
-    server.shutdownAcknowledged = true;
-    context.resolveClosed(server);
+  if (server.retiring || context.slot.status === 'closing') {
+    // Both close and retirement wait on this generation. An acknowledgement
+    // ends only the grace period; it is not a process exit.
+    server.lifecycle.close();
     return;
   }
-  if (context.slot.status === 'closing') {
-    server.shutdownAcknowledged = true;
-    // Another generation's `closed` must not end a wait for the current Server.
-    context.resolveClosed(server);
-    return;
-  }
-  // Unsolicited closure seals the window, but is never an exit confirmation.
+  const staged = context.slot.switching?.staged === server;
+  context.onServerLost(server, null, null, `unexpected closed: ${reason}`);
   context.logger.warn(
     { pid: server.pid, reason },
-    context.slot.switching?.staged === server
+    staged
       ? 'replacement server closed during switch'
       : 'server closed without being asked',
   );
-  context.onServerLost(server, null, null, `unexpected closed: ${reason}`);
 }
 
 /**
@@ -158,7 +147,7 @@ function onPrepared(
     op.prepared.resolve();
     return;
   }
-  if (context.slot.server !== server || server.closed) {
+  if (context.slot.server !== server || !server.lifecycle.running) {
     context.logger.debug(
       { pid },
       'prepared from a server generation already given up',
@@ -211,8 +200,7 @@ function onReady(
   const staged = op?.staged === server;
   if (
     (!staged && context.slot.server !== server) ||
-    server.closed ||
-    server.exited
+    !server.lifecycle.running
   ) {
     context.logger.debug(
       { pid },

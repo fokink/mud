@@ -386,7 +386,9 @@ export class DeliveryLedger {
     const server = this.currentServer();
     this.failWhere(
       (pending) =>
-        server === undefined || server.closed || pending.sentOn === undefined,
+        server === undefined ||
+        !server.lifecycle.running ||
+        pending.sentOn === undefined,
       FRAMEWORK_SHUTDOWN,
       'ipc executor is closing',
       reason,

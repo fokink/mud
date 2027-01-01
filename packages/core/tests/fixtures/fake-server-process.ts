@@ -1,6 +1,7 @@
 import type { IpcChannel } from '../../src/ipc/channel.ts';
 import type { IpcMessage, RequestMessage } from '../../src/ipc/protocol.ts';
 import { parseIpcMessage } from '../../src/ipc/protocol.ts';
+import { createServerExit } from '../../src/ipc/spawn-port.ts';
 import type {
   ServerExitStatus,
   SpawnedServer,
@@ -68,7 +69,7 @@ export class FakeServerProcess {
   readonly received: unknown[] = [];
   readonly handle: SpawnedServer;
   private readonly channel: IpcChannel;
-  private readonly exit = Promise.withResolvers<ServerExitStatus>();
+  private readonly exit = createServerExit();
   private readonly autoCloseOnShutdown: boolean;
   private readonly exitOnShutdown: boolean;
   private readonly crashOnActivate: boolean;
@@ -84,8 +85,6 @@ export class FakeServerProcess {
   private readonly holdRequests: boolean;
   /** Requests delivered while `holdRequests` is on, in arrival order. */
   private readonly held: RequestMessage[] = [];
-  private exitRecorded = false;
-  private exitStatus: ServerExitStatus | undefined;
   private finalTail: readonly string[] | undefined;
   private requestCount = 0;
   private closeOnRequestAt: number | undefined;
@@ -110,10 +109,7 @@ export class FakeServerProcess {
     const stderrTail = options.stderrTail;
     this.handle = {
       channel: portal,
-      exited: this.exit.promise,
-      // The real spawn records the exit before it notifies the channel close, so
-      // this is populated by the time `onClose` runs.
-      lastExit: () => this.exitStatus,
+      ...this.exit.observation,
       ...(stderrTail === undefined
         ? {}
         : {
@@ -230,33 +226,29 @@ export class FakeServerProcess {
   }
 
   private recordExit(status: ServerExitStatus): void {
-    if (this.exitRecorded) {
-      return;
-    }
-    this.exitRecorded = true;
-    this.exitStatus = status;
+    if (!this.exit.record(status)) return;
     this.mark('exit');
     if (this.closeChannelOnExit) {
-      // Mirrors `spawnBunServer`: `markClosed` runs before `exit.resolve`, so
+      // Mirrors `spawnBunServer`: `markClosed` runs before `exit.finish`, so
       // the Portal's `onClose` sees the exit synchronously while the promise's
       // continuation has not run yet.
       this.channel.close('server process exited');
     }
     const drainMs = this.stderrDrainMs;
     if (drainMs === undefined) {
-      this.settleExit(status);
+      this.settleExit();
       return;
     }
     setTimeout(() => {
-      this.settleExit(status);
+      this.settleExit();
     }, drainMs);
   }
 
   /** `exited` resolves here, and a spawn's tail is final from then on. */
-  private settleExit(status: ServerExitStatus): void {
+  private settleExit(): void {
     if (this.stderrTail !== undefined) {
       this.finalTail = Object.freeze([...this.stderrTail]);
     }
-    this.exit.resolve(status);
+    this.exit.finish();
   }
 }

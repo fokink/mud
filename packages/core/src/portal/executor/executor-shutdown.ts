@@ -37,20 +37,12 @@ export interface ShutdownHost {
    * signal that a writer may still be alive.
    */
   readonly recovery: { clear(): void; block(): void };
-  /**
-   * The two promises the executor may be parked on. Both must be ended by the
-   * close: a start still waiting for `granted` is rejected rather than left
-   * hanging, and a `closed` wait is what the shutdown handshake resolves.
-   */
   readonly waiters: {
     /** Stops the start timeout so it cannot fire mid-close. */
     clearStartTimer(): void;
     /** Fails a `start()` still waiting for `granted`. */
     rejectStart(error: Error): void;
-    waitForClosed(server: ServerState, waitMs: number): Promise<void>;
   };
-  /** Snapshots unconfirmed processes without dropping their retained references. */
-  listPendingExits(): ServerState[];
 }
 
 /**
@@ -138,9 +130,7 @@ async function confirmAbandonedExits(
   host: ShutdownHost,
   current: ServerState | undefined,
 ): Promise<boolean> {
-  const pending = host
-    .listPendingExits()
-    .filter((server) => server !== current);
+  const pending = host.slot.pendingExits.filter((server) => server !== current);
   // Parallel, not sequential: these are independent processes, and the budget
   // counts one bounded wait→kill→wait, not one per process.
   const confirmed = await Promise.all(
@@ -164,7 +154,7 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
   if (server === undefined) {
     return true;
   }
-  if (!server.closed) {
+  if (server.lifecycle.running) {
     // A grant may have reached an initialized writer even if its acknowledgement
     // never arrived. Let that writer drain rather than assuming it is idle.
     const initialized =
@@ -197,9 +187,9 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
       host.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS,
     );
     if (initialized) {
-      await host.waiters.waitForClosed(server, ackWaitMs);
+      await server.lifecycle.waitForClosed(ackWaitMs);
     }
-    if (!server.closed && !server.shutdownAcknowledged) {
+    if (server.lifecycle.running) {
       // A stalled shutdown or startup must not hold the Portal open. Only
       // initialized Servers get the acknowledgement wait reported below.
       host.logger.warn(
@@ -227,8 +217,7 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
     stuck:
       'server is still running after a kill; close cannot confirm its exit',
   });
-  server.closed = true;
-  server.closedSignal.resolve();
+  server.lifecycle.close();
   try {
     server.channel.close('portal is shutting down');
   } catch (error) {

@@ -43,8 +43,16 @@ export class VersionSwitch extends VersionSwitchRecovery {
         new Error(`ipc executor cannot switch while ${slot.status}`),
       );
     }
+    // A loss revokes this generation before calling out to close its channel.
+    // That callback can re-enter while the slot still says ready.
+    const previous = slot.server;
+    if (!previous?.lifecycle.running) {
+      return Promise.reject(
+        new Error('ipc executor cannot switch: no running server'),
+      );
+    }
     try {
-      slot.assertNoOtherLiveServer(slot.server);
+      slot.assertNoOtherLiveServer(previous);
     } catch (error) {
       return Promise.reject(toError(error));
     }
@@ -74,13 +82,9 @@ export class VersionSwitch extends VersionSwitchRecovery {
       closeAborted: false,
       phase: 'preparing',
       staged: undefined,
-      previous: slot.server,
-      previousGone: false,
-      previousLost: false,
-      exitsPending: [],
+      previous,
       promoted: false,
       promotedLost: false,
-      activated: false,
       stagedLost: undefined,
       prepared: newBarrier(),
       ready: newBarrier(),
@@ -118,10 +122,10 @@ export class VersionSwitch extends VersionSwitchRecovery {
   onServerLost(server: ServerState, reason: string): boolean {
     const op = this.deps.slot.switching;
     if (op?.staged === server && !op.promoted) {
-      // A barrier wait reacts to `closedSignal`; retirement and activation
+      // A barrier wait reacts to lifecycle.closed; retirement and activation
       // check this record before they start.
       op.stagedLost ??= new Error(`replacement server lost: ${reason}`);
-      if (!server.exited) {
+      if (server.lifecycle.needsKill) {
         killQuietly(server, this.deps.logger);
       }
       return true;
@@ -142,24 +146,11 @@ export class VersionSwitch extends VersionSwitchRecovery {
       // The old process died during its own retirement. That is the expected
       // exit, not a crash: do not restart beside it or log a crash. It is not
       // "lost" either — the switch asked it to stop.
-      if (server.retiring || op.previousGone) {
-        op.previousGone = true;
-        // The retiring path awaits the process separately from its link and
-        // only kills after that wait. A disconnect is not an exit.
-        this.deps.resolveClosed(server);
-        this.recordPendingExit(op, server);
-        return true;
-      }
-      // It crashed before the switch retired it. The switch has no previous
-      // Server to fall back to, so it fails and the crash path restarts.
-      op.previousLost = true;
-      op.previousGone = true;
+      if (server.retiring) return true;
+      // It crashed before retirement. The slot retains this generation as a
+      // writer until exit confirmation, even after it stops being current.
       this.deps.slot.clearIfCurrent(server);
-      this.deps.resolveClosed(server);
-      if (!server.exited) {
-        killQuietly(server, this.deps.logger);
-        this.recordPendingExit(op, server);
-      }
+      if (server.lifecycle.needsKill) killQuietly(server, this.deps.logger);
       op.abort(
         new Error(`previous server lost during the switch: ${reason}`),
         false,
@@ -184,25 +175,16 @@ export class VersionSwitch extends VersionSwitchRecovery {
     if (done.status === 'timeout') {
       // The switch's own awaits are bounded by `startTimeoutMs`; a completion
       // that outlives the shutdown budget means a process it staged is still
-      // around. Kill it directly so `close()` does not leave an orphan, and
-      // hand it to `doClose` when it may hold storage.
+      // around. Kill it directly; the slot retains it for `doClose`.
       const staged = op.staged;
-      if (staged !== undefined && !staged.closed) {
-        staged.closed = true;
-        staged.closedSignal.resolve();
-        if (!staged.exited) {
-          killQuietly(staged, this.deps.logger);
-        }
+      if (staged?.lifecycle.running) {
+        staged.lifecycle.close();
+        killQuietly(staged, this.deps.logger);
         closeChannelQuietly(
           staged,
           'switch aborted by close',
           this.deps.logger,
         );
-        if (op.activated) {
-          // The switch's abort path only kills; `close()` must confirm this
-          // exit itself before it returns.
-          this.recordAbandoned(staged);
-        }
       }
       this.deps.logger.warn(
         { timeoutMs: this.deps.shutdownTimeoutMs },

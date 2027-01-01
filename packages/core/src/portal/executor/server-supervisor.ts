@@ -10,7 +10,6 @@ import { NoticeIngress } from './notice-ingress.ts';
 import type { RestartPolicy } from './restart-policy.ts';
 import type { ServerHandlers } from './server-launcher.ts';
 import {
-  ClosedWaiter,
   attachServer,
   buildServer,
   closeChannelQuietly,
@@ -52,7 +51,6 @@ export class ServerSupervisor {
   private readonly restart: RestartPolicy;
   private readonly startTimeoutMs: number;
   private readonly portalTimeoutMs: number;
-  private readonly closedWaiter = new ClosedWaiter();
   /** The Portal-promised request ceiling; only ever tightened. */
   private ceilingMs: number;
   private startTimer: ReturnType<typeof setTimeout> | undefined;
@@ -181,8 +179,8 @@ export class ServerSupervisor {
     // Marked closed first so the exit that follows does not run `onServerLost`
     // again: it would log a second "server process lost" error for a crash this
     // timeout already reported.
-    server.closed = true;
-    if (!server.exited) {
+    server.lifecycle.close();
+    if (!server.lifecycle.exited) {
       try {
         server.kill();
       } catch (error) {
@@ -201,11 +199,7 @@ export class ServerSupervisor {
     signal: string | null,
     reason: string,
   ): void {
-    if (server.closed) {
-      return;
-    }
-    server.closed = true;
-    server.closedSignal.resolve();
+    if (!server.lifecycle.close()) return;
     this.clearGenerationTimer(server);
     // A switch can take ownership of the loss, but only the current Server
     // owns the stability window. A failed candidate must not cancel it.
@@ -213,7 +207,7 @@ export class ServerSupervisor {
     // A failed send or missing acknowledgement can leave a live link and a
     // granted writer. Disconnect before handing off to either recovery path:
     // the Server stops admission even if kill fails. Only exit lifts the gate.
-    if (!server.exited) {
+    if (server.lifecycle.needsKill) {
       closeChannelQuietly(server, 'server generation lost', this.logger);
     }
     // The switch owns the loss of a process it staged or is retiring; the
@@ -223,15 +217,12 @@ export class ServerSupervisor {
       return;
     }
     if (server.shutdownSent || server.retiring) {
-      // Normal shutdown disconnects before the entry finishes. Wake the
-      // acknowledgement waiter; ensureExited owns the grace and any kill.
-      this.resolveClosed(server);
+      // The per-generation close signal woke the acknowledgement wait.
+      // ensureExited owns the grace and any kill.
       return;
     }
     this.slot.clearIfCurrent(server);
-    // A close that is waiting for `closed` will never get it now.
-    this.resolveClosed(server);
-    if (!server.exited) {
+    if (server.lifecycle.needsKill) {
       // The link died but the process may still be running: it can no longer
       // be reached or asked to stop, and restarting beside it would give the
       // storage two writers. Kill before spawning a replacement, and
@@ -259,6 +250,33 @@ export class ServerSupervisor {
       'server process lost',
     );
     this.recoverAfterExits(backoffMs);
+  }
+
+  /**
+   * Capture diagnostics while the switch still owns any reentrant loss. A
+   * broken adapter can only revoke service; no snapshot can grant it or
+   * release the writer. Close and a synchronous record both take priority.
+   */
+  reportFallback(
+    server: ServerState,
+    phase: SwitchOperation['phase'],
+    reason: string,
+  ): void {
+    const exit = server.lifecycle.exitLog(() => {
+      if (!this.slot.isTerminal) {
+        this.onServerLost(
+          server,
+          null,
+          null,
+          'server exit diagnostic unavailable or inconsistent',
+        );
+      }
+    });
+    if (this.slot.isTerminal || !server.lifecycle.running) return;
+    this.logger.warn(
+      { reason, phase, pid: server.pid, ...exit },
+      'server switch failed; the previous server keeps serving',
+    );
   }
 
   /**
@@ -347,7 +365,8 @@ export class ServerSupervisor {
         { reason: messageOf(error), backoffMs },
         'server spawn failed',
       );
-      this.slot.beginStart();
+      // Launch already started in `starting`. A reentrant close from the
+      // factory or logger must not be overwritten before the restart check.
       this.scheduleRestart(backoffMs);
       return;
     }
@@ -363,7 +382,7 @@ export class ServerSupervisor {
       }, this.startTimeoutMs),
     };
     attachServer(server, this.serverHandlers(server));
-    if (this.slot.isTerminal || server.closed) return;
+    if (this.slot.isTerminal || !server.lifecycle.running) return;
     try {
       server.handshakePhase = 'awaiting-prepared';
       server.channel.send({ type: 'hello' });
@@ -449,15 +468,6 @@ export class ServerSupervisor {
     this.startWaiter = undefined;
     this.clearStartTimer();
     waiter?.reject(error);
-  }
-
-  /** Wakes the `closed` wait a `close()` may be parked on, for that Server only. */
-  resolveClosed(server: ServerState): void {
-    this.closedWaiter.resolve(server);
-  }
-
-  waitForClosed(server: ServerState, waitMs: number): Promise<void> {
-    return this.closedWaiter.waitForClosed(server, waitMs);
   }
 
   /** A confirmed close releases the recovery barrier. */

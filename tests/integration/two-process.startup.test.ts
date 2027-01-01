@@ -8,6 +8,7 @@ import {
 } from '@fokink/mud-test-support';
 
 import { read } from '../../packages/core/src/index.ts';
+import { createServerExit } from '../../packages/core/src/index.ts';
 import type { ServerExitStatus } from '../../packages/core/src/index.ts';
 import { createInMemoryChannelPair } from '../../packages/core/tests/fixtures/in-memory-channel.ts';
 import { SqliteBackend } from '../../packages/storage-sqlite/src/index.ts';
@@ -115,15 +116,17 @@ describe('two-process startup and stop', () => {
         behavior: 'echo',
       });
       const [channel] = createInMemoryChannelPair();
-      const exited = Promise.withResolvers<ServerExitStatus>();
+      const exited = createServerExit();
+      const finish = (status: ServerExitStatus) => {
+        if (exited.record(status)) exited.finish();
+      };
       const killed = Promise.withResolvers<void>();
       const target = {
         ...portal,
         servers: [
           {
             channel,
-            exited: exited.promise,
-            lastExit: () => undefined,
+            ...exited.observation,
             kill: () => killed.resolve(),
           },
         ],
@@ -152,13 +155,13 @@ describe('two-process startup and stop', () => {
         ]);
         expect(first).toBe('kill requested');
         if (outcome === 'late') {
-          exited.resolve({ code: 0, signal: null, observed: true });
+          finish({ code: 0, signal: null, observed: true });
           await stopping;
           expect(readers).toBe(1);
           expect(removals).toBe(1);
         } else {
           if (outcome === 'unobserved') {
-            exited.resolve({ code: null, signal: null, observed: false });
+            finish({ code: null, signal: null, observed: false });
           } else {
             vi.advanceTimersByTime(OBSERVED_EXIT_TIMEOUT_MS);
           }
@@ -170,7 +173,7 @@ describe('two-process startup and stop', () => {
         }
       } finally {
         vi.useRealTimers();
-        exited.resolve({ code: 0, signal: null, observed: true });
+        finish({ code: 0, signal: null, observed: true });
         await stopping.catch(() => undefined);
         await portal.layer.stop();
         database.remove();
@@ -194,7 +197,9 @@ describe('two-process startup and stop', () => {
         behavior: 'echo',
       });
       const [channel] = createInMemoryChannelPair();
-      const exit: ServerExitStatus = { code: 0, signal: null, observed: true };
+      const exit = createServerExit();
+      exit.record({ code: 0, signal: null, observed: true });
+      exit.finish();
       const original = new Error('original assertion failure');
       const removeFailure = new Error('remove failed');
       let kills = 0;
@@ -204,8 +209,7 @@ describe('two-process startup and stop', () => {
         servers: [
           {
             channel,
-            exited: Promise.resolve(exit),
-            lastExit: () => exit,
+            ...exit.observation,
             kill: () => {
               kills += 1;
             },

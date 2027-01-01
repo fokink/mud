@@ -166,6 +166,11 @@ describe('spawnBunServer', () => {
         logger: throwingLogger(warns),
       });
       cleanup.defer(() => server.kill());
+      const records: unknown[] = [];
+      server.onExitRecorded((status) => {
+        records.push(status);
+        throw new Error('listener must not interrupt exit or stderr drain');
+      });
       const closes: string[] = [];
       server.channel.onClose((reason) => {
         closes.push(reason);
@@ -196,6 +201,9 @@ describe('spawnBunServer', () => {
         observed: true,
       });
       expect(server.lastExit()).toEqual(exit);
+      expect(records).toEqual([exit]);
+      server.onExitRecorded((status) => records.push(status));
+      expect(records).toEqual([exit, exit]);
       expect(closes).toEqual([DISCONNECT_REASON]);
 
       // The failed log does not turn killing an already ended process into a

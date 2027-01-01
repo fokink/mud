@@ -20,6 +20,32 @@ export interface ServerExitStatus {
   readonly observed: boolean;
 }
 
+export const UNOBSERVED_EXIT: ServerExitStatus = Object.freeze({
+  observed: false,
+  code: null,
+  signal: null,
+});
+
+/** Never keep adapter accessors or accept a truthy value as exit proof. */
+export function snapshotExit(
+  info: ServerExitStatus,
+): ServerExitStatus | undefined {
+  try {
+    const { observed, code, signal } = info;
+    if (
+      typeof observed === 'boolean' &&
+      (code === null || Number.isInteger(code)) &&
+      (signal === null || typeof signal === 'string') &&
+      (observed || (code === null && signal === null))
+    ) {
+      return Object.freeze({ observed, code, signal });
+    }
+  } catch {
+    // Custom spawns may report an unreadable exit, including throwing getters.
+  }
+  return undefined;
+}
+
 /**
  * One Server process plus the channel that talks to it. A channel close does
  * not mean the process is gone: only `exited` resolving with `observed: true`
@@ -39,14 +65,18 @@ export interface SpawnedServer {
    */
   exited: Promise<ServerExitStatus>;
   /**
-   * The exit recorded so far, readable synchronously. `undefined` means "no
-   * exit has been recorded yet", not "this spawn cannot report one".
-   *
-   * When the exit closes the channel, `onClose` runs before `exited` resolves:
-   * without a synchronous read the crash line reports `exitCode: null` and the
-   * real code survives only inside the free-text reason. Required because every
-   * spawn can answer it — the caller has no asynchronous fallback for the
-   * channel-close path.
+   * Register synchronously, replay any existing record and return true.
+   * Notify once when recording the exit (including an unobservable one),
+   * before any exit-driven channel close, stderr drain or `exited` settlement.
+   * Independent disconnects may come first. A record revokes service, not
+   * the writer gate. Missing, throwing or asynchronous registration fails
+   * before hello. See createServerExit.
+   */
+  onExitRecorded(notify: (status: ServerExitStatus) => void): true;
+  /**
+   * Pure, non-throwing log snapshot. `undefined` means no record yet. Neither
+   * the presence nor the absence of a diagnostic proves the process is safe
+   * to reuse or replace. An unreadable or inconsistent adapter fails closed.
    */
   lastExit(): ServerExitStatus | undefined;
   /**
@@ -61,4 +91,60 @@ export interface SpawnedServer {
   stderrMirrorStatus?: () => StderrMirrorStatus;
   /** Forcible termination, used when graceful shutdown stalls. */
   kill(): void;
+}
+
+/**
+ * One-shot source for a custom spawn. Spread only `observation` into the
+ * handle. Call record at process exit, then finish once stderr is final. A
+ * second exit report cannot overwrite the first or end its drain early.
+ */
+export function createServerExit() {
+  const exit = Promise.withResolvers<ServerExitStatus>();
+  const listeners = new Set<(status: ServerExitStatus) => void>();
+  let recorded: ServerExitStatus | undefined;
+
+  function notify(
+    listener: (status: ServerExitStatus) => void,
+    status: ServerExitStatus,
+  ): void {
+    try {
+      const result: unknown = listener(status);
+      // A listener typed void can still be async. Never wait for it.
+      if (result !== undefined)
+        void Promise.resolve(result).catch(() => undefined);
+    } catch {
+      // An observer cannot suppress other listeners or leave `exited` pending.
+    }
+  }
+
+  const observation: Pick<
+    SpawnedServer,
+    'exited' | 'lastExit' | 'onExitRecorded'
+  > = {
+    exited: exit.promise,
+    lastExit: () => recorded,
+    onExitRecorded(listener) {
+      if (recorded) notify(listener, recorded);
+      else listeners.add(listener);
+      return true;
+    },
+  };
+  return {
+    observation,
+    record(info: ServerExitStatus): boolean {
+      if (recorded) return false;
+      const status = snapshotExit(info) ?? UNOBSERVED_EXIT;
+      // The caller's status getters may have published an earlier record.
+      if (recorded) return false;
+      recorded = status;
+      for (const listener of listeners) notify(listener, recorded);
+      listeners.clear();
+      return true;
+    },
+    finish(): void {
+      if (!recorded)
+        throw new Error('cannot finish before recording server exit');
+      exit.resolve(recorded);
+    },
+  };
 }
