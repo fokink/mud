@@ -37,8 +37,7 @@ async function connect(resources: AsyncDisposableStack, url: string) {
   const frames = frameReader(socket);
   // Never filter by id or kind: an extra response or a misrouted notification
   // must fail the next assertion, not disappear behind a matching frame.
-  const next = (label: string) =>
-    withDeadline(frames.next(), TIMEOUT_MS, label);
+  const next = (label: string) => frames.next(TIMEOUT_MS, label);
   return {
     socket,
     next,
@@ -59,8 +58,7 @@ test(
     });
     resources.defer(() => game.cleanup());
     const ballot = tempDatabase({ prefix: 'mud-neutral-ballot-' });
-    resources.defer(() => ballot.remove());
-    const vote = await startVotePortal(ballot.path);
+    const vote = await startVotePortal(ballot);
     resources.defer(vote.stop);
     expect(new URL(game.url).port).not.toBe(new URL(vote.url).port);
     expect(game.process.pid).not.toBe(vote.child.pid);

@@ -20,6 +20,24 @@ test('advancing waits for timer setup and its asynchronous effects', () =>
     await work;
   }));
 
+test('a nested scope cannot take over the clock or clear outer timers', async () => {
+  const failure = new Error('outer failure');
+  const outcome = withFakeTimers(async () => {
+    let fired = false;
+    setTimeout(() => {
+      fired = true;
+    }, 10);
+    const nested = withFakeTimers(async () => {});
+    expect((await rejectionOf(nested)).message).toContain('already active');
+    expect(vi.isFakeTimers()).toBe(true);
+    await advanceTimersByTime(10);
+    expect(fired).toBe(true);
+    throw failure;
+  });
+  expect(await rejectionOf(outcome)).toBe(failure);
+  expect(vi.isFakeTimers()).toBe(false);
+});
+
 test('an exception in a fake clock scope restores real timers and preserves the error', async () => {
   const failure = new Error('failed assertion');
   const outcome = withFakeTimers(async () => {

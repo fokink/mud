@@ -49,17 +49,24 @@ export class LineReader {
   private readonly reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
   private readonly decoder = new TextDecoder();
   private buffer = '';
+  private pending: Promise<string | undefined> = Promise.resolve(undefined);
 
   constructor(stream: ReadableStream<Uint8Array<ArrayBuffer>>) {
     this.reader = stream.getReader();
   }
 
-  async nextLine(): Promise<string | undefined> {
+  nextLine(): Promise<string | undefined> {
+    // One chunk can satisfy several callers. Check the buffer in call order.
+    this.pending = this.pending.then(() => this.readLine());
+    return this.pending;
+  }
+
+  private async readLine(): Promise<string | undefined> {
     let index = this.buffer.indexOf('\n');
     while (index < 0) {
       const chunk = await this.reader.read();
       if (chunk.done) {
-        const rest = this.buffer;
+        const rest = this.buffer + this.decoder.decode();
         this.buffer = '';
         return rest.length > 0 ? rest : undefined;
       }

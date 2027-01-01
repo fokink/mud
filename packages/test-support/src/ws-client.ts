@@ -4,14 +4,14 @@
  */
 export function nextMessage(
   socket: WebSocket,
-  options: { signal?: AbortSignal } = {},
+  { signal }: { signal?: AbortSignal } = {},
 ): Promise<string | Uint8Array> {
   return new Promise((resolve, reject) => {
     function cleanup(): void {
       socket.removeEventListener('message', onMessage);
       socket.removeEventListener('error', onError);
       socket.removeEventListener('close', onClose);
-      options.signal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
     }
 
     function onMessage(event: MessageEvent): void {
@@ -36,7 +36,7 @@ export function nextMessage(
 
     function onAbort(): void {
       cleanup();
-      const reason: unknown = options.signal?.reason;
+      const reason: unknown = signal?.reason;
       reject(
         reason instanceof Error
           ? reason
@@ -47,8 +47,8 @@ export function nextMessage(
     socket.addEventListener('message', onMessage);
     socket.addEventListener('error', onError);
     socket.addEventListener('close', onClose);
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-    if (options.signal?.aborted === true) {
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted === true) {
       onAbort();
     } else if (socket.readyState >= WebSocket.CLOSING) {
       onClose();

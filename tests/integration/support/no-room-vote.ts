@@ -1,14 +1,13 @@
 import { join } from 'node:path';
 
 import {
-  isProcessAlive,
   LineReader,
   parseJsonLine,
+  type TempDatabase,
   withDeadline,
 } from '@fokink/mud-test-support';
 
-import { waitForProcessExits } from './process-exit.ts';
-import { killPids } from './two-process-harness.ts';
+import { cleanupPortal, cleanupPortalBudgetMs } from './game-slice-harness.ts';
 
 const PORTAL_ENTRY = join(
   import.meta.dir,
@@ -27,10 +26,9 @@ const HELD_PORTAL_ENTRY = join(
 );
 const START_TIMEOUT_MS = 20_000;
 const STOP_TIMEOUT_MS = 20_000;
-const FORCE_EXIT_TIMEOUT_MS = 5000;
 // One lifetime covers startup, graceful stop, forced stop, Server exits and output.
 export const VOTE_PORTAL_BUDGET_MS =
-  START_TIMEOUT_MS + STOP_TIMEOUT_MS + 3 * FORCE_EXIT_TIMEOUT_MS;
+  START_TIMEOUT_MS + STOP_TIMEOUT_MS + cleanupPortalBudgetMs();
 
 export interface VotePortal {
   readonly child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
@@ -42,7 +40,8 @@ export interface VotePortal {
   readonly signalCurrentServer: () => boolean;
   readonly waitForLog: (message: string) => Promise<void>;
   readonly observeNextLog: VoteServerTracker['observeNextLog'];
-  readonly stop: () => Promise<void>;
+  /** Stop once and remove the database only after confirmed exits. */
+  readonly stop: (failure?: unknown) => Promise<void>;
 }
 
 export const SWITCH_STARTED = 'server switch started';
@@ -164,21 +163,44 @@ function portalAddress(
   return line.startsWith(prefix) ? line.slice(prefix.length) : undefined;
 }
 
+export function finishVotePortal(
+  child: Pick<Bun.Subprocess, 'exited' | 'kill'>,
+  servers: VoteServerTracker,
+  database: TempDatabase,
+  options: {
+    stop?: () => Promise<number>;
+    failure?: unknown;
+    pumps: readonly Promise<unknown>[];
+  },
+): Promise<void> {
+  servers.sealCurrentServer();
+  // Pass the live list: the last Server announcement can arrive during drain.
+  return cleanupPortal(child, servers.serverPids, database.directory, {
+    ...options,
+    remove() {
+      if (servers.serverPids.length === 0) {
+        throw new Error('no vote Server PID was observed; exit unconfirmed');
+      }
+      database.remove();
+    },
+  });
+}
+
 export async function startVotePortal(
-  databasePath: string,
-  options: { holdCandidate?: 'hello' | 'prepared' } = {},
+  database: TempDatabase,
+  options: { holdCandidate?: 'hello' | 'prepared'; command?: string[] } = {},
 ): Promise<VotePortal> {
   const entry =
     options.holdCandidate === undefined ? PORTAL_ENTRY : HELD_PORTAL_ENTRY;
   const child = Bun.spawn({
-    cmd: [process.execPath, 'run', entry],
+    cmd: options.command ?? [process.execPath, 'run', entry],
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
     env: {
       ...process.env,
       PORTAL_PORT: '0',
-      VOTE_DATABASE_PATH: databasePath,
+      VOTE_DATABASE_PATH: database.path,
       VOTE_HOLD_CANDIDATE: options.holdCandidate ?? '',
     },
   });
@@ -187,75 +209,53 @@ export async function startVotePortal(
   const servers = new VoteServerTracker();
   const { serverPids } = servers;
   void child.exited.then(() => servers.sealCurrentServer());
-  let url: string | undefined;
-  let controlUrl: string | undefined;
-  let pump: Promise<void> | undefined;
-  const finish = async (): Promise<void> => {
-    killPids(serverPids.filter(isProcessAlive));
-    await waitForProcessExits(
-      serverPids,
-      FORCE_EXIT_TIMEOUT_MS,
-      'vote Server exit',
-    );
-    await withDeadline(
-      Promise.all([pump, stderr]),
-      FORCE_EXIT_TIMEOUT_MS,
-      'vote Portal output',
-    );
-  };
-  const readyDeadline = Date.now() + START_TIMEOUT_MS;
-  try {
-    while (url === undefined || controlUrl === undefined) {
-      const remaining = readyDeadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error('vote Portal listening/control lines did not arrive');
-      }
-      const line = await withDeadline(
-        stdoutReader.nextLine(),
-        remaining,
-        'vote Portal startup',
-      );
-      if (line === undefined) {
-        throw new Error(
-          `vote Portal exited before startup; stderr: ${await stderr}`,
-        );
-      }
+  // A single pump owns stdout even when startup times out mid-read. Cleanup
+  // awaits the original promises, including any failure after readiness.
+  const ready = Promise.withResolvers<{ url: string; controlUrl: string }>();
+  const pump = (async () => {
+    let url: string | undefined;
+    let controlUrl: string | undefined;
+    for (;;) {
+      const line = await stdoutReader.nextLine();
+      if (line === undefined) break;
       servers.track(line);
+      if (url !== undefined && controlUrl !== undefined) continue;
       url ??= portalAddress(line, 'listening');
       controlUrl ??= portalAddress(line, 'control');
-    }
-
-    pump = (async () => {
-      let line = await stdoutReader.nextLine();
-      while (line !== undefined) {
-        servers.track(line);
-        line = await stdoutReader.nextLine();
+      if (url !== undefined && controlUrl !== undefined) {
+        ready.resolve({ url, controlUrl });
       }
-    })().catch(() => undefined);
-
+    }
+    if (url === undefined || controlUrl === undefined) {
+      ready.reject(
+        new Error(`vote Portal exited before startup; stderr: ${await stderr}`),
+      );
+    }
+  })();
+  const pumps = [pump, stderr];
+  for (const output of pumps) void output.catch(ready.reject);
+  try {
+    const { url, controlUrl } = await withDeadline(
+      ready.promise,
+      START_TIMEOUT_MS,
+      'vote Portal startup',
+    );
     let stopped: Promise<void> | undefined;
-    const stop = (): Promise<void> => {
-      stopped ??= (async () => {
-        servers.sealCurrentServer();
-        if (child.exitCode === null) {
-          child.kill('SIGTERM');
-          try {
-            await withDeadline(
-              child.exited,
-              STOP_TIMEOUT_MS,
-              'vote Portal exit',
-            );
-          } catch {
-            child.kill('SIGKILL');
-            await withDeadline(
-              child.exited,
-              FORCE_EXIT_TIMEOUT_MS,
-              'vote Portal forced exit',
-            );
-          }
-        }
-        await finish();
-      })();
+    const stop = (failure?: unknown): Promise<void> => {
+      stopped ??= finishVotePortal(child, servers, database, {
+        failure,
+        pumps,
+        async stop() {
+          // A test can deliberately kill the Portal before calling stop.
+          if (child.signalCode !== null) return 0;
+          if (child.exitCode === null) child.kill('SIGTERM');
+          return withDeadline(
+            child.exited,
+            STOP_TIMEOUT_MS,
+            'vote Portal exit',
+          );
+        },
+      });
       return stopped;
     };
     const signalCurrentServer = (): boolean => {
@@ -283,13 +283,7 @@ export async function startVotePortal(
       stop,
     };
   } catch (error) {
-    if (child.exitCode === null) child.kill('SIGKILL');
-    await withDeadline(
-      child.exited,
-      FORCE_EXIT_TIMEOUT_MS,
-      'vote Portal cleanup',
-    ).catch(() => undefined);
-    await finish();
+    await finishVotePortal(child, servers, database, { failure: error, pumps });
     throw error;
   }
 }

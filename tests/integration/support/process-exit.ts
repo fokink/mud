@@ -1,15 +1,64 @@
 import { dlopen, ptr } from 'bun:ffi';
+import { closeSync, openSync, readdirSync } from 'node:fs';
 
-import { isProcessAlive, withDeadline } from '@fokink/mud-test-support';
+import { isProcessAlive } from '@fokink/mud-test-support';
 
 const POLLHUP = 0x10;
 
+export class ProcessExitTimeoutError extends Error {}
+
+function requireProc(): void {
+  try {
+    if (!readdirSync('/proc').includes(String(process.pid))) {
+      throw new Error('current process is missing from /proc');
+    }
+    closeSync(openSync('/proc/self/environ', 'r'));
+  } catch (cause) {
+    throw new Error(
+      'process tracking requires readable /proc and /proc/<pid>/environ',
+      { cause },
+    );
+  }
+}
+
+function openPidApi() {
+  try {
+    return dlopen('libc.so.6', {
+      pidfd_open: { args: ['i32', 'u32'], returns: 'i32' },
+      poll: { args: ['ptr', 'u64', 'i32'], returns: 'i32' },
+      close: { args: ['i32'], returns: 'i32' },
+    });
+  } catch (cause) {
+    throw new Error(
+      'process exit observation requires libc.so.6 with pidfd_open, poll and close',
+      { cause },
+    );
+  }
+}
+
+function requireProcessObservation(): void {
+  if (process.platform !== 'linux') {
+    throw new Error(
+      `process exit observation requires Linux, not ${process.platform}`,
+    );
+  }
+  requireProc();
+  const native = openPidApi();
+  try {
+    const fd = native.symbols.pidfd_open(process.pid, 0);
+    if (fd < 0) {
+      throw new Error(
+        'pidfd_open on the current process failed; check kernel support and permissions',
+      );
+    }
+    native.symbols.close(fd);
+  } finally {
+    native.close();
+  }
+}
+
 function observeReaping(pids: readonly number[]): void {
-  const native = dlopen('libc.so.6', {
-    pidfd_open: { args: ['i32', 'u32'], returns: 'i32' },
-    poll: { args: ['ptr', 'u64', 'i32'], returns: 'i32' },
-    close: { args: ['i32'], returns: 'i32' },
-  });
+  const native = openPidApi();
   const descriptors = new Int32Array(pids.length * 2);
   let pending = 0;
   try {
@@ -61,13 +110,11 @@ export async function waitForProcessExits(
   if (pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) {
     throw new Error('process exit observation requires positive integer PIDs');
   }
+  // The tag scanner can return [] on /proc failure. Recheck at cleanup,
+  // not just at import, before interpreting an empty set as success.
+  if (pids.length === 0) requireProc();
   const alive = pids.filter(isProcessAlive);
-  if (alive.length === 0) {
-    return;
-  }
-  if (process.platform !== 'linux') {
-    throw new Error(`no PID reaping event source on ${process.platform}`);
-  }
+  if (alive.length === 0) return;
   const observer = Bun.spawn({
     cmd: [
       process.execPath,
@@ -80,8 +127,14 @@ export async function waitForProcessExits(
     stderr: 'pipe',
   });
   const diagnostic = new Response(observer.stderr).text();
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    timeout.reject(
+      new ProcessExitTimeoutError(`${description} within ${timeoutMs}ms`),
+    );
+  }, timeoutMs);
   try {
-    const code = await withDeadline(observer.exited, timeoutMs, description);
+    const code = await Promise.race([observer.exited, timeout.promise]);
     if (code !== 0) {
       throw new Error(`process exit observer failed: ${await diagnostic}`);
     }
@@ -90,6 +143,7 @@ export async function waitForProcessExits(
       throw new Error(`process exits unconfirmed: ${survivors.join(', ')}`);
     }
   } finally {
+    clearTimeout(timer);
     observer.kill('SIGKILL');
     await observer.exited;
     await diagnostic;
@@ -98,4 +152,7 @@ export async function waitForProcessExits(
 
 if (import.meta.main) {
   observeReaping(process.argv.slice(2).map(Number));
+} else {
+  // Fail before a test starts a process it cannot identify or reap.
+  requireProcessObservation();
 }

@@ -16,6 +16,9 @@ export async function advanceTimersByTime(ms: number): Promise<void> {
 
 /** Own the fake clock for one operation, including its failure path. */
 export async function withFakeTimers<T>(run: () => Promise<T>): Promise<T> {
+  if (vi.isFakeTimers()) {
+    throw new Error('Fake timers are already active');
+  }
   vi.useFakeTimers();
   try {
     return await run();
