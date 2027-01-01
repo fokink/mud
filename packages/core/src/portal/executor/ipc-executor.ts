@@ -18,6 +18,7 @@ import type {
   NoticeReceiver,
   RequestExecutor,
 } from '../../shared/executor.ts';
+import type { RequestIdentity } from '../../shared/identity.ts';
 import { requestLogFields } from '../../shared/identity.ts';
 import { elapsedMs, tightenTimeout } from '../../shared/timeout.ts';
 import {
@@ -40,7 +41,7 @@ import {
   assertExecutorTimerMs,
   resolveMaxRestartBackoffMs,
 } from './ipc-executor-options.ts';
-import { PendingBuffer, snapshotRequest } from './ipc-pending.ts';
+import { PendingBuffer } from './ipc-pending.ts';
 import { RestartPolicy } from './restart-policy.ts';
 import { ServerSlot } from './server-slot.ts';
 import { ServerSupervisor } from './server-supervisor.ts';
@@ -249,17 +250,20 @@ export class IpcExecutor implements RequestExecutor {
    * settlement. Cloning it here would impose a second serialization contract.
    */
   execute(input: ExecutorRequest): Promise<ExecutorOutcome> {
-    let request: ExecutorRequest;
+    // Fix the key once for both checks and insertion. A refusal needs only
+    // identity fields; unrelated getters must not mask its code or log.
+    let identity: RequestIdentity;
     try {
-      request = snapshotRequest(input);
+      const { requestId, connectionId, clientRequestId, sessionId } = input;
+      identity = { requestId, connectionId, clientRequestId, sessionId };
     } catch (error) {
       return Promise.resolve(failure(INTERNAL_ERROR, messageOf(error)));
     }
-    if (!isValidClientRequestId(request.clientRequestId)) {
+    if (!isValidClientRequestId(identity.clientRequestId)) {
       // Absence is the only way to say "no correlation key". The
       // line omits the invalid value: an empty string is not an id, so it must
       // not become one in the log either.
-      const { clientRequestId: _invalid, ...valid } = request;
+      const { clientRequestId: _invalid, ...valid } = identity;
       return this.reject(
         valid,
         'warn',
@@ -267,6 +271,27 @@ export class IpcExecutor implements RequestExecutor {
         CLIENT_REQUEST_ID_EMPTY_MESSAGE,
       );
     }
+    const refused = this.checkAdmission(identity);
+    if (refused !== undefined) return refused;
+
+    // Even a getter that throws can re-enter close() or execute(). Recheck
+    // live policy after the last caller-controlled read, before taking a slot.
+    let request: ExecutorRequest;
+    try {
+      const { method, payload, timeoutMs } = input;
+      request = { ...identity, method, payload, timeoutMs };
+    } catch (error) {
+      return (
+        this.checkAdmission(identity) ??
+        Promise.resolve(failure(INTERNAL_ERROR, messageOf(error)))
+      );
+    }
+    return this.checkAdmission(identity) ?? this.enqueue(request);
+  }
+
+  private checkAdmission(
+    request: RequestIdentity,
+  ): Promise<ExecutorOutcome> | undefined {
     if (this.slot.status === 'idle') {
       // Nothing was ever spawned. Without this the request would sit in the
       // buffer until its deadline and report a timeout, which looks like a slow
@@ -339,6 +364,10 @@ export class IpcExecutor implements RequestExecutor {
         'ipc executor has exhausted its request attempt ids',
       );
     }
+    return undefined;
+  }
+
+  private enqueue(request: ExecutorRequest): Promise<ExecutorOutcome> {
     const deferred = Promise.withResolvers<ExecutorOutcome>();
     const pending = this.buffer.add(
       request,
@@ -371,7 +400,7 @@ export class IpcExecutor implements RequestExecutor {
    * warn, not error: a full buffer is a refusal by policy, and the caller gets a
    * stable code rather than a request that waits out its deadline.
    */
-  private refuseQueueFull(request: ExecutorRequest): Promise<ExecutorOutcome> {
+  private refuseQueueFull(request: RequestIdentity): Promise<ExecutorOutcome> {
     this.logger.warn(
       {
         ...requestLogFields(request),
@@ -396,7 +425,7 @@ export class IpcExecutor implements RequestExecutor {
    * refusal that must not log at all.
    */
   private reject(
-    request: ExecutorRequest,
+    request: RequestIdentity,
     level: 'warn' | 'error' | undefined,
     code: string,
     message: string,

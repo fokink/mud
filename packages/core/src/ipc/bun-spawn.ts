@@ -15,6 +15,7 @@ import {
 import { createEndpointChannel } from './channel-endpoint.ts';
 import { IpcChannelClosedError } from './channel.ts';
 import type { IpcMessage } from './protocol.ts';
+import { parseIpcMessage } from './protocol.ts';
 import type { ServerExitStatus, SpawnedServer } from './spawn-port.ts';
 
 export interface BunServerSpawnOptions {
@@ -64,7 +65,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
   const mirror = tail === undefined ? undefined : portalStderrMirror();
 
   let closedLocally = false;
-  let shutdownSent = false;
+  let shutdown: 'idle' | 'sent' | 'acknowledged' = 'idle';
   let subprocess: Subprocess | undefined;
   let recorded: ServerExitStatus | undefined;
   /**
@@ -83,7 +84,8 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
       }
       try {
         subprocess.send(message);
-        if (message.type === 'shutdown') shutdownSent = true;
+        if (message.type === 'shutdown' && shutdown === 'idle')
+          shutdown = 'sent';
       } catch (error) {
         // The child exited between the check above and this call. Surfacing it
         // as the channel's own error keeps one failure type for "cannot send".
@@ -147,9 +149,10 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // `onDisconnect` can win the race and record its reason first. The exit is
     // the real cause, so it still gets a line of its own: otherwise the most
     // common failure (a crash after the pipe dropped) never logs its code.
-    // A cooperative Server disconnects after closed and then exits normally.
-    // Keep reporting unexpected exits and failures during shutdown.
-    const cleanShutdown = shutdownSent && code === 0 && signal === null;
+    // A successful send does not prove the peer finished its shutdown. Only
+    // a valid closed reply followed by a normal exit is expected here.
+    const cleanShutdown =
+      shutdown === 'acknowledged' && code === 0 && signal === null;
     if (observed && channelWasClosed && !closedLocally && !cleanShutdown) {
       logger?.warn(
         {
@@ -183,6 +186,11 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // Only another Bun process can speak this protocol; a Node child would
     // silently misinterpret the serialized frames.
     ipc: (message: unknown) => {
+      if (shutdown === 'sent' && channel.closedReason === undefined) {
+        const parsed = parseIpcMessage(message);
+        if (parsed.ok && parsed.message.type === 'closed')
+          shutdown = 'acknowledged';
+      }
       channel.receive(message);
     },
     onExit: (child, exitCode, signalCode, error) => {

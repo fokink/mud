@@ -179,6 +179,125 @@ describe('IpcExecutor synchronous channel and logger callbacks', () => {
     await h.executor.close();
   });
 
+  test('full, closing and closed refuse without reading an unavailable payload', async () => {
+    const h = harness({ maxPending: 1 });
+    const server = await started(h);
+    const first = h.executor.execute(request({ requestId: 'A' }));
+    let reads = 0;
+    const input = {
+      ...request({ requestId: 'B', sessionId: 's2' }),
+      get payload(): unknown {
+        reads++;
+        throw new Error('unavailable');
+      },
+    };
+    const full = await h.executor.execute(input);
+    const closing = h.executor.close();
+    const during = await h.executor.execute(input);
+    server.send(successMessage('A', 1, 'done'));
+    await closing;
+    const closed = await h.executor.execute(input);
+
+    expect(
+      [full, during, closed].map((outcome) => failureOf(outcome).code),
+    ).toEqual([
+      'FRAMEWORK_QUEUE_FULL',
+      'FRAMEWORK_SHUTDOWN',
+      'FRAMEWORK_SHUTDOWN',
+    ]);
+    expect(reads).toBe(0);
+    const identity = {
+      level: 'warn',
+      requestId: 'B',
+      connectionId: 'c1',
+      clientRequestId: 'client-1',
+      sessionId: 's2',
+    };
+    expect(h.logs().filter((line) => line.requestId === 'B')).toMatchObject([
+      { ...identity, code: 'FRAMEWORK_QUEUE_FULL', pending: 1, limit: 1 },
+      { ...identity, code: 'FRAMEWORK_SHUTDOWN', reason: 'executor closing' },
+      { ...identity, code: 'FRAMEWORK_SHUTDOWN', reason: 'executor closed' },
+    ]);
+    expect(requestIds(server)).toEqual(['A']);
+    expect(await first).toEqual({ ok: true, result: 'done' });
+  });
+
+  test('a duplicate is rejected before a method getter can run', async () => {
+    const h = harness();
+    const server = await started(h);
+    const first = h.executor.execute(request());
+    let reads = 0;
+    const duplicate = await h.executor.execute({
+      ...request(),
+      get method(): string {
+        reads++;
+        throw new Error('unavailable');
+      },
+    });
+    expect(reads).toBe(0);
+    expect(failureOf(duplicate).code).toBe('INTERNAL_ERROR');
+    expect(
+      h.logs().find((line) => line.msg === 'request rejected'),
+    ).toMatchObject({
+      level: 'warn',
+      reason: 'duplicate requestId',
+      requestId: 'req-1',
+    });
+    server.send(successMessage('req-1', 1, 'first'));
+    expect(await first).toEqual({ ok: true, result: 'first' });
+    await h.executor.close();
+  });
+
+  test.each([1, 2])(
+    'a payload getter can take the same key before admission (maxPending=%i)',
+    async (maxPending) => {
+      const h = harness({ maxPending });
+      const server = await started(h);
+      let inner: Promise<ExecutorOutcome> | undefined;
+      const outer = h.executor.execute({
+        ...request(),
+        get payload() {
+          inner = h.executor.execute(request());
+          return null;
+        },
+      });
+      expect(requestIds(server)).toEqual(['req-1']);
+      expect(failureOf(await outer).code).toBe(
+        maxPending === 1 ? 'FRAMEWORK_QUEUE_FULL' : 'INTERNAL_ERROR',
+      );
+      server.send(successMessage('req-1', 1, 'inner'));
+      expect(await inner).toEqual({ ok: true, result: 'inner' });
+      await h.executor.close();
+    },
+  );
+
+  test.each(['returns', 'throws'])(
+    'shutdown wins when a timeout getter closes the executor and then %s',
+    async (action) => {
+      const h = harness();
+      const server = await started(h);
+      let closing: Promise<void> | undefined;
+      const outcome = await h.executor.execute({
+        ...request(),
+        get timeoutMs() {
+          closing = h.executor.close();
+          if (action === 'throws') throw new Error('unavailable');
+          return 100;
+        },
+      });
+      await closing;
+      expect(failureOf(outcome).code).toBe('FRAMEWORK_SHUTDOWN');
+      expect(requestIds(server)).toEqual([]);
+      expect(
+        h.logs().find((line) => line.msg === 'request rejected'),
+      ).toMatchObject({
+        level: 'warn',
+        reason: 'executor closing',
+        requestId: 'req-1',
+      });
+    },
+  );
+
   test('an unreadable envelope fails without reserving the id or a buffer slot', async () => {
     const h = harness({ maxPending: 1 });
     const server = await started(h);

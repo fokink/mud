@@ -3,19 +3,6 @@ import type {
   ExecutorRequest,
 } from '../../shared/executor.ts';
 
-/** Read the caller's envelope once, before validation, duplicate lookup or insertion. */
-export function snapshotRequest(input: ExecutorRequest): ExecutorRequest {
-  return {
-    requestId: input.requestId,
-    connectionId: input.connectionId,
-    clientRequestId: input.clientRequestId,
-    sessionId: input.sessionId,
-    method: input.method,
-    payload: input.payload,
-    timeoutMs: input.timeoutMs,
-  };
-}
-
 /**
  * A Request that has been accepted but not acknowledged (only a
  * `result` acknowledges). It stays here across crashes and is removed only by a
@@ -117,7 +104,7 @@ export class PendingBuffer {
     }
     const startedAt = performance.now();
     const pending: PendingRequest = {
-      // Take ownership of the same snapshot used for duplicate detection.
+      // The executor already captured the identity used for duplicate detection.
       request,
       globalSeq: this.nextSeq(),
       startedAt,
