@@ -179,16 +179,21 @@ describe('SendQueue', () => {
       const { sink, written } = fakeSink([queued ? -1 : 1, 0, 4]);
       const queue = new SendQueue('c1', 1000, limits(), sink);
       const detached = new Uint8Array(1);
+      const detachedBytes = payloadBytes(detached);
+      expect(detachedBytes).toBe(1);
       detached.buffer.transfer();
       const buffer = new ArrayBuffer(1, { maxByteLength: 2 });
       const outOfBounds = new Uint8Array(buffer, 0, 1);
       const tracking = new Uint8Array(buffer);
+      const outOfBoundsBytes = payloadBytes(outOfBounds);
+      expect(outOfBoundsBytes).toBe(1);
       buffer.resize(0);
 
       const head = queue.send('a');
-      const invalid = [detached, outOfBounds].map((view) =>
-        tracked(queue.send(view, payloadBytes(view))),
-      );
+      const invalid = [
+        tracked(queue.send(detached, detachedBytes)),
+        tracked(queue.send(outOfBounds, outOfBoundsBytes)),
+      ];
       await Promise.resolve();
       for (const sent of invalid) {
         expect(sent.error()).toBeInstanceOf(TypeError);
@@ -202,6 +207,7 @@ describe('SendQueue', () => {
       queue.drain();
       await Promise.all([head, empty, next]);
       expect(written).toEqual(['a', new Uint8Array(0), 'next']);
+      expect(queue.depth).toBe(0);
       expect(queue.queuedBytes).toBe(0);
     },
   );
@@ -219,10 +225,12 @@ describe('SendQueue', () => {
       const head = queue.send('a');
       const buffer = new ArrayBuffer(2, { maxByteLength: 4 });
       const view = new MisreportingView(buffer, 0, 2);
+      const viewBytes = payloadBytes(view);
+      expect(viewBytes).toBe(2);
       buffer.resize(0);
-      const outOfBounds = tracked(queue.send(view, payloadBytes(view)));
+      const outOfBounds = tracked(queue.send(view, viewBytes));
       buffer.transfer();
-      const detached = tracked(queue.send(view, payloadBytes(view)));
+      const detached = tracked(queue.send(view, viewBytes));
       await Promise.resolve();
 
       for (const sent of [outOfBounds, detached]) {
@@ -239,6 +247,7 @@ describe('SendQueue', () => {
       queue.drain();
       await Promise.all([head, sent]);
       expect(written).toEqual(['a', new Uint8Array([7, 8])]);
+      expect(queue.depth).toBe(0);
       expect(queue.queuedBytes).toBe(0);
     },
   );
