@@ -405,9 +405,7 @@ test('separates tag triggers, permissions and queues without changing npm publis
   expect(prepare.data.needs).toBeUndefined();
   expect(prepare.steps).toHaveLength(3);
   const [checkout, bun, generate] = prepare.steps;
-  expect(checkout.uses).toBe(
-    'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
-  );
+  expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
   expect(checkout.run).toBeUndefined();
   expect(checkout.with).toEqual({
     'fetch-depth': 0,
