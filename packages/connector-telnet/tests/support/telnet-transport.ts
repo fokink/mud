@@ -22,6 +22,7 @@ export async function startTransport(
   options: TelnetTransportOptions = {},
   overrides: Partial<TransportHandlers> = {},
 ) {
+  const { hostname = '127.0.0.1' } = options;
   const transport = new TelnetTransport(options);
   const waiting = new Map<
     PromiseWithResolvers<TransportConnection>,
@@ -108,7 +109,7 @@ export async function startTransport(
     try {
       const [socket, connection] = await Promise.all([
         Bun.connect({
-          hostname: '127.0.0.1',
+          hostname,
           port,
           socket: {
             open(client) {

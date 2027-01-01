@@ -8,6 +8,12 @@ import { parseJsonLine } from '@fokink/mud-test-support';
 import { WsTransport } from '../../src/ws-transport.ts';
 import type { WsTransportOptions } from '../../src/ws-transport.ts';
 
+const DEFAULT_HOSTNAME = '127.0.0.1';
+
+function urlHostname(hostname: string): string {
+  return net.isIPv6(hostname) ? `[${hostname}]` : hostname;
+}
+
 /** JSON logger writing into an array, so emitted events can be asserted. */
 export function captureLogger(): {
   logger: ReturnType<typeof createJsonLogger>;
@@ -279,12 +285,15 @@ export function lastPending(sent: readonly Tracked[]): Tracked {
  * default, never reads. A paused socket leaves the server's send buffer full,
  * which is the only reliable way to make Bun report backpressure.
  */
-export function rawClient(port: number): Promise<net.Socket> {
+export function rawClient(
+  port: number,
+  hostname = DEFAULT_HOSTNAME,
+): Promise<net.Socket> {
   const key = randomBytes(16).toString('base64');
   return new Promise((resolve, reject) => {
-    const socket = net.connect(port, '127.0.0.1', () => {
+    const socket = net.connect(port, hostname, () => {
       socket.write(
-        'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n' +
+        `GET / HTTP/1.1\r\nHost: ${urlHostname(hostname)}\r\nUpgrade: websocket\r\n` +
           'Connection: Upgrade\r\n' +
           `Sec-WebSocket-Key: ${key}\r\n` +
           'Sec-WebSocket-Version: 13\r\n\r\n',
@@ -323,6 +332,7 @@ export function clientFailure(url: string): Promise<void> {
 export async function startTransport(
   options: WsTransportOptions = {},
 ): Promise<{ transport: WsTransport; recorded: Recorded; url: string }> {
+  const { hostname = DEFAULT_HOSTNAME } = options;
   const transport = new WsTransport(options);
   const { handlers, recorded } = recorder();
   await transport.start(handlers);
@@ -330,7 +340,7 @@ export async function startTransport(
   if (port === undefined) {
     throw new Error('expected the transport to bind a port');
   }
-  return { transport, recorded, url: `ws://127.0.0.1:${port}/` };
+  return { transport, recorded, url: `ws://${urlHostname(hostname)}:${port}/` };
 }
 
 export async function safeStop(transport: WsTransport): Promise<void> {
