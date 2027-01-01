@@ -50,6 +50,60 @@ describe('executor handshake and switch barriers', () => {
     },
   );
 
+  test('close from the spawn getter aborts before starting a candidate', async () => {
+    const h = harness();
+    const old = await started(h);
+    let closing: Promise<void> | undefined;
+    const failure = rejectionOf(
+      h.executor.switchTo({
+        get spawn() {
+          closing = h.executor.close();
+          return () => h.makeServer({ readyOnActivate: true });
+        },
+      }),
+    );
+    expect(closing).toBeDefined();
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    await closing;
+    expect(await failure).toMatchObject({
+      details: {
+        stage: 'preparing',
+        closeAborted: true,
+        promoted: false,
+        previousServing: false,
+        rolledBack: false,
+      },
+    });
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    expect(h.servers).toHaveLength(1);
+    expect(messagesTo(old)).toContain('shutdown');
+    expect(old.handle.lastExit()).toMatchObject({ observed: true, code: 0 });
+  });
+
+  test('a throwing spawn getter releases the switch for a retry', async () => {
+    const h = harness();
+    await started(h);
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        get spawn(): never {
+          throw new Error('factory unavailable');
+        },
+      }),
+    );
+    expect(error).toMatchObject({
+      details: {
+        stage: 'preparing',
+        previousServing: true,
+        closeAborted: false,
+      },
+    });
+    expect(h.servers).toHaveLength(1);
+    await h.executor.switchTo({
+      spawn: () => h.makeServer({ readyOnActivate: true }),
+    });
+    await h.executor.close();
+  });
+
   test('close from the retirement log prevents candidate activation', async () => {
     let closing: Promise<void> | undefined;
     const h = harness({

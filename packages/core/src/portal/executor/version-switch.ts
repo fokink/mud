@@ -51,8 +51,11 @@ export class VersionSwitch extends VersionSwitchRecovery {
     const deferred = Promise.withResolvers<void>();
     const completion = Promise.withResolvers<void>();
     const abortSignal = Promise.withResolvers<void>();
+    let spawn: () => SpawnedServer;
     const op: SwitchOperation = {
-      spawn: options.spawn,
+      get spawn() {
+        return spawn;
+      },
       resolve: deferred.resolve,
       reject: deferred.reject,
       completion: completion.promise,
@@ -84,7 +87,18 @@ export class VersionSwitch extends VersionSwitchRecovery {
       granted: newBarrier(),
       failure: undefined,
     };
+    // Claim the slot before a caller's getter can re-enter close() or switchTo().
+    // Snapshot the factory once for both staging and post-promotion recovery.
     slot.beginSwitch(op);
+    try {
+      spawn = options.spawn;
+    } catch (error) {
+      op.failure = toError(error);
+    }
+    if (op.abortError !== undefined || op.failure !== undefined) {
+      void this.completeSwitch(op);
+      return deferred.promise;
+    }
     this.deps.logger.info({}, 'server switch started');
     void this.runSwitch(op);
     return deferred.promise;
