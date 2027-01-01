@@ -10,7 +10,7 @@ import {
 import type { TransportConnection } from '../transport/types.ts';
 import type { LayerHost } from './connection-host.ts';
 import type { ConnectionState } from './connection-state.ts';
-import { isFulfilledSend, type ConnectionWriter } from './connection-writer.ts';
+import { sendStatus, type ConnectionWriter } from './connection-writer.ts';
 
 /**
  * The wire format, the sink for failures that must not reach the transport, and
@@ -65,7 +65,15 @@ export function reply(
   // refusal into an outstanding write just by awaiting an async wrapper.
   try {
     const pending = connection.send(frame);
-    if (isFulfilledSend(pending)) return undefined;
+    const status = sendStatus(pending);
+    if (status === 'fulfilled') return undefined;
+    if (status === 'rejected') {
+      // Observe the failure, but don't charge the diagnostic microtask as a send.
+      void pending.then(undefined, (error: unknown) => {
+        logSendFailure(logger, connection, messageOf(error));
+      });
+      return undefined;
+    }
     return observeReply(
       host,
       connection,

@@ -19,10 +19,26 @@ test.each([
   { delivery: '65', maxQueuedPerConnection: undefined, chunks: [65] },
   { delivery: '32 + 33', maxQueuedPerConnection: undefined, chunks: [32, 33] },
   { delivery: '1 queued + 65', maxQueuedPerConnection: 1, chunks: [66] },
+  {
+    delivery: 'oversized refusals in 66',
+    maxQueuedPerConnection: 1,
+    maxMessageBytes: 64,
+    chunks: [66],
+  },
+  {
+    delivery: 'oversized refusals in 33 + 33',
+    maxQueuedPerConnection: 1,
+    maxMessageBytes: 64,
+    chunks: [33, 33],
+  },
 ])(
   'Telnet keeps queued requests across $delivery lines',
-  async ({ maxQueuedPerConnection, chunks }) => {
-    const transport = new TelnetTransport({ hostname: '127.0.0.1', port: 0 });
+  async ({ maxQueuedPerConnection, maxMessageBytes, chunks }) => {
+    const transport = new TelnetTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      maxMessageBytes,
+    });
     const logs: string[] = [];
     const gate = Promise.withResolvers<void>();
     const executed: (string | undefined)[] = [];
@@ -72,19 +88,34 @@ test.each([
         await nextTurn();
       }
       expect(layer.health().connections).toBe(1);
+      const diagnostics = logs.map(parseFrame);
       expect(
-        logs
-          .map(parseFrame)
-          .filter((line) => line.code === 'REFUSAL_BACKLOG_DISCONNECTED'),
+        diagnostics.filter(
+          (line) => line.code === 'REFUSAL_BACKLOG_DISCONNECTED',
+        ),
       ).toHaveLength(0);
       const admitted = 1 + (maxQueuedPerConnection ?? 1000);
-      expect(frames).toMatchObject(
-        Array.from({ length: 65 }, (_, i) => ({
-          id: String(admitted + i),
-          ok: false,
-          error: { code: 'FRAMEWORK_QUEUE_FULL' },
-        })),
-      );
+      if (maxMessageBytes === undefined) {
+        expect(frames).toMatchObject(
+          Array.from({ length: 65 }, (_, i) => ({
+            id: String(admitted + i),
+            ok: false,
+            error: { code: 'FRAMEWORK_QUEUE_FULL' },
+          })),
+        );
+      } else {
+        // Requests and success replies fit in 64 bytes, but each refusal fails
+        // before the transport can write it to the socket.
+        expect(frames).toEqual([]);
+        const failures = diagnostics.filter(
+          (line) => line.code === 'TRANSPORT_SEND_FAILED',
+        );
+        expect(failures).toHaveLength(65);
+        expect(failures[0]).toMatchObject({
+          stage: 'send',
+          reason: expect.stringContaining('exceeds the 64 byte limit'),
+        });
+      }
       gate.resolve();
       await nextTurn();
       expect(executed).toEqual(

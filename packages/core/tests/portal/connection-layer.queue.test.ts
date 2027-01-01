@@ -726,6 +726,75 @@ describe('ConnectionLayer refusal writes', () => {
     expect(h.controlled.finished).toEqual(['hang', 'work']);
   });
 
+  test('a fulfilled Promise subclass with inherited then frees refusal capacity immediately', async () => {
+    class SendPromise extends Promise<void> {}
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const frames: Record<string, unknown>[] = [];
+    connection.send = (frame) => {
+      frames.push(parseFrame(frame));
+      return SendPromise.resolve();
+    };
+    try {
+      await Promise.all(
+        Array.from({ length: 65 }, (_, i) =>
+          h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
+        ),
+      );
+      expect(frames).toMatchObject(
+        Array.from({ length: 65 }, (_, i) => ({
+          id: `r${i}`,
+          ok: false,
+          error: { code: 'FRAMEWORK_QUEUE_FULL' },
+        })),
+      );
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+    } finally {
+      h.controlled.release();
+      await Promise.all([running, queued]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
+  });
+
+  test('an inherited then getter still controls when the refusal settles', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const send = connection.send.bind(connection);
+    const gate = Promise.withResolvers<void>();
+    class SendPromise extends Promise<void> {}
+    let reads = 0;
+    // oxlint-disable-next-line unicorn/no-thenable -- this real Promise intentionally overrides then to expose premature reads
+    Reflect.defineProperty(SendPromise.prototype, 'then', {
+      get() {
+        if (++reads > 1) throw new Error('then read twice');
+        return gate.promise.then.bind(gate.promise);
+      },
+    });
+    connection.send = () => SendPromise.resolve();
+    const refusal = h.transport.receive('c1', '{"id":"r","method":"work"}');
+    try {
+      await nextTurn();
+      expect(Bun.peek.status(refusal)).toBe('pending');
+      expect(reads).toBe(1);
+    } finally {
+      gate.resolve();
+      connection.send = send;
+      h.controlled.release();
+      await Promise.all([refusal, running, queued]);
+      await h.layer.stop();
+    }
+  });
+
   test('refusal writes that settle free their place under the bound', async () => {
     const h = sessionHarness({ maxQueuedPerConnection: 1 });
     await h.layer.start();
