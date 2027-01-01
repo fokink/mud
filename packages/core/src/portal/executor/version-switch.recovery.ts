@@ -31,15 +31,13 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
     try {
       await this.awaitLostExit(op);
       const previous = this.settleSwitch(op);
-      if (previous === undefined) return;
+      if (previous === undefined || !this.canResume(previous)) return;
       if (!isPromise(previous.exitPromise)) {
-        // Forwarding promises have no native state to peek at. Leave delivery
-        // paused for one turn so attachServer's queued exit handlers can run,
-        // without waiting for a live server to exit or subscribing again.
+        // Forwarders have no native state to peek at. Give queued exit handlers
+        // a turn, but a delayed promise chain or stderr drain can outlast it.
         await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!this.canResume(previous)) return;
       }
-      // The diagnostic or the wait can hand control to close or crash recovery.
-      if (this.recoveryInterrupted(previous)) return;
       this.deps.slot.resumeServing();
       this.deps.pump();
     } catch (error) {
@@ -167,16 +165,19 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
       },
       'server switch failed; the previous server keeps serving',
     );
-    if (previous === undefined || this.recoveryInterrupted(previous)) {
-      return undefined;
-    }
+    return previous;
+  }
+
+  /** Check the synchronous exit record again after any yield before delivery. */
+  private canResume(previous: ServerState): boolean {
+    if (this.recoveryInterrupted(previous)) return false;
     try {
-      // A recorded exit can precede settlement while stderr drains.
-      if (previous.lastExit()?.observed === true) return undefined;
+      if (previous.lastExit()?.observed === true) return false;
     } catch {
       // A broken diagnostic alone must not strand a live server.
     }
-    return previous;
+    // Even a throwing accessor can re-enter close() or crash recovery.
+    return !this.recoveryInterrupted(previous);
   }
 
   private recoveryInterrupted(previous: ServerState): boolean {

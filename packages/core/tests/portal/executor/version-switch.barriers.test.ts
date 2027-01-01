@@ -24,7 +24,12 @@ import {
 } from '../../support/ipc-executor.ts';
 import { messagesTo } from '../../support/version-switch.ts';
 
-function recoveryHarness(exit: 'native' | 'forwarded', maxReplays?: number) {
+const DRAIN_MS = 40;
+
+function recoveryHarness(
+  exit: 'native' | 'forwarded' | 'delayed' | 'draining',
+  maxReplays?: number,
+) {
   const h = harness({ readyOnActivate: true, maxReplays });
   if (exit === 'native') return h;
   const executor = new IpcExecutor({
@@ -32,12 +37,23 @@ function recoveryHarness(exit: 'native' | 'forwarded', maxReplays?: number) {
     maxReplays,
     logger: silentLogger(),
     spawn() {
-      const handle = h.makeServer();
+      const handle = h.makeServer(
+        exit === 'draining' && h.servers.length === 0
+          ? {
+              closeChannelOnExit: false,
+              stderrTail: ['tail'],
+              stderrDrainMs: DRAIN_MS,
+            }
+          : {},
+      );
       handle.exited = new Proxy(handle.exited, {
         get(target, key): unknown {
-          return key === 'then'
-            ? target.then.bind(target)
-            : Reflect.get(target, key);
+          if (key !== 'then') return Reflect.get(target, key);
+          if (exit !== 'delayed') return target.then.bind(target);
+          // Forward callbacks immediately; only the returned chain waits a turn.
+          const then: typeof target.then = (ok, err) =>
+            target.then(ok, err).finally(nextTurn);
+          return then;
         },
       });
       return handle;
@@ -332,18 +348,24 @@ describe('executor handshake and switch barriers', () => {
     { exit: 'native', budget: 'default' },
     { exit: 'forwarded', budget: 'zero' },
     { exit: 'forwarded', budget: 'default' },
+    { exit: 'delayed', budget: 'zero' },
+    { exit: 'delayed', budget: 'default' },
+    { exit: 'draining', budget: 'zero' },
+    { exit: 'draining', budget: 'default' },
   ] as const)(
-    'a throwing lastExit cannot mask a settled $exit exit with $budget replay budget',
+    'switch recovery cannot deliver to an exited server ($exit, $budget replay budget)',
     async ({ exit, budget }) => {
       const h = recoveryHarness(exit, budget === 'zero' ? 0 : undefined);
       const old = await started(h);
       expect(old.handle.exited).toBeInstanceOf(Promise);
       expect(isPromise(old.handle.exited)).toBe(exit === 'native');
       using lastExit = vi.spyOn(old.handle, 'lastExit');
-      lastExit.mockImplementationOnce(() => {
-        old.crash();
-        throw new Error('exit record unavailable');
-      });
+      if (exit !== 'draining') {
+        lastExit.mockImplementationOnce(() => {
+          old.crash();
+          throw new Error('exit record unavailable');
+        });
+      }
 
       const switching = h.executor.switchTo({
         spawn: () => {
@@ -361,6 +383,7 @@ describe('executor handshake and switch barriers', () => {
         failure = error;
       }
       const readyOnRejection = h.executor.health().ready;
+      if (exit === 'draining') old.crash();
       const onRejection = h.executor.execute(
         request({ requestId: 'on-rejection' }),
       );
@@ -378,8 +401,21 @@ describe('executor handshake and switch barriers', () => {
       );
       expect(requestIds(old)).toEqual([]);
 
+      if (exit === 'delayed') {
+        expect((await old.handle.exited).observed).toBe(true);
+        expect(requestIds(old)).toEqual([]);
+      }
+      if (exit === 'draining') {
+        expect(old.handle.lastExit()?.observed).toBe(true);
+        await nextTurn();
+        expect(h.executor.health().ready).toBe(false);
+        expect(h.servers).toHaveLength(1);
+        expect(requestIds(old)).toEqual([]);
+        await advanceTimersByTime(DRAIN_MS);
+      }
       await advanceTimersByTime(1);
       const recovered = serverAt(h, 1);
+      expect(requestIds(old)).toEqual([]);
       expect(requestMessages(recovered)).toMatchObject([
         { requestId: 'during-recovery', replayCount: 0 },
         { requestId: 'on-rejection', replayCount: 0 },
@@ -433,6 +469,31 @@ describe('executor handshake and switch barriers', () => {
       await h.executor.close();
     },
   );
+
+  test('close from the final forwarded exit check owns delivery even if the check throws', async () => {
+    const h = recoveryHarness('forwarded');
+    const old = await started(h);
+    const switching = h.executor.switchTo({
+      spawn: () => {
+        throw new Error('factory unavailable');
+      },
+    });
+    const queued = h.executor.execute(request({ requestId: 'queued' }));
+    await rejectionOf(switching);
+
+    let closing: Promise<void> | undefined;
+    using lastExit = vi.spyOn(old.handle, 'lastExit');
+    lastExit.mockImplementationOnce(() => {
+      closing = h.executor.close();
+      throw new Error('exit record unavailable');
+    });
+    await nextTurn();
+    expect(closing).toBeDefined();
+    expect(requestIds(old)).toEqual([]);
+    await closing;
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    expect(failureOf(await queued).code).toBe('FRAMEWORK_SHUTDOWN');
+  });
 
   // An `observed: false` record is not proof of death. Keep the old server
   // serving; this is the existing defensive boundary for an unconfirmed exit.
