@@ -9,11 +9,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { parseTag, semver } from '../../scripts/release-notes/package';
-import { renderNotes } from '../../scripts/release-notes/render';
+import { dirname, join, resolve } from 'node:path';
+import { parseTag, semver } from '../../.github/scripts/release-notes/package';
+import { renderNotes } from '../../.github/scripts/release-notes/render';
 
 const root = join(import.meta.dir, '../..');
+const writerPath = '.github/scripts/release-write.cjs';
 const minimumBun = '1.4.5';
 
 // Canonical source: the public dependency order in docs/RELEASING.md. Keep it
@@ -404,12 +405,16 @@ test('separates tag triggers, permissions and queues without changing npm publis
   expect(prepare.data.needs).toBeUndefined();
   expect(prepare.steps).toHaveLength(3);
   const [checkout, bun, generate] = prepare.steps;
-  expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
+  expect(checkout.uses).toBe(
+    'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+  );
+  expect(checkout.run).toBeUndefined();
   expect(checkout.with).toEqual({
     'fetch-depth': 0,
     'persist-credentials': false,
   });
   expect(bun.uses).toMatch(/^oven-sh\/setup-bun@[a-f0-9]{40}$/);
+  expect(bun.run).toBeUndefined();
   expect(bun.with).toEqual({ 'bun-version-file': '.bun-version' });
   expect(gates.steps.map((step) => step.uses).filter(Boolean)).toEqual([
     checkout.uses,
@@ -419,7 +424,7 @@ test('separates tag triggers, permissions and queues without changing npm publis
   expect(generate.uses).toBeUndefined();
   expect(generate.env).toEqual({ GH_TOKEN: '${{ github.token }}' });
   expect(generate.run).toBe(
-    'bun --no-install --no-env-file scripts/release-notes.ts',
+    'bun --no-install --no-env-file .github/scripts/release-notes.ts',
   );
   expect(prepare.data.outputs).toEqual({
     package: '${{ steps.prepare.outputs.package }}',
@@ -436,8 +441,18 @@ test('separates tag triggers, permissions and queues without changing npm publis
     group: 'github-release-write',
     ...queue,
   });
-  expect(writer.steps).toHaveLength(1);
-  const [write] = writer.steps;
+  expect(writer.data['timeout-minutes']).toBe(10);
+  expect(writer.steps).toHaveLength(2);
+  const [writerCheckout, write] = writer.steps;
+  expect(writerCheckout.uses).toBe(checkout.uses);
+  expect(writerCheckout.run).toBeUndefined();
+  expect(writerCheckout.with).toEqual({
+    ref: '${{ github.sha }}',
+    'sparse-checkout': writerPath,
+    'sparse-checkout-cone-mode': false,
+    'persist-credentials': false,
+  });
+  expect(write.name).toBe('Create GitHub Release');
   expect(write.uses).toBeUndefined();
   expect(write.shell).toBe('bash');
   expect(write.env).toEqual({
@@ -448,14 +463,23 @@ test('separates tag triggers, permissions and queues without changing npm publis
     BASE_TAG: '${{ needs.prepare.outputs.base }}',
     NOTES_BASE64: '${{ needs.prepare.outputs.notes }}',
   });
-  expect(write.run).not.toMatch(
-    /\$\{\{|\b(?:git checkout|bun|npm|npx|eval)\b|scripts\/|require\(['"](?!node:)/,
+  expect(write.run).toBe(`node ${writerPath}`);
+  expect(release.source).not.toMatch(/node --input-type=commonjs|<</);
+  const writerSource = await readText(writerPath);
+  expect(writerSource).not.toMatch(
+    /\$\{\{|\b(?:git checkout|bun|npm|npx|eval|import)\b|scripts\/|\brequire\s*\((?!['"]node:)/,
   );
-  for (const flag of ['--notes-file', '--verify-tag', '--latest='])
-    expect(write.run).toContain(flag);
+  for (const flag of [
+    '--notes-file',
+    '--verify-tag',
+    '--latest=',
+    '--prerelease',
+  ])
+    expect(writerSource).toContain(flag);
   for (const text of [
     publish.source,
     release.source,
+    writerSource,
     await readText('docs/RELEASING.md'),
   ]) {
     expect(text).not.toContain('--generate-notes');
@@ -463,9 +487,9 @@ test('separates tag triggers, permissions and queues without changing npm publis
 });
 
 test('the isolated Release writer uses the exact prepare SemVer rule', async () => {
-  const { source } = await readWorkflow('release');
-  const literal = /^[ \t]*const semver = \/(.+)\/([a-z]*);$/m.exec(source);
-  if (!literal) throw new Error('Missing inline SemVer literal');
+  const source = await readText(writerPath);
+  const literal = /^const semver =\s*\/(.+)\/([a-z]*);$/m.exec(source);
+  if (!literal) throw new Error('Missing Release writer SemVer literal');
   const writer = new RegExp(literal[1], literal[2]);
   expect(writer.source).toBe(semver.source);
   expect(writer.flags).toBe(semver.flags);
@@ -502,6 +526,9 @@ test('documents independent triggers, per-package notes and safe Latest recovery
   for (const term of [
     'publish.yml',
     'release.yml',
+    writerPath,
+    'persist-credentials: false',
+    'ref: ${{ github.sha }}',
     'run_attempt',
     'workspace:^',
     'make_latest=true',
@@ -532,8 +559,8 @@ test('documents stable-only npm publishing and passive prerelease sync', async (
   );
 });
 
-// Run the actual YAML shell with an empty worktree and a closed PATH. The only
-// gh/npm on it is a response tape; assert the complete argv, including order.
+// Run the actual YAML shell with a closed PATH and only the writer checked out
+// for Release. The gh/npm response tape checks the complete argv in order.
 type Call = { argv: string[]; stdout: string; exit?: number };
 
 async function runStep(
@@ -555,6 +582,11 @@ async function runStep(
     join(base.includes(':') ? '/tmp' : base, `release-${cli}-`),
   );
   try {
+    if (github) {
+      const entry = join(temp, writerPath);
+      mkdirSync(dirname(entry), { recursive: true });
+      copyFileSync(join(root, writerPath), entry);
+    }
     const bin = join(temp, 'bin');
     mkdirSync(bin);
     for (const name of ['bash', 'node', 'jq', 'cat', 'mktemp', 'rm']) {

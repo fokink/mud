@@ -23,11 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          sparse-checkout: scripts/check-title.sh
+          # 脚本与工作流可能在同一 PR 中迁移，基线提交还没有新路径。
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts/check-title.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - env:
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: sh scripts/check-title.sh "$PR_TITLE"
+        run: sh .github/scripts/check-title.sh "$PR_TITLE"

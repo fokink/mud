@@ -119,7 +119,8 @@ GitHub Latest 是整个仓库的标记；npm dist-tag（如 `latest`）指向单
 ### 发布授权边界
 
 - Publish 顶层和 `test` job 只有 `contents: read`。`publish` job 依赖测试通过，除 `contents: read` 外仅有 npm Trusted Publisher 所需的 `id-token: write`。不要配置 `NPM_TOKEN` 或 `NODE_AUTH_TOKEN`，也不要把 npm token 放入仓库、环境或工作流变量。
-- Release 顶层不授予权限。`prepare` 只有 `contents: read` 和 `actions: read`。仅在 `prepare` 成功后运行的 `release` job 只有 `contents: write`，使用 GitHub 自带的 `github.token`，不检出仓库、不安装依赖，无需额外密钥。
+- Release 顶层不授予权限。`prepare` 只有 `contents: read` 和 `actions: read`，用 Bun 运行[发布说明脚本](../.github/scripts/release-notes.ts)。
+- 仅在 `prepare` 成功后运行的 `release` job 只有 `contents: write`，使用 GitHub 自带的 `github.token`，无需额外密钥。它用固定到提交 SHA 的 `actions/checkout` 从事件提交（`ref: ${{ github.sha }}`）仅稀疏检出受审的 [`.github/scripts/release-write.cjs`](../.github/scripts/release-write.cjs)，不保留凭据（`persist-credentials: false`）。写入脚本由 Node 直接运行，只使用内置模块和 `gh`，不安装依赖，不执行 `prepare` 脚本或其他仓库代码。
 
 ## 发布验证
 

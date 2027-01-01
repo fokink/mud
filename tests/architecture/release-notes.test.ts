@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { semver } from '../../scripts/release-notes/package';
+import { semver } from '../../.github/scripts/release-notes/package';
 
 const dirs = ['core', 'connector-ws', 'storage-sqlite', 'storage-postgres'];
 const core = '@fokink/mud-core';
@@ -18,7 +18,7 @@ const ws = '@fokink/mud-connector-ws';
 const repo = 'fokink/mud';
 const api = `https://api.github.com/repos/${repo}`;
 const web = `https://github.com/${repo}`;
-const entry = join(import.meta.dir, '../../scripts/release-notes.ts');
+const entry = join(import.meta.dir, '../../.github/scripts/release-notes.ts');
 const preload = join(import.meta.dir, 'fixtures/release-http.ts');
 const manifest = 'packages/core/package.json';
 const source = 'packages/core/src/index.ts';
