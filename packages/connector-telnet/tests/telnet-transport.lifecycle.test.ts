@@ -28,6 +28,46 @@ describe('Telnet test client', () => {
     expect((await retry.read(4)).toString()).toBe('ok\r\n');
   });
 
+  test.each(['first', 'second'] as const)(
+    'the other client connects before the %s dial fails',
+    async (delayed) => {
+      await using server = await startTransport();
+      const pending = Promise.withResolvers<never>();
+      const failure = new Error('delayed dial failure');
+      const connect = Bun.connect;
+      using dial = spyOn(Bun, 'connect');
+      if (delayed === 'second') dial.mockImplementationOnce(connect);
+      dial.mockReturnValueOnce(pending.promise);
+      const first = server.connect();
+      const second = server.connect();
+      const failed = rejectionOf(delayed === 'first' ? first : second);
+      const success = delayed === 'first' ? second : first;
+      try {
+        const client = await withDeadline(success, 1000, 'concurrent dial');
+        expect(dial).toHaveBeenCalledTimes(2);
+        await client.connection.send('ok');
+        expect((await client.read(4)).toString()).toBe('ok\r\n');
+        expect(Bun.peek.status(failed)).toBe('pending');
+      } finally {
+        pending.reject(failure);
+      }
+      expect(await failed).toBe(failure);
+    },
+  );
+
+  test('concurrent clients receive their own transport connections', async () => {
+    await using server = await startTransport();
+    const clients = await Promise.all(
+      Array.from({ length: 8 }, () => server.connect()),
+    );
+    for (const client of clients)
+      client.socket.write(`${client.connection.id}\n`);
+    await until(() => server.messages.length === clients.length, 'client ids');
+    for (const { connection, payload } of server.messages) {
+      expect(payload).toBe(connection.id);
+    }
+  });
+
   test('a socket closing before onConnect rejects the unpaired client', async () => {
     await using server = await startTransport();
     // Dial another listener that closes immediately, so this server never pairs it.

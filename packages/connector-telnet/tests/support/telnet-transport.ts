@@ -23,7 +23,24 @@ export async function startTransport(
   overrides: Partial<TransportHandlers> = {},
 ) {
   const transport = new TelnetTransport(options);
-  const waiting: PromiseWithResolvers<TransportConnection>[] = [];
+  const waiting = new Map<
+    PromiseWithResolvers<TransportConnection>,
+    number | undefined
+  >();
+  const accepted = new Map<number, TransportConnection>();
+
+  // On loopback either end can open first, and neither order identifies the dial.
+  function pairClients() {
+    for (const [waiter, port] of waiting) {
+      if (port === undefined) continue;
+      const connection = accepted.get(port);
+      if (connection === undefined) continue;
+      accepted.delete(port);
+      waiting.delete(waiter);
+      waiter.resolve(connection);
+    }
+  }
+
   const messages: {
     connection: TransportConnection;
     payload: string | Uint8Array;
@@ -33,7 +50,16 @@ export async function startTransport(
   const clients = new Set<Bun.Socket>();
   await transport.start({
     onConnect(connection) {
-      waiting.shift()?.resolve(connection);
+      if (waiting.size > 0) {
+        // TransportConnection hides the peer address. Read it before an override
+        // can close the socket, without injecting test traffic into the stream.
+        const peer = transport['connections']
+          .entries()
+          .find(([, state]) => state.connection === connection);
+        if (!peer) throw new Error('missing socket for accepted connection');
+        accepted.set(peer[0].remotePort, connection);
+        pairClients();
+      }
       return overrides.onConnect?.(connection);
     },
     onMessage(connection, payload) {
@@ -50,7 +76,7 @@ export async function startTransport(
     if (port === undefined)
       throw new Error('expected the transport to bind a port');
     const connected = Promise.withResolvers<TransportConnection>();
-    waiting.push(connected);
+    waiting.set(connected, undefined);
     const closed = deferred<void>();
     const chunks: Buffer[] = [];
     let received = 0;
@@ -61,7 +87,15 @@ export async function startTransport(
           port,
           socket: {
             open(client) {
+              if (!waiting.has(connected)) {
+                client.terminate();
+                return;
+              }
               clients.add(client);
+              if (client.remotePort === port) {
+                waiting.set(connected, client.localPort);
+                pairClients();
+              }
             },
             data(_client, bytes) {
               chunks.push(Buffer.from(bytes));
@@ -69,7 +103,7 @@ export async function startTransport(
             },
             close(client) {
               clients.delete(client);
-              if (waiting.includes(connected)) {
+              if (waiting.delete(connected)) {
                 connected.reject(new Error('client closed before onConnect'));
               }
               closed.resolve();
@@ -88,9 +122,8 @@ export async function startTransport(
         },
       };
     } finally {
-      // A failed dial must not consume the next successful onConnect.
-      const index = waiting.indexOf(connected);
-      if (index !== -1) waiting.splice(index, 1);
+      waiting.delete(connected);
+      if (waiting.size === 0) accepted.clear();
     }
   }
   return {
@@ -102,9 +135,11 @@ export async function startTransport(
       try {
         if (transport.port !== undefined) await transport.stop();
       } finally {
-        for (const pending of waiting.splice(0)) {
+        for (const pending of waiting.keys()) {
           pending.reject(new Error('transport disposed before onConnect'));
         }
+        waiting.clear();
+        accepted.clear();
         for (const client of clients) client.terminate();
       }
     },
