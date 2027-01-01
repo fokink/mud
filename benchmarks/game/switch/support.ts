@@ -17,7 +17,7 @@ import {
   latencyText,
   portalStopBudgetMs,
   pumpLines,
-  serverPidFromLine,
+  serverReadyFromLine,
   write,
   writeError,
 } from '../support.ts';
@@ -292,7 +292,13 @@ async function exchangeSwitch(
   controlUrl: string,
   signal: AbortSignal,
 ): Promise<SwitchReply> {
-  const response = await fetch(controlUrl, { method: 'POST', signal });
+  const response = await fetch(controlUrl, {
+    method: 'POST',
+    signal,
+    redirect: 'error',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ version: 'v2' }),
+  });
   const text = await response.text();
   let parsed: unknown;
   try {
@@ -303,14 +309,26 @@ async function exchangeSwitch(
       { cause: error },
     );
   }
-  if (!isRecord(parsed)) {
-    throw new Error(`control endpoint returned an unexpected body: ${text}`);
+  if (!response.ok) {
+    throw new Error(`control endpoint returned HTTP ${response.status}`);
   }
-  const record = parsed;
+  if (!isRecord(parsed) || typeof parsed.ok !== 'boolean') {
+    throw new Error('control endpoint returned an invalid switch status');
+  }
+  const { durationMs, durationNs } = parsed;
+  const ns =
+    durationNs === undefined && typeof durationMs === 'number'
+      ? durationMs * 1e6
+      : durationNs;
+  if (typeof ns !== 'number' || !Number.isFinite(ns) || ns < 0) {
+    throw new Error(
+      'control endpoint returned an invalid or missing switch duration',
+    );
+  }
   return {
-    ok: record.ok === true,
-    durationNs: typeof record.durationNs === 'number' ? record.durationNs : 0,
-    error: typeof record.error === 'string' ? record.error : undefined,
+    ok: parsed.ok,
+    durationNs: ns,
+    error: typeof parsed.error === 'string' ? parsed.error : undefined,
   };
 }
 
@@ -366,10 +384,10 @@ export async function startSwitchPortal(options: {
   const listening = Promise.withResolvers<string>();
   const control = Promise.withResolvers<string>();
   const stdoutPump = pumpLines(child.stdout, (line) => {
-    const pid = serverPidFromLine(line);
-    if (pid !== undefined) {
-      serverPids.add(pid);
-      newestServerPid = pid;
+    const ready = serverReadyFromLine(line);
+    if (ready !== undefined) {
+      serverPids.add(ready.pid);
+      if (ready.authorized) newestServerPid = ready.pid;
     }
     const closeBudgetMs = parsePortalCloseBudgetMs(line);
     if (closeBudgetMs !== undefined) {
@@ -387,7 +405,8 @@ export async function startSwitchPortal(options: {
     if (controlUrl !== undefined) {
       control.resolve(controlUrl);
     }
-  }).catch((error: unknown) => {
+  });
+  void stdoutPump.catch((error: unknown) => {
     const wrapped = error instanceof Error ? error : new Error(String(error));
     listening.reject(wrapped);
     control.reject(wrapped);

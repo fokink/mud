@@ -1,6 +1,9 @@
 import { resolve } from 'node:path';
 
-import { isRecord } from '../../../packages/core/src/shared/validation.ts';
+import {
+  isRecord,
+  MAX_TIMER_DELAY_MS,
+} from '../../../packages/core/src/shared/validation.ts';
 
 /**
  * Configuration, fixed-bucket histograms and result types shared by the
@@ -56,12 +59,15 @@ export interface SharedLoadConfig {
   readonly externalUrl: string | undefined;
 }
 
-export interface MainConfig {
-  readonly shared: SharedLoadConfig;
+export interface LoadLayout {
   readonly clients: number;
   /** First N global clients send commands; the rest only receive events. */
   readonly senders: number;
   readonly generators: number;
+}
+
+export interface MainConfig extends LoadLayout {
+  readonly shared: SharedLoadConfig;
   readonly dataDirectory: string | undefined;
   readonly keep: boolean;
   /** Spawn the benchmark-local counting Server; off uses the production entry. */
@@ -111,7 +117,7 @@ export function serverStatsLabel(
 
 function parseInteger(name: string, raw: string, minimum: number): number {
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < minimum) {
+  if (!Number.isSafeInteger(value) || value < minimum) {
     throw new Error(`${name} must be an integer >= ${minimum}, got ${raw}`);
   }
   return value;
@@ -127,6 +133,35 @@ export function envInteger(
     return fallback;
   }
   return parseInteger(name, raw, minimum);
+}
+
+function envTimerInteger(
+  name: string,
+  fallback: number,
+  minimum: number,
+  millisecondsPerUnit = 1,
+): number {
+  const value = envInteger(name, fallback, minimum);
+  if (value * millisecondsPerUnit > MAX_TIMER_DELAY_MS) {
+    throw new RangeError(
+      `${name} exceeds the platform timer limit (${MAX_TIMER_DELAY_MS}ms)`,
+    );
+  }
+  return value;
+}
+
+/** Allow the last in-flight call its own deadline, then drain and log out. */
+export function measurementBudgetMs(config: SharedLoadConfig): number {
+  const budget =
+    (config.warmupSec + config.durationSec) * 1000 +
+    config.requestTimeoutMs +
+    30_000;
+  if (budget > MAX_TIMER_DELAY_MS) {
+    throw new RangeError(
+      'LOAD_WARMUP_SEC + LOAD_DURATION_SEC + REQUEST_TIMEOUT_MS + cleanup exceeds the platform timer limit',
+    );
+  }
+  return budget;
 }
 
 export function envIntegerRequired(name: string, minimum: number): number {
@@ -147,7 +182,12 @@ export function parseMix(raw: string): readonly CommandWeight[] {
       );
     }
     const [name, weightText] = pieces;
-    if (name === undefined || weightText === undefined) {
+    if (
+      name === undefined ||
+      weightText === undefined ||
+      name.trim().length === 0 ||
+      weightText.trim().length === 0
+    ) {
       throw new Error(`LOAD_MIX entry is incomplete: ${JSON.stringify(part)}`);
     }
     const command = COMMAND_NAMES.find((entry) => entry === name);
@@ -160,7 +200,7 @@ export function parseMix(raw: string): readonly CommandWeight[] {
       throw new Error(`LOAD_MIX repeats command ${command}`);
     }
     const weight = Number(weightText);
-    if (!Number.isInteger(weight) || weight < 0) {
+    if (!/^\d+$/.test(weightText.trim()) || !Number.isSafeInteger(weight)) {
       throw new Error(
         `LOAD_MIX weight for ${command} must be a non-negative integer, got ${JSON.stringify(weightText)}`,
       );
@@ -172,6 +212,9 @@ export function parseMix(raw: string): readonly CommandWeight[] {
     weight: weights.get(command) ?? 0,
   }));
   const total = mix.reduce((sum, entry) => sum + entry.weight, 0);
+  if (!Number.isSafeInteger(total)) {
+    throw new RangeError('LOAD_MIX total exceeds the safe integer range');
+  }
   if (total <= 0) {
     throw new Error(
       'LOAD_MIX must give at least one command a positive weight',
@@ -227,6 +270,29 @@ export function senderClientsFor(
   senders: number,
 ): number {
   return Math.max(0, Math.min(clients, senders - offset));
+}
+
+/** First partitions receive the remainder, so offsets need no client list. */
+export function generatorAllocation(layout: LoadLayout, index: number) {
+  const base = Math.floor(layout.clients / layout.generators);
+  const extra = layout.clients % layout.generators;
+  const offset = index * base + Math.min(index, extra);
+  const clients = base + (index < extra ? 1 : 0);
+  return {
+    offset,
+    clients,
+    senders: senderClientsFor(offset, clients, layout.senders),
+  };
+}
+
+export function isLoadSender(name: string, layout: LoadLayout): boolean {
+  const match = /^load-(0|[1-9]\d*)-(0|[1-9]\d*)$/.exec(name);
+  if (match === null) return false;
+  const index = Number(match[1]);
+  return (
+    index < layout.generators &&
+    Number(match[2]) < generatorAllocation(layout, index).senders
+  );
 }
 
 /**
@@ -336,16 +402,19 @@ export function readSharedLoadConfig(): SharedLoadConfig {
   if (runTag.includes('|')) {
     throw new Error('LOAD_RUN_TAG must not contain the token separator "|"');
   }
-  return {
+  const config: SharedLoadConfig = {
     roomSize: envInteger('LOAD_ROOM_SIZE', DEFAULT_ROOM_SIZE, 1),
-    durationSec: envInteger('LOAD_DURATION_SEC', DEFAULT_DURATION_SEC, 1),
-    warmupSec: envInteger('LOAD_WARMUP_SEC', DEFAULT_WARMUP_SEC, 0),
-    thinkMs: envInteger('LOAD_THINK_MS', DEFAULT_THINK_MS, 0),
-    mode,
-    mix: parseMix(
-      mixRaw !== undefined && mixRaw.length > 0 ? mixRaw : DEFAULT_MIX,
+    durationSec: envTimerInteger(
+      'LOAD_DURATION_SEC',
+      DEFAULT_DURATION_SEC,
+      1,
+      1000,
     ),
-    requestTimeoutMs: envInteger(
+    warmupSec: envTimerInteger('LOAD_WARMUP_SEC', DEFAULT_WARMUP_SEC, 0, 1000),
+    thinkMs: envTimerInteger('LOAD_THINK_MS', DEFAULT_THINK_MS, 0),
+    mode,
+    mix: parseMix(mixRaw ?? DEFAULT_MIX),
+    requestTimeoutMs: envTimerInteger(
       'REQUEST_TIMEOUT_MS',
       DEFAULT_REQUEST_TIMEOUT_MS,
       1,
@@ -353,10 +422,11 @@ export function readSharedLoadConfig(): SharedLoadConfig {
     runTag,
     externalUrl: urlRaw !== undefined && urlRaw.length > 0 ? urlRaw : undefined,
   };
+  measurementBudgetMs(config);
+  return config;
 }
 
-export function readMainConfig(): MainConfig {
-  const shared = readSharedLoadConfig();
+export function readLoadLayout(): LoadLayout {
   const clients = envInteger('LOAD_CLIENTS', DEFAULT_CLIENTS, 1);
   const generatorsRaw = process.env.LOAD_GENERATORS?.trim();
   const generators =
@@ -368,12 +438,18 @@ export function readMainConfig(): MainConfig {
       `LOAD_GENERATORS (${generators}) must not exceed LOAD_CLIENTS (${clients})`,
     );
   }
-  const dataRaw = process.env.LOAD_DATA_DIR?.trim();
   return {
-    shared,
     clients,
     senders: parseSenderCount(clients, process.env.LOAD_SENDERS),
     generators,
+  };
+}
+
+export function readMainConfig(): MainConfig {
+  const dataRaw = process.env.LOAD_DATA_DIR?.trim();
+  return {
+    shared: readSharedLoadConfig(),
+    ...readLoadLayout(),
     dataDirectory:
       dataRaw !== undefined && dataRaw.length > 0
         ? resolve(dataRaw)
@@ -546,7 +622,7 @@ function readIntegerField(
   const value = record[field];
   if (
     typeof value !== 'number' ||
-    !Number.isInteger(value) ||
+    !Number.isSafeInteger(value) ||
     value < minimum
   ) {
     throw new Error(`${label}.${field} must be an integer >= ${minimum}`);
@@ -583,8 +659,14 @@ export function parseHistogramJson(
     );
   }
   let sum = 0;
-  const counts = rawCounts.map((entry, index) => {
-    if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 0) {
+  // Direct aggregate inputs can be sparse; map would skip missing buckets
+  // that mergeJson then reads as undefined, poisoning the percentile ranks.
+  const counts = Array.from(rawCounts, (entry, index) => {
+    if (
+      typeof entry !== 'number' ||
+      !Number.isSafeInteger(entry) ||
+      entry < 0
+    ) {
       throw new Error(
         `${label}.counts[${index}] is not a non-negative integer`,
       );
@@ -633,7 +715,7 @@ export interface EventWindowJson {
  * Every `say` carries a token. `epoch` increments when the sender changes
  * rooms and `seq` is the sender's next successful-say counter. Failed say
  * attempts do not consume a seq, so a receiver can count missing sequence
- * numbers inside one (sender, epoch) pair as lost events without mistaking a
+ * numbers inside one (sender, epoch) pair without mistaking a
  * rejected attempt or a room change for a gap. A timed-out attempt that was
  * nevertheless broadcast can repeat its seq on the retry; that shows up as a
  * duplicate, which is ambiguous with a real double delivery, not as a gap.
@@ -647,6 +729,13 @@ export interface EventResultJson {
   readonly saysFailed: number;
   readonly received: number;
   readonly gaps: number;
+  /** Distinct same-epoch observations beyond the first. */
+  readonly comparisons: number;
+  /** Passive listeners stay in their setup rooms even in a moving mix. */
+  readonly listenerUnique: number;
+  readonly listenerGaps: number;
+  /** Accepted measured sends per room, for cross-generator reconciliation. */
+  readonly saysByRoom: Readonly<Record<string, number>>;
   readonly duplicates: number;
   readonly staleRoom: number;
   readonly lateEpoch: number;
@@ -655,17 +744,32 @@ export interface EventResultJson {
   readonly windows: readonly EventWindowJson[];
 }
 
+export interface Disconnects {
+  readonly setup: number;
+  readonly warmup: number;
+  readonly measurement: number;
+}
+
 export interface LoadResultJson {
   readonly version: 1;
   readonly generator: number;
   readonly clients: number;
   readonly senders: number;
+  /** Distinct senders issuing at least one command in the window, including failures. */
+  readonly measuredSenders: number;
   readonly setupMs: number;
   readonly measuredFromMs: number;
   readonly measuredUntilMs: number;
+  readonly senderDisconnects: Disconnects;
+  readonly listenerDisconnects: Disconnects;
+  /** Integral of client occupancy during the measurement window. */
+  readonly roomMs: Readonly<Record<string, number>>;
+  readonly measurementValid: boolean;
   readonly commands: Readonly<Record<CommandName, CommandResultJson>>;
   readonly events: EventResultJson;
   readonly errors: Readonly<Record<string, number>>;
+  /** Initial room occupancy after setup, for actual fanout reporting. */
+  readonly initialRooms: Readonly<Record<string, number>>;
   /** Final room per client, for a cheap sanity check that setup worked. */
   readonly rooms: Readonly<Record<string, number>>;
 }
@@ -679,7 +783,11 @@ function parseCountRecord(
   }
   const result: Record<string, number> = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < 0) {
+    if (
+      typeof entry !== 'number' ||
+      !Number.isSafeInteger(entry) ||
+      entry < 0
+    ) {
       throw new Error(`${label}.${key} is not a non-negative integer`);
     }
     result[key] = entry;
@@ -763,6 +871,10 @@ function parseEventResult(
     saysFailed: readIntegerField(value, 'saysFailed', 'events'),
     received: readIntegerField(value, 'received', 'events'),
     gaps: readIntegerField(value, 'gaps', 'events'),
+    comparisons: readIntegerField(value, 'comparisons', 'events'),
+    listenerUnique: readIntegerField(value, 'listenerUnique', 'events'),
+    listenerGaps: readIntegerField(value, 'listenerGaps', 'events'),
+    saysByRoom: parseCountRecord(value.saysByRoom, 'events.saysByRoom'),
     duplicates: readIntegerField(value, 'duplicates', 'events'),
     staleRoom: readIntegerField(value, 'staleRoom', 'events'),
     lateEpoch: readIntegerField(value, 'lateEpoch', 'events'),
@@ -770,6 +882,81 @@ function parseEventResult(
     histogram: parseHistogramJson(value.histogram, 'events.histogram'),
     windows,
   };
+}
+
+export function totalCounts(counts: Readonly<Record<string, number>>): number {
+  return Object.values(counts).reduce((sum, count) => sum + count, 0);
+}
+
+/** Same invariants on parsed JSON, direct aggregate inputs and merged buckets. */
+export function assertAccounting(data: {
+  readonly commands: Readonly<
+    Record<
+      CommandName,
+      { count: number; errors: number; histogram: { count: number } }
+    >
+  >;
+  readonly events: Omit<EventResultJson, 'histogram' | 'windows'> & {
+    histogram: { count: number };
+  };
+  readonly errors: Readonly<Record<string, number>>;
+}): void {
+  const { commands, events, errors } = data;
+  let failures = 0;
+  for (const name of COMMAND_NAMES) {
+    const command = commands[name];
+    if (command.count !== command.histogram.count) {
+      throw new Error(`commands.${name}.count does not match its histogram`);
+    }
+    failures += command.errors;
+  }
+  if (totalCounts(errors) !== failures) {
+    throw new Error('errors do not match command errors');
+  }
+  if (events.saysAttempted !== events.saysSent + events.saysFailed) {
+    throw new Error('events.saysAttempted does not equal sent plus failed');
+  }
+  if (
+    commands.say.count !== events.saysSent ||
+    commands.say.errors !== events.saysFailed
+  ) {
+    throw new Error('say accounting does not match commands.say');
+  }
+  if (events.saysSent !== totalCounts(events.saysByRoom)) {
+    throw new Error('events.saysSent does not match sends by room');
+  }
+  if (events.received !== events.histogram.count) {
+    throw new Error('events.received does not match its histogram');
+  }
+  // Only same-room frames enter sequence tracking. A late epoch is an
+  // independent diagnostic: the frame can also be a duplicate or fill a hole.
+  const sameRoom = events.received - events.staleRoom;
+  if (
+    events.listenerGaps > events.gaps ||
+    events.listenerUnique + events.duplicates > sameRoom ||
+    events.comparisons + events.duplicates > sameRoom ||
+    events.lateEpoch > sameRoom
+  ) {
+    throw new Error('event checks exceed observed events or gaps');
+  }
+}
+
+function parseDisconnects(
+  value: unknown,
+  label: string,
+  clients: number,
+): Disconnects {
+  if (!isRecord(value)) throw new Error(`${label} is not an object`);
+  const setup = readIntegerField(value, 'setup', label);
+  const warmup = readIntegerField(value, 'warmup', label);
+  const measurement = readIntegerField(value, 'measurement', label);
+  if (setup + warmup + measurement > clients)
+    throw new Error(`${label} exceeds clients`);
+  return { setup, warmup, measurement };
+}
+
+export function disconnected(counts: Disconnects): number {
+  return counts.setup + counts.warmup + counts.measurement;
 }
 
 export function parseLoadResultJson(value: unknown): LoadResultJson {
@@ -788,27 +975,84 @@ export function parseLoadResultJson(value: unknown): LoadResultJson {
   if (measuredUntilMs < measuredFromMs) {
     throw new Error('result measurement window ends before it starts');
   }
+  const generator = readIntegerField(value, 'generator', 'result');
   const clients = readIntegerField(value, 'clients', 'result', 1);
   const senders = readIntegerField(value, 'senders', 'result');
   if (senders > clients) {
     throw new Error(`result senders (${senders}) exceeds clients (${clients})`);
   }
+  const commands = {
+    look: parseCommandResult(commandsRaw.look, 'commands.look'),
+    who: parseCommandResult(commandsRaw.who, 'commands.who'),
+    move: parseCommandResult(commandsRaw.move, 'commands.move'),
+    say: parseCommandResult(commandsRaw.say, 'commands.say'),
+  };
+  const events = parseEventResult(
+    value.events,
+    measuredFromMs,
+    measuredUntilMs,
+  );
+  const errors = parseCountRecord(value.errors, 'errors');
+  const windowSamples = events.windows.reduce(
+    (sum, window) => sum + window.histogram.count,
+    0,
+  );
+  if (windowSamples !== events.received) {
+    throw new Error(
+      `generator ${generator} event windows hold ${windowSamples} samples but it reported events.received=${events.received}`,
+    );
+  }
+  assertAccounting({ commands, events, errors });
+  const senderDisconnects = parseDisconnects(
+    value.senderDisconnects,
+    'senderDisconnects',
+    senders,
+  );
+  const listenerDisconnects = parseDisconnects(
+    value.listenerDisconnects,
+    'listenerDisconnects',
+    clients - senders,
+  );
+  const measuredSenders = readIntegerField(value, 'measuredSenders', 'result');
+  const attempts = COMMAND_NAMES.reduce(
+    (sum, name) => sum + commands[name].count + commands[name].errors,
+    0,
+  );
+  const measurementValid = value.measurementValid;
+  if (
+    typeof measurementValid !== 'boolean' ||
+    measuredSenders > senders ||
+    measuredSenders > attempts ||
+    (measuredSenders === 0 && attempts > 0) ||
+    (measurementValid &&
+      (measuredSenders !== senders ||
+        disconnected(senderDisconnects) + disconnected(listenerDisconnects) >
+          0))
+  ) {
+    throw new Error('invalid result.measurementValid or measuredSenders');
+  }
+  const roomMs = parseCountRecord(value.roomMs, 'roomMs');
+  const initialRooms = parseCountRecord(value.initialRooms, 'initialRooms');
+  const rooms = parseCountRecord(value.rooms, 'rooms');
+  if (totalCounts(initialRooms) !== clients || totalCounts(rooms) !== clients)
+    throw new Error('room counts do not match clients');
   return {
     version: 1,
-    generator: readIntegerField(value, 'generator', 'result'),
+    generator,
     clients,
     senders,
+    measuredSenders,
     setupMs: readNumberField(value, 'setupMs', 'result'),
     measuredFromMs,
     measuredUntilMs,
-    commands: {
-      look: parseCommandResult(commandsRaw.look, 'commands.look'),
-      who: parseCommandResult(commandsRaw.who, 'commands.who'),
-      move: parseCommandResult(commandsRaw.move, 'commands.move'),
-      say: parseCommandResult(commandsRaw.say, 'commands.say'),
-    },
-    events: parseEventResult(value.events, measuredFromMs, measuredUntilMs),
-    errors: parseCountRecord(value.errors, 'errors'),
-    rooms: parseCountRecord(value.rooms, 'rooms'),
+    senderDisconnects,
+    listenerDisconnects,
+    roomMs,
+    measurementValid,
+    commands,
+    events,
+    errors,
+    initialRooms,
+    rooms,
   };
 }

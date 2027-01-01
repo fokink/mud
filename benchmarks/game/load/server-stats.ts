@@ -236,7 +236,7 @@ export function scanSenderSessions(
   }
   return new Set(
     raw
-      .split(',')
+      .split(/[\n,]/)
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0),
   );

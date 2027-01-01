@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   aggregateResults,
   buildSummary,
+  observedGaps,
   printAggregate,
   printEventWindows,
   printServerStats,
@@ -60,6 +61,7 @@ function aggregateOf(options: {
     generator: 0,
     clients: 2,
     senders: 1,
+    measuredSenders: 1,
     setupMs: 1,
     measuredFromMs: FROM_MS,
     measuredUntilMs: FROM_MS + 10_000,
@@ -75,6 +77,10 @@ function aggregateOf(options: {
       saysFailed: 0,
       received: events.count,
       gaps: 0,
+      comparisons: 0,
+      listenerUnique: 0,
+      listenerGaps: 0,
+      saysByRoom: {},
       duplicates: 0,
       staleRoom: 0,
       lateEpoch: 0,
@@ -93,6 +99,11 @@ function aggregateOf(options: {
             ],
     },
     errors: lookErrors === 0 ? {} : { CLIENT_TIMEOUT: lookErrors },
+    senderDisconnects: { setup: 0, warmup: 0, measurement: 0 },
+    listenerDisconnects: { setup: 0, warmup: 0, measurement: 0 },
+    measurementValid: true,
+    initialRooms: { square: 2 },
+    roomMs: {},
     rooms: { square: 2 },
   };
   return aggregateResults([result]);
@@ -213,4 +224,43 @@ describe('latency above the histogram range', () => {
     expect(summary).toContain('room.say p50/p95 >60000.0/>60000.0 ms');
     expect(windows[2]).toEndWith('>60000.0  >60000.0  >60000.0  70000.0');
   });
+});
+
+test('no comparable receiver yields n/a; only fixed rooms can reconcile missing tails', () => {
+  const aggregate = aggregateOf({ lookNs: [1000], eventNs: [1000, 2000] });
+  expect(buildSummary(aggregate, CONFIG)).toContain(
+    'observed sequence gaps n/a',
+  );
+  expect(buildSummary(aggregate, CONFIG)).not.toContain('no event drops');
+  aggregate.events.saysByRoom.square = 3;
+  expect(observedGaps(aggregate, CONFIG)).toBe(1);
+  aggregate.events.duplicates = 1;
+  expect(observedGaps(aggregate, CONFIG)).toBe(2);
+  const moving: MainConfig = {
+    ...CONFIG,
+    shared: { ...CONFIG.shared, mix: [{ command: 'move', weight: 1 }] },
+  };
+  // The listener remains a fixed receiver when senders are moving.
+  expect(observedGaps(aggregate, moving)).toBe(3);
+  aggregate.events.listenerUnique = 1;
+  aggregate.events.gaps = 1;
+  aggregate.events.listenerGaps = 1;
+  expect(observedGaps(aggregate, moving)).toBe(2);
+  aggregate.events.saysByRoom.square = 0;
+  aggregate.events.gaps = 0;
+  aggregate.events.listenerGaps = 0;
+  expect(observedGaps(aggregate, moving)).toBeUndefined();
+  aggregate.events.comparisons = 1;
+  expect(observedGaps(aggregate, moving)).toBe(0);
+});
+
+test('initial and time-weighted window occupancy are distinct from final rooms', () => {
+  const aggregate = aggregateOf({ lookNs: [1000] });
+  aggregate.roomMs.square = 15000;
+  aggregate.roomMs.market = 5000;
+  aggregate.rooms.square = 1;
+  aggregate.rooms.market = 1;
+  expect(lineStarting(aggregateLines(aggregate), '  fanout rooms')).toContain(
+    'initial square 2; mean clients in measurement square 1.50, market 0.50; final square 1, market 1',
+  );
 });

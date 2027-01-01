@@ -10,9 +10,10 @@ import { pumpLines, startPortal, write, writeError } from '../support.ts';
 import type { PortalHandle } from '../support.ts';
 import {
   clientSessionId,
+  generatorAllocation,
+  measurementBudgetMs,
   mixText,
   parseLoadResultJson,
-  senderClientsFor,
 } from './support.ts';
 import type {
   LoadResultJson,
@@ -41,7 +42,6 @@ const PORTAL_ENTRY = join(
 
 const READY_TIMEOUT_MS = 15_000;
 const SETUP_TIMEOUT_MS = 180_000;
-const MEASUREMENT_SLACK_MS = 30_000;
 const GENERATOR_EXIT_TIMEOUT_MS = 10_000;
 const GENERATOR_TERM_WAIT_MS = 3000;
 const GENERATOR_KILL_WAIT_MS = 3000;
@@ -53,8 +53,8 @@ export type LoadPortalOptions =
       readonly serverStats: true;
       /** Benchmark-local Server writes its frame/handler counters here. */
       readonly serverStatsFile: string;
-      /** Session ids of the sender clients, for the handler duration filter. */
-      readonly senderSessions: readonly string[];
+      /** File containing sender Session ids, one per line. */
+      readonly senderSessionsFile: string;
     }
   | { readonly serverStats: false };
 
@@ -72,8 +72,8 @@ export function loadPortalExtraEnv(
     GAME_SLICE_CONTROL: 'health',
     GAME_SLICE_SERVER_ENTRY: options.serverStats ? BENCH_SERVER_ENTRY : '',
     BENCH_SERVER_STATS: options.serverStats ? options.serverStatsFile : '',
-    BENCH_SENDER_SESSIONS: options.serverStats
-      ? options.senderSessions.join(',')
+    BENCH_SENDER_SESSIONS_FILE: options.serverStats
+      ? options.senderSessionsFile
       : '',
   };
 }
@@ -105,20 +105,13 @@ export function planGenerators(
   config: MainConfig,
   resultsDir: string,
 ): readonly GeneratorPlan[] {
-  const base = Math.floor(config.clients / config.generators);
-  const extra = config.clients % config.generators;
   const plans: GeneratorPlan[] = [];
-  let offset = 0;
   for (let index = 0; index < config.generators; index += 1) {
-    const clients = base + (index < extra ? 1 : 0);
     plans.push({
       index,
-      clients,
-      senders: senderClientsFor(offset, clients, config.senders),
-      offset,
+      ...generatorAllocation(config, index),
       resultFile: join(resultsDir, `generator-${index}.json`),
     });
-    offset += clients;
   }
   return plans;
 }
@@ -148,8 +141,9 @@ export interface GeneratorHandle {
 export function spawnGenerator(
   plan: GeneratorPlan,
   url: string,
-  shared: SharedLoadConfig,
+  config: MainConfig,
 ): GeneratorHandle {
+  const { shared } = config;
   const child = Bun.spawn({
     cmd: [process.execPath, 'run', CLIENT_ENTRY],
     stdin: 'pipe',
@@ -167,10 +161,10 @@ export function spawnGenerator(
       LOAD_MIX: mixText(shared.mix),
       LOAD_RUN_TAG: shared.runTag,
       REQUEST_TIMEOUT_MS: String(shared.requestTimeoutMs),
+      LOAD_CLIENTS: String(config.clients),
+      LOAD_SENDERS: String(config.senders),
+      LOAD_GENERATORS: String(config.generators),
       LOAD_GENERATOR_INDEX: String(plan.index),
-      LOAD_GENERATOR_CLIENTS: String(plan.clients),
-      LOAD_GENERATOR_SENDERS: String(plan.senders),
-      LOAD_GENERATOR_OFFSET: String(plan.offset),
       LOAD_GENERATOR_RESULT: plan.resultFile,
     },
   });
@@ -278,8 +272,7 @@ export async function collectResults(
   generators: readonly GeneratorHandle[],
   shared: SharedLoadConfig,
 ): Promise<readonly LoadResultJson[]> {
-  const deadlineMs =
-    (shared.warmupSec + shared.durationSec) * 1000 + MEASUREMENT_SLACK_MS;
+  const deadlineMs = measurementBudgetMs(shared);
   return Promise.all(
     generators.map(async (handle) => {
       await withDeadline(

@@ -81,6 +81,25 @@ describe('say sequence accounting', () => {
     expect(arrival).toEqual({ gap: 2, duplicate: false, lateEpoch: false });
   });
 
+  test('an epoch first seen late still deduplicates and closes holes without replacing the latest epoch', () => {
+    const seen = new Map<string, SenderArrivals>();
+    observeArrival(seen, 'sender', 3, 3);
+    const late = [0, 2, 1, 0].map((seq) =>
+      observeArrival(seen, 'sender', 1, seq),
+    );
+    expect(late).toEqual([
+      { gap: 0, duplicate: false, lateEpoch: true },
+      { gap: 1, duplicate: false, lateEpoch: true },
+      { gap: -1, duplicate: false, lateEpoch: true },
+      { gap: 0, duplicate: true, lateEpoch: true },
+    ]);
+    expect(observeArrival(seen, 'sender', 3, 3)).toEqual({
+      gap: 0,
+      duplicate: true,
+      lateEpoch: false,
+    });
+  });
+
   test('a sender epoch change re-bases tracking instead of reporting a gap', () => {
     const seen = new Map<string, SenderArrivals>();
     observeArrival(seen, 'sender', 0, 7);
@@ -90,4 +109,19 @@ describe('say sequence accounting', () => {
     expect(restart).toEqual({ gap: 0, duplicate: false, lateEpoch: false });
     expect(late).toEqual({ gap: 0, duplicate: false, lateEpoch: true });
   });
+});
+
+test('out-of-order arrivals fill holes, even before the first observed sequence', () => {
+  const seen = new Map<string, SenderArrivals>();
+  const arrivals = [3, 0, 2, 1, 1].map((seq) =>
+    observeArrival(seen, 'sender', 0, seq),
+  );
+  expect(arrivals.map((entry) => entry.gap)).toEqual([0, 2, -1, -1, 0]);
+  expect(arrivals.map((entry) => entry.duplicate)).toEqual([
+    false,
+    false,
+    false,
+    false,
+    true,
+  ]);
 });

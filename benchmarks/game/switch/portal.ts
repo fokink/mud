@@ -4,7 +4,11 @@ import { WsTransport } from '@fokink/mud-connector-ws';
 import { ConnectionLayer, IpcExecutor, spawnBunServer } from '@fokink/mud-core';
 
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS } from '../../../packages/core/src/shared/budget.ts';
-import { messageOf } from '../../../packages/core/src/shared/validation.ts';
+import {
+  isRecord,
+  messageOf,
+} from '../../../packages/core/src/shared/validation.ts';
+import { stopSwitchPortal } from './shutdown.ts';
 
 /**
  * The benchmark Portal: the same assembly as `examples/game-slice/src/portal.ts`
@@ -41,6 +45,14 @@ function writeError(line: string): void {
   process.stderr.write(`${line}\n`);
 }
 
+function readVersion(value: unknown): 'v1' | 'v2' | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const version = value.version;
+  return version === 'v1' || version === 'v2' ? version : undefined;
+}
+
 function json(status: number, body: Record<string, unknown>): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -48,14 +60,16 @@ function json(status: number, body: Record<string, unknown>): Response {
   });
 }
 
+const spawnServer = (version: 'v1' | 'v2') =>
+  spawnBunServer({
+    command: [process.execPath, 'run', SERVER_ENTRY, version],
+  });
+
 async function main(): Promise<void> {
   const portalPort = readPort('PORTAL_PORT', DEFAULT_PORTAL_PORT);
 
   const executor = new IpcExecutor({
-    spawn: () =>
-      spawnBunServer({
-        command: [process.execPath, 'run', SERVER_ENTRY],
-      }),
+    spawn: () => spawnServer('v1'),
     timeoutMs: 5000,
     startTimeoutMs: 10_000,
     shutdownTimeoutMs: DEFAULT_SHUTDOWN_TIMEOUT_MS,
@@ -90,18 +104,20 @@ async function main(): Promise<void> {
           headers: { allow: 'POST' },
         });
       }
+      const version = readVersion(await request.json().catch(() => undefined));
+      if (version === undefined) {
+        return json(400, {
+          ok: false,
+          error: 'body must be {"version":"v1"|"v2"}',
+        });
+      }
       if (switching) {
         return json(409, { ok: false, error: 'a switch is already running' });
       }
       switching = true;
       const startedAt = Bun.nanoseconds();
       try {
-        await executor.switchTo({
-          spawn: () =>
-            spawnBunServer({
-              command: [process.execPath, 'run', SERVER_ENTRY],
-            }),
-        });
+        await executor.switchTo({ spawn: () => spawnServer(version) });
         return json(200, {
           ok: true,
           durationNs: Bun.nanoseconds() - startedAt,
@@ -118,6 +134,11 @@ async function main(): Promise<void> {
     },
   });
 
+  const stop = () =>
+    stopSwitchPortal(
+      () => control.stop(true),
+      () => layer.stop(),
+    );
   let stopping = false;
   const lifetime = Promise.withResolvers<void>();
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
@@ -127,8 +148,7 @@ async function main(): Promise<void> {
     stopping = true;
     write(`portal: shutting down (${signal})`);
     try {
-      await control.stop(true);
-      await layer.stop();
+      await stop();
       process.exitCode = 0;
     } catch (error) {
       writeError(`portal: shutdown failed: ${messageOf(error)}`);
@@ -147,18 +167,16 @@ async function main(): Promise<void> {
   try {
     await layer.start();
   } catch (error) {
-    await control.stop(true);
+    await stop();
     throw error;
   }
   const boundPort = transport.port;
   if (boundPort === undefined) {
-    await control.stop(true);
-    await layer.stop().catch(() => undefined);
+    await stop();
     throw new Error('transport started without binding a port');
   }
   if (typeof control.port !== 'number') {
-    await control.stop(true);
-    await layer.stop().catch(() => undefined);
+    await stop();
     throw new Error('control endpoint started without binding a port');
   }
   write(`portal: listening on ws://127.0.0.1:${boundPort}/`);

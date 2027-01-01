@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import {
   createJsonLogger,
   createProcessChannel,
@@ -33,11 +35,16 @@ const ipcStats: MutableIpcStats = {
 const handlerStats: MutableHandlerStats = { completed: 0, failed: 0 };
 const durationHistogram = new Histogram();
 const statsFile = process.env.BENCH_SERVER_STATS?.trim();
-const senders = scanSenderSessions(process.env.BENCH_SENDER_SESSIONS);
+const senderSessionsFile = process.env.BENCH_SENDER_SESSIONS_FILE?.trim();
+const senderSessions = scanSenderSessions(
+  senderSessionsFile === undefined || senderSessionsFile.length === 0
+    ? undefined
+    : readFileSync(senderSessionsFile, 'utf8'),
+);
 
 const logger = createRecordingLogger(
   createJsonLogger({ bindings: { component: 'bench-server' } }),
-  senders,
+  senderSessions,
   handlerStats,
   durationHistogram,
 );

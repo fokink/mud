@@ -19,11 +19,16 @@ import {
   COMMAND_NAMES,
   EVENT_WINDOW_MS,
   Histogram,
-  maxEventWindowIndex,
+  assertAccounting,
+  disconnected,
+  totalCounts,
+  parseLoadResultJson,
+  roomForIndex,
   mixText,
 } from './support.ts';
 import type {
   CommandName,
+  Disconnects,
   LatencySummary,
   LoadResultJson,
   Percentile,
@@ -55,6 +60,10 @@ export interface AggregateEvents {
   saysFailed: number;
   received: number;
   gaps: number;
+  comparisons: number;
+  listenerUnique: number;
+  listenerGaps: number;
+  readonly saysByRoom: Record<string, number>;
   duplicates: number;
   staleRoom: number;
   lateEpoch: number;
@@ -72,6 +81,8 @@ export interface Aggregate {
   readonly commands: Record<CommandName, AggregateCommand>;
   readonly events: AggregateEvents;
   readonly errors: Record<string, number>;
+  readonly roomMs: Record<string, number>;
+  readonly initialRooms: Record<string, number>;
   readonly rooms: Record<string, number>;
 }
 
@@ -90,6 +101,10 @@ export function aggregateResults(
     saysFailed: 0,
     received: 0,
     gaps: 0,
+    comparisons: 0,
+    listenerUnique: 0,
+    listenerGaps: 0,
+    saysByRoom: {},
     duplicates: 0,
     staleRoom: 0,
     lateEpoch: 0,
@@ -106,10 +121,20 @@ export function aggregateResults(
     commands,
     events,
     errors: {},
+    roomMs: {},
+    initialRooms: {},
     rooms: {},
   };
   const eventWindows = new Map<number, AggregateEventWindow>();
-  for (const result of results) {
+  for (const input of results) {
+    // Direct callers must satisfy the same per-generator checks as result
+    // files, including bucket sums before any histograms can mask each other.
+    const result = parseLoadResultJson(input);
+    if (!result.measurementValid) {
+      throw new Error(
+        `generator ${result.generator} reported an invalid measurement`,
+      );
+    }
     aggregate.generators += 1;
     aggregate.clients += result.clients;
     aggregate.senders += result.senders;
@@ -134,31 +159,15 @@ export function aggregateResults(
     events.saysFailed += partEvents.saysFailed;
     events.received += partEvents.received;
     events.gaps += partEvents.gaps;
+    events.comparisons += partEvents.comparisons;
+    events.listenerUnique += partEvents.listenerUnique;
+    events.listenerGaps += partEvents.listenerGaps;
     events.duplicates += partEvents.duplicates;
     events.staleRoom += partEvents.staleRoom;
     events.lateEpoch += partEvents.lateEpoch;
     events.unparsed += partEvents.unparsed;
     events.histogram.mergeJson(partEvents.histogram);
-    const maximum = maxEventWindowIndex(
-      result.measuredFromMs,
-      result.measuredUntilMs,
-    );
-    let windowSamples = 0;
     for (const part of partEvents.windows) {
-      if (part.index > maximum) {
-        throw new Error(
-          `generator ${result.generator} event window ${part.index} exceeds its measurement window (max ${maximum})`,
-        );
-      }
-      const expectedFromMs =
-        result.measuredFromMs + part.index * EVENT_WINDOW_MS;
-      const expectedUntilMs = expectedFromMs + EVENT_WINDOW_MS;
-      if (part.fromMs !== expectedFromMs || part.untilMs !== expectedUntilMs) {
-        throw new Error(
-          `generator ${result.generator} event window ${part.index} spans ${part.fromMs}-${part.untilMs} ms, expected ${expectedFromMs}-${expectedUntilMs} ms from its measurement start`,
-        );
-      }
-      windowSamples += part.histogram.count;
       const known = eventWindows.get(part.index);
       if (known === undefined) {
         const histogram = new Histogram();
@@ -178,17 +187,11 @@ export function aggregateResults(
         known.histogram.mergeJson(part.histogram);
       }
     }
-    if (windowSamples !== partEvents.received) {
-      throw new Error(
-        `generator ${result.generator} event windows hold ${windowSamples} samples but it reported ${partEvents.received} received events`,
-      );
-    }
-    for (const [code, count] of Object.entries(result.errors)) {
-      aggregate.errors[code] = (aggregate.errors[code] ?? 0) + count;
-    }
-    for (const [room, count] of Object.entries(result.rooms)) {
-      aggregate.rooms[room] = (aggregate.rooms[room] ?? 0) + count;
-    }
+    mergeCounts(aggregate.errors, result.errors);
+    mergeCounts(aggregate.initialRooms, result.initialRooms);
+    mergeCounts(aggregate.rooms, result.rooms);
+    mergeCounts(aggregate.roomMs, result.roomMs);
+    mergeCounts(events.saysByRoom, partEvents.saysByRoom);
   }
   if (
     !Number.isFinite(aggregate.measuredFromMs) ||
@@ -219,6 +222,13 @@ export function aggregateResults(
     windows.push(known);
   }
   events.eventWindows = windows;
+  assertAccounting(aggregate);
+  if (
+    windows.reduce((sum, window) => sum + window.histogram.count, 0) !==
+    events.received
+  ) {
+    throw new Error('aggregate event window count mismatch');
+  }
   return aggregate;
 }
 
@@ -229,8 +239,60 @@ function successCount(aggregate: Aggregate): number {
   );
 }
 
-function errorCount(counts: Readonly<Record<string, number>>): number {
-  return Object.values(counts).reduce((sum, value) => sum + value, 0);
+function mergeCounts(
+  target: Record<string, number>,
+  source: Readonly<Record<string, number>>,
+): void {
+  for (const [key, count] of Object.entries(source))
+    target[key] = (target[key] ?? 0) + count;
+}
+
+/** Compare accepted sends with distinct arrivals at fixed receivers. For
+ * mobile receivers only gaps inside a common sender/room epoch are observable. */
+export function observedGaps(
+  aggregate: Aggregate,
+  config: MainConfig,
+): number | undefined {
+  const { events, initialRooms } = aggregate;
+  const moving = config.shared.mix.some(
+    (entry) => entry.command === 'move' && entry.weight > 0,
+  );
+  let expected = 0;
+  if (moving) {
+    // Setup verified the room of every client. Only passive listeners are
+    // guaranteed not to move, and none of them can be the sender.
+    for (let index = config.senders; index < config.clients; index += 1) {
+      const room = roomForIndex(index, config.shared.roomSize);
+      expected += events.saysByRoom[room] ?? 0;
+    }
+    if (expected === 0 && events.comparisons === 0) return undefined;
+    const missing = Math.max(
+      events.listenerGaps,
+      expected - events.listenerUnique,
+    );
+    return events.gaps - events.listenerGaps + missing;
+  }
+  for (const [room, count] of Object.entries(events.saysByRoom)) {
+    expected += count * Math.max(0, (initialRooms[room] ?? 0) - 1);
+  }
+  if (expected === 0) return undefined;
+  // Wrong-room arrivals are latency samples, but never enter deduplication
+  // and cannot stand in for a delivery to a fixed same-room receiver.
+  const unique = events.received - events.staleRoom - events.duplicates;
+  return Math.max(events.gaps, expected - unique);
+}
+
+function gapText(aggregate: Aggregate, config: MainConfig): string {
+  const gaps = observedGaps(aggregate, config);
+  return `observed sequence gaps ${gaps === undefined ? 'n/a' : integerText(gaps)}`;
+}
+
+function connectionText(
+  label: string,
+  count: number,
+  closed: Disconnects,
+): string {
+  return `${label} setup/warmup/measurement ${closed.setup}/${closed.warmup}/${closed.measurement}, alive ${count - disconnected(closed)}/${count}`;
 }
 
 // An empty histogram summarizes to zeros, which would read as instant replies.
@@ -258,7 +320,7 @@ export function printPerGenerator(results: readonly LoadResultJson[]): void {
       0,
     );
     write(
-      `  ${result.generator}: clients ${integerText(result.clients)} (senders ${integerText(result.senders)}, listeners ${integerText(result.clients - result.senders)}), setup ${(result.setupMs / 1000).toFixed(2)} s, window ${((result.measuredUntilMs - result.measuredFromMs) / 1000).toFixed(2)} s, ops ${integerText(successes)}, errors ${integerText(errorCount(result.errors))}`,
+      `  ${result.generator}: clients ${integerText(result.clients)} (senders ${integerText(result.senders)}, listeners ${integerText(result.clients - result.senders)}), setup ${(result.setupMs / 1000).toFixed(2)} s, window ${((result.measuredUntilMs - result.measuredFromMs) / 1000).toFixed(2)} s, ops ${integerText(successes)}, errors ${integerText(totalCounts(result.errors))}, disconnects: ${connectionText('senders', result.senders, result.senderDisconnects)}; ${connectionText('listeners', result.clients - result.senders, result.listenerDisconnects)}; measured senders ${result.measuredSenders}/${result.senders}; valid ${result.measurementValid}`,
     );
   }
 }
@@ -271,7 +333,7 @@ export function printAggregate(
   const windowMs = aggregate.measuredUntilMs - aggregate.measuredFromMs;
   const windowNs = windowMs * 1e6;
   const successes = successCount(aggregate);
-  const totalErrors = errorCount(aggregate.errors);
+  const totalErrors = totalCounts(aggregate.errors);
 
   emit(
     `\nresults (senders ${integerText(aggregate.senders)}, listeners ${integerText(aggregate.clients - aggregate.senders)}, warmup excluded, union measurement window ${(windowMs / 1000).toFixed(2)} s):`,
@@ -300,18 +362,14 @@ export function printAggregate(
     `  room.say  attempted ${integerText(events.saysAttempted)}  sent ${integerText(events.saysSent)}  failed ${integerText(events.saysFailed)}  received ${integerText(events.received)}  deliveries/say ${perSay}  latency ms: ${histogramLatencyText(eventSummary)}`,
   );
   emit(
-    `  event checks: within-epoch gaps ${integerText(events.gaps)}, duplicates ${integerText(events.duplicates)} (a retried timed-out say, ambiguous with double delivery, not loss), receiver-moved ${integerText(events.staleRoom)}, late-epoch ${integerText(events.lateEpoch)}, unparsed ${integerText(events.unparsed)}`,
+    `  event checks: ${gapText(aggregate, config)}, duplicates ${integerText(events.duplicates)} (a retried timed-out say, ambiguous with double delivery, not loss), receiver-moved ${integerText(events.staleRoom)}, late-epoch ${integerText(events.lateEpoch)}, unparsed ${integerText(events.unparsed)} (by measurement arrival time)`,
   );
   printEventWindows(events.eventWindows, aggregate.measuredFromMs, emit);
 
   const queueFull = aggregate.errors.FRAMEWORK_QUEUE_FULL ?? 0;
   const timeouts = aggregate.errors.CLIENT_TIMEOUT ?? 0;
-  const dropText =
-    events.gaps === 0
-      ? 'no event drops detected (no within-epoch sequence gaps)'
-      : `${integerText(events.gaps)} event gaps (drops detected)`;
   emit(
-    `  stress: queue-full ${integerText(queueFull)}, client timeouts ${integerText(timeouts)}; ${dropText}`,
+    `  stress: queue-full ${integerText(queueFull)}, client timeouts ${integerText(timeouts)}`,
   );
 
   const codes = Object.entries(aggregate.errors).toSorted(
@@ -320,11 +378,11 @@ export function printAggregate(
   emit(
     `  errors by code: ${codes.length === 0 ? 'none' : codes.map(([code, count]) => `${code} ${integerText(count)}`).join(', ')}`,
   );
-  const rooms = Object.entries(aggregate.rooms).toSorted(
-    (left, right) => right[1] - left[1],
+  const occupancy = Object.entries(aggregate.roomMs).map(
+    ([room, ms]) => `${room} ${(ms / windowMs).toFixed(2)}`,
   );
   emit(
-    `  final rooms: ${rooms.length === 0 ? 'none' : rooms.map(([room, count]) => `${room} ${integerText(count)}`).join(', ')}`,
+    `  fanout rooms: initial ${roomCountsText(aggregate.initialRooms)}; mean clients in measurement ${windowMs > 0 && occupancy.length > 0 ? occupancy.join(', ') : 'n/a'}; final ${roomCountsText(aggregate.rooms)}`,
   );
   emit(
     `  latency percentiles are histogram bucket upper bounds (5% relative width), or a lower bound marked '>' for a rank above the 60 s top edge; room.say times use Date.now (1 ms resolution); mix ${mixText(config.shared.mix)}`,
@@ -452,11 +510,22 @@ export function printResources(report: ResourceReport): void {
   write(`  ${pidTraceText(report.portal)}`);
   if (!report.serverSeen || report.serverPid === undefined) {
     write(
-      '  server: no "server process ready" pid in the Portal log; RSS/fd skipped',
+      '  server: no authorised Server pid in the Portal log; RSS/fd skipped',
     );
   } else {
     write(`  ${pidTraceText(report.server)} (pid ${report.serverPid})`);
   }
+}
+
+function roomCountsText(rooms: Readonly<Record<string, number>>): string {
+  const entries = Object.entries(rooms).toSorted(
+    (left, right) => right[1] - left[1],
+  );
+  return entries.length === 0
+    ? 'none'
+    : entries
+        .map(([room, count]) => `${room} ${integerText(count)}`)
+        .join(', ');
 }
 
 function medianAndTailText(summary: LatencySummary): string {
@@ -472,9 +541,5 @@ export function buildSummary(aggregate: Aggregate, config: MainConfig): string {
   const move = aggregate.commands.move.histogram.summary();
   const say = aggregate.commands.say.histogram.summary();
   const event = aggregate.events.histogram.summary();
-  const drops =
-    aggregate.events.gaps === 0
-      ? 'no event drops detected (sequence gaps 0)'
-      : `${integerText(aggregate.events.gaps)} event gaps`;
-  return `summary: ${integerText(config.clients)} clients (${integerText(config.senders)} senders, ${integerText(config.clients - config.senders)} listeners), ${config.shared.mode}, ${integerText(successes)} successful ops in ${(windowMs / 1000).toFixed(1)} s = ${throughputText(successes, windowMs * 1e6)}; look p50/p95 ${medianAndTailText(look)}; move p50/p95 ${medianAndTailText(move)}; say p50/p95 ${medianAndTailText(say)}; room.say p50/p95 ${medianAndTailText(event)}; errors ${integerText(errorCount(aggregate.errors))}; ${drops}; numbers are observations, not assertions`;
+  return `summary: ${integerText(config.clients)} clients (${integerText(config.senders)} senders, ${integerText(config.clients - config.senders)} listeners), ${config.shared.mode}, initial rooms ${roomCountsText(aggregate.initialRooms)}, final rooms ${roomCountsText(aggregate.rooms)}, ${integerText(successes)} successful ops in ${(windowMs / 1000).toFixed(1)} s = ${throughputText(successes, windowMs * 1e6)}; look p50/p95 ${medianAndTailText(look)}; move p50/p95 ${medianAndTailText(move)}; say p50/p95 ${medianAndTailText(say)}; room.say p50/p95 ${medianAndTailText(event)}; errors ${integerText(totalCounts(aggregate.errors))}; ${gapText(aggregate, config)}; numbers are observations, not assertions`;
 }

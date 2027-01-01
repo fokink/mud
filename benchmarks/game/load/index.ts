@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -161,7 +161,6 @@ async function main(): Promise<void> {
   try {
     dirs = prepareDirectories(config);
     const plans = planGenerators(config, dirs.resultsDir);
-    const senderSessions = senderSessionIds(plans);
     write(
       `data dir: ${dirs.dataDir ?? 'not used (external Portal)'}${dirs.userDataDir ? ' (LOAD_DATA_DIR; never removed)' : ''}`,
     );
@@ -179,10 +178,12 @@ async function main(): Promise<void> {
       }
       if (config.serverStats) {
         serverStatsFile = join(dirs.resultsDir, 'server-stats.json');
+        const senderSessionsFile = join(dirs.resultsDir, 'sender-sessions.txt');
+        writeFileSync(senderSessionsFile, senderSessionIds(plans).join('\n'));
         portal = await startLoadPortal(dirs.dataDir, config.shared, {
           serverStats: true,
           serverStatsFile,
-          senderSessions,
+          senderSessionsFile,
         });
       } else {
         portal = await startLoadPortal(dirs.dataDir, config.shared, {
@@ -204,7 +205,7 @@ async function main(): Promise<void> {
     );
     const setupStartedMs = Date.now();
     for (const plan of plans) {
-      generators.push(spawnGenerator(plan, url, config.shared));
+      generators.push(spawnGenerator(plan, url, config));
     }
     await waitForReady(generators);
     write(
@@ -221,6 +222,11 @@ async function main(): Promise<void> {
 
     const results = await collectResults(generators, config.shared);
     printPerGenerator(results);
+    if (results.some((result) => !result.measurementValid)) {
+      throw new Error(
+        'invalid measurement: disconnected clients or a sender issued no command in the measurement window',
+      );
+    }
     const aggregate = aggregateResults(results);
     printAggregate(aggregate, config);
     summary = buildSummary(aggregate, config);
