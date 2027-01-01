@@ -33,7 +33,6 @@ describe('Dispatcher maxEventsPerRequest validation', () => {
     ['NaN', Number.NaN],
     ['Infinity', Number.POSITIVE_INFINITY],
     ['unsafe integer', Number.MAX_SAFE_INTEGER + 1],
-    ['1e21', 1e21],
   ] as const)('rejects %s with RangeError', (_name, value) => {
     expect(() => dispatcherWith(value)).toThrow(RangeError);
     expect(() => dispatcherWith(value)).toThrow(

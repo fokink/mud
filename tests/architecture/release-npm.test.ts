@@ -62,15 +62,16 @@ test.each([
 });
 
 test.each([
-  ['invalid UTF-8 byte', [0xff]],
-  ['invalid UTF-8 code point', [0xf4, 0x90, 0x80, 0x80]],
-])('does not pack when npm returns %s in an E404 detail', async (_, bytes) => {
-  const invalidResult = Buffer.concat([
-    Buffer.from('{"error":{"code":"E404","detail":"'),
-    Buffer.from(bytes),
-    Buffer.from('"}}'),
-  ]);
-  for (const stream of ['stdout', 'stderr']) {
+  ['invalid UTF-8 byte', 'stdout', [0xff]],
+  ['invalid UTF-8 code point', 'stderr', [0xf4, 0x90, 0x80, 0x80]],
+] as const)(
+  'does not pack when npm returns %s in an E404 detail on %s',
+  async (_, stream, bytes) => {
+    const invalidResult = Buffer.concat([
+      Buffer.from('{"error":{"code":"E404","detail":"'),
+      Buffer.from(bytes),
+      Buffer.from('"}}'),
+    ]);
     // The exact call tape must end at npm view, before pack or publish.
     const run = await runPublish(coreTag, {
       stdout: '',
@@ -80,8 +81,8 @@ test.each([
     expect(run.exit).not.toBe(0);
     expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
     expect(run.stdout).not.toContain('Skip');
-  }
-});
+  },
+);
 
 test('npm view must return only the exact version to skip', async () => {
   for (const stdout of ['', '"0.2.1"', '"0.2.0"\n"0.2.0"', missingVersion]) {

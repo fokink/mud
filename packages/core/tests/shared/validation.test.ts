@@ -191,7 +191,6 @@ type Invalid = readonly [unknown, typeof RangeError | typeof TypeError];
 const POSITIVE_INTEGER_INVALID: readonly Invalid[] = [
   [0, RangeError],
   [-1, RangeError],
-  [1.5, RangeError],
   [Number.NaN, RangeError],
   [Number.POSITIVE_INFINITY, RangeError],
   [Number.NEGATIVE_INFINITY, RangeError],
@@ -225,6 +224,7 @@ describe('assertPositiveInteger', () => {
   });
 
   test('names the received scalar in the rejection', () => {
+    expect(() => assertPositiveInteger(1.5, 'count')).toThrow(RangeError);
     expect(() => assertPositiveInteger(1.5, 'count')).toThrow(
       'count must be a positive integer, got 1.5',
     );
@@ -306,8 +306,6 @@ const TIMER_DELAY_INVALID: readonly Invalid[] = [
   [Number.NaN, RangeError],
   [Number.POSITIVE_INFINITY, RangeError],
   [Number.NEGATIVE_INFINITY, RangeError],
-  [MAX_TIMER_DELAY_MS + 1, RangeError],
-  ['100', TypeError],
   [null, TypeError],
   [undefined, TypeError],
 ];
@@ -327,12 +325,15 @@ describe('assertTimerDelay', () => {
   });
 
   test('states the timer ceiling separately from the lower bound', () => {
-    expect(() => assertTimerDelay(MAX_TIMER_DELAY_MS + 1, 'delay')).toThrow(
-      `delay must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${MAX_TIMER_DELAY_MS + 1}`,
+    const tooLong = MAX_TIMER_DELAY_MS + 1;
+    expect(() => assertTimerDelay(tooLong, 'delay')).toThrow(RangeError);
+    expect(() => assertTimerDelay(tooLong, 'delay')).toThrow(
+      `delay must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${tooLong}`,
     );
   });
 
   test('describes a non-number without serializing it', () => {
+    expect(() => assertTimerDelay('100', 'delay')).toThrow(TypeError);
     expect(() => assertTimerDelay('100', 'delay')).toThrow(
       'delay must be a finite number of at least 1, got string "100"',
     );

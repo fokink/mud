@@ -41,20 +41,15 @@ describe('unmetRequirements transactions', () => {
 
 describe('unmetRequirements concurrency', () => {
   test.each([
-    ['single', 'single', []],
-    [
-      'single',
-      'pooled',
-      ['concurrency: needs pooled, backend declares single'],
-    ],
-    ['pooled', 'single', []],
-    ['pooled', 'pooled', []],
-  ] as const)('declares %s, requires %s', (declared, required, expected) => {
+    ['single', 'single'],
+    ['pooled', 'single'],
+    ['pooled', 'pooled'],
+  ] as const)('accepts %s when %s is required', (declared, required) => {
     const result = unmet(backend({ concurrency: declared }), {
       concurrency: required,
     });
 
-    expect(result).toEqual([...expected]);
+    expect(result).toEqual([]);
   });
 
   test('requiring pooled on a single backend is unmet', () => {

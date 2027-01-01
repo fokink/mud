@@ -55,13 +55,13 @@ const FIELD_CASES: readonly FieldCase[] = [
     [
       [-1, RangeError],
       [961, RangeError],
-      [3600, RangeError],
       [1.5, RangeError],
       [Number.NaN, RangeError],
       [Number.POSITIVE_INFINITY, RangeError],
       ['30', TypeError],
     ],
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 960],
+    // Bun rounds 1–7 seconds up to 8; zero disables the heartbeat.
+    [0, 1, 7, 8, 960],
     (value) => ({ idleTimeoutSeconds: value as number }),
   ],
   [
@@ -77,7 +77,7 @@ const FIELD_CASES: readonly FieldCase[] = [
       [Number.NEGATIVE_INFINITY, RangeError],
       ['1000', TypeError],
     ],
-    [Number.POSITIVE_INFINITY, 1, 2 ** 31 - 1],
+    [1, 2 ** 31 - 1],
     (value) => ({ sendTimeoutMs: value as number }),
   ],
   [

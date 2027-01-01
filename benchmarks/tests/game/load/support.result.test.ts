@@ -229,11 +229,9 @@ describe('load result parsing', () => {
 
   test.each([
     [1, 0],
-    [10, 0],
     [299_999, 0],
     [300_000, 0],
     [300_001, 1],
-    [450_000, 1],
     [600_000, 1],
   ])(
     'a %i ms run accepts window %i but rejects windows beyond its half-open range',

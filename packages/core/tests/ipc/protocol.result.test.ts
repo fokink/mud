@@ -69,25 +69,19 @@ describe('parseIpcMessage', () => {
   test.each([
     ['an unknown session change type', { type: 'rebind' }, 'bind'],
     ['a session change that is not an object', 'bind', 'sessionChange'],
+    ['a bind change without a session id', { type: 'bind' }, 'sessionId'],
+    [
+      'an empty session id on a success bind change',
+      { type: 'bind', sessionId: '' },
+      'non-empty string',
+    ],
+    [
+      'a non-string session id on a success bind change',
+      { type: 'bind', sessionId: 7 },
+      'sessionId',
+    ],
   ] as const)('rejects %s', (_case, sessionChange, reason) => {
     expectRejected({ ...successResult, sessionChange }, reason);
-  });
-
-  test('rejects a bind change without a usable session id', () => {
-    expectRejected(
-      {
-        ...successResult,
-        sessionChange: { type: 'bind' },
-      },
-      'sessionId',
-    );
-    expectRejected(
-      {
-        ...successResult,
-        sessionChange: { type: 'bind', sessionId: '' },
-      },
-      'non-empty string',
-    );
   });
 
   test('rejects an unbind change that carries a session id', () => {
@@ -225,19 +219,6 @@ describe('parseIpcMessage', () => {
       expect(failed.message.requestSessionId).toBeUndefined();
     }
   });
-
-  test.each([
-    ['an empty', '', 'non-empty string'],
-    ['a non-string', 7, 'sessionId'],
-  ] as const)(
-    'rejects %s session id on a success bind change',
-    (_case, sessionId, reason) => {
-      expectRejected(
-        { ...successResult, sessionChange: { type: 'bind', sessionId } },
-        reason,
-      );
-    },
-  );
 
   test.each([
     ['a result without ok', {}, 'ok'],
