@@ -178,6 +178,102 @@ test('minimal client times out a handshake with no response', async () => {
   }
 }, 10_000);
 
+test('minimal client rejects an empty normalized player name before login', async () => {
+  const codec = new JsonCodec();
+  const methods: string[] = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(request, listener) {
+      return listener.upgrade(request)
+        ? undefined
+        : new Response('upgrade required', { status: 400 });
+    },
+    websocket: {
+      message(_socket, raw) {
+        methods.push(codec.decode(raw).method);
+      },
+    },
+  });
+  try {
+    const client = Bun.spawn({
+      cmd: [process.execPath, 'run', CLIENT],
+      env: { PORTAL_PORT: String(server.port), PLAYER_NAME: '   ' },
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 2000,
+      killSignal: 'SIGKILL',
+    });
+    const [exitCode, stderr] = await Promise.all([
+      client.exited,
+      new Response(client.stderr).text(),
+    ]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain('PLAYER_NAME must be a non-empty string');
+    expect(methods).toEqual([]);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test('minimal login ignores a legacy row whose Session id collides with the new name', async () => {
+  await using resources = new AsyncDisposableStack();
+  const { logger } = recordingLogger();
+  const startup = new ServerStartup({
+    logger,
+    onFailure: () => undefined,
+    options: {
+      createBackend: async () => {
+        const backend = await openPlayersBackend(':memory:');
+        await backend.transaction((tx) =>
+          tx.execute(
+            'INSERT INTO players (name, session_id, logged_in_at) VALUES (?, ?, ?)',
+            ['legacy', 'player:alice:uuid', new Date().toISOString()],
+          ),
+        );
+        return backend;
+      },
+      extensions: [playersExtension()],
+      timeoutMs: 5000,
+    },
+  });
+  resources.defer(() => startup.resources.close(5000));
+  const { runtime } = await startup.run();
+  const transport = new FakeTransport();
+  const layer = new ConnectionLayer({
+    logger,
+    transport,
+    executor: localExecutor(runtime.dispatcher),
+  });
+  await layer.start();
+  resources.defer(() => layer.stop());
+  transport.connect('new');
+  const loginId = 'new:login';
+  await transport.receive(
+    'new',
+    JSON.stringify({
+      id: loginId,
+      method: 'player.login',
+      payload: { name: 'alice:uuid' },
+    }),
+  );
+  expect(lastFrame(transport, 'new')).toMatchObject({
+    id: loginId,
+    ok: true,
+    result: { player: 'alice:uuid', sessionId: 'player:alice:uuid' },
+  });
+  const whoamiId = 'new:whoami';
+  await transport.receive(
+    'new',
+    JSON.stringify({ id: whoamiId, method: 'player.whoami' }),
+  );
+  expect(lastFrame(transport, 'new')).toMatchObject({
+    id: whoamiId,
+    ok: true,
+    result: { player: 'alice:uuid', sessionId: 'player:alice:uuid' },
+  });
+});
+
 test('same-name minimal login takes over the route instead of leaving a null player', async () => {
   await using resources = new AsyncDisposableStack();
   const { logger } = recordingLogger();

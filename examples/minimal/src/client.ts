@@ -102,6 +102,10 @@ function requireOk(response: WireResponse, method: string): OkResponse {
 }
 
 async function main(): Promise<void> {
+  const playerName = PLAYER_NAME.trim();
+  if (playerName.length === 0) {
+    throw new Error('PLAYER_NAME must be a non-empty string');
+  }
   const port = readPort('PORTAL_PORT');
   const url = `ws://127.0.0.1:${port}/`;
   const socket = new WebSocket(url);
@@ -180,11 +184,11 @@ async function main(): Promise<void> {
     write(`client: connected to ${url}`);
 
     const login = requireOk(
-      await request('player.login', { name: PLAYER_NAME }),
+      await request('player.login', { name: playerName }),
       'player.login',
     );
     const sessionId = readResultString(login.result, 'sessionId');
-    if (readResultString(login.result, 'player') !== PLAYER_NAME.trim()) {
+    if (readResultString(login.result, 'player') !== playerName) {
       throw new Error('player.login reported a different player');
     }
     write(`client: login -> ${show(login.result)}`);
@@ -193,7 +197,7 @@ async function main(): Promise<void> {
     if (readResultString(whoami.result, 'sessionId') !== sessionId) {
       throw new Error('player.whoami reported a different Session id');
     }
-    if (readResultString(whoami.result, 'player') !== PLAYER_NAME.trim()) {
+    if (readResultString(whoami.result, 'player') !== playerName) {
       throw new Error('player.whoami reported a different player');
     }
     write(`client: whoami -> ${show(whoami.result)}`);

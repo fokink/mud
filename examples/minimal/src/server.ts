@@ -12,6 +12,7 @@ import { openPlayersBackend } from './backend.ts';
 // repository root must still put the database under `examples/minimal/data/`.
 const DATA_DIRECTORY = fileURLToPath(new URL('../data/', import.meta.url));
 const DATABASE_PATH = join(DATA_DIRECTORY, 'world.sqlite');
+const PLAYER_SESSION_PREFIX = 'player:';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -41,7 +42,7 @@ export function playersExtension(): Extension {
           const name = readPlayerName(payload);
           // One row per name means one Session per name. Binding the same id
           // moves Portal's route to the new connection on successful login.
-          const sessionId = `player:${name}`;
+          const sessionId = `${PLAYER_SESSION_PREFIX}${name}`;
           ctx.bindSession(sessionId);
           await ctx.storage.execute(
             `INSERT INTO players (name, session_id, logged_in_at)
@@ -60,9 +61,18 @@ export function playersExtension(): Extension {
       // before the handler runs.
       registrar.register('player.whoami', async (ctx) => {
         const sessionId = ctx.sessionId ?? '';
+        // Keep the stable Session id and player primary key together. Older
+        // databases may contain a row whose legacy Session id happens to be
+        // the same as this name-derived id; selecting by Session alone would
+        // bind `whoami` to that unrelated row.
         const rows = await ctx.storage.query<{ name: string }>(
-          read('SELECT name FROM players WHERE session_id = ?'),
-          [sessionId],
+          read('SELECT name FROM players WHERE session_id = ? AND name = ?'),
+          [
+            sessionId,
+            sessionId.startsWith(PLAYER_SESSION_PREFIX)
+              ? sessionId.slice(PLAYER_SESSION_PREFIX.length)
+              : '',
+          ],
         );
         const player = rows[0]?.name;
         if (player === undefined) {

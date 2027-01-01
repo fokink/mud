@@ -366,6 +366,7 @@ describe('game slice demo cleanup', () => {
       const closeInfo: { code: number; reason: string }[] = [];
       const closed =
         Promise.withResolvers<readonly { code: number; reason: string }[]>();
+      const wrongGreetingChecked = Promise.withResolvers<void>();
       const bread = { id: 'bread', name: 'loaf of bread' };
       const server = Bun.serve({
         hostname: '127.0.0.1',
@@ -414,8 +415,6 @@ describe('game slice demo cleanup', () => {
               });
             } else if (method === 'game.say' && isRecord(payload)) {
               answer({ said: true });
-              // Only the last case reaches the end of the demo. Exercise a v2
-              // room with unrelated broadcasts ahead of each expected event.
               if (failAt === 'game.look') {
                 emit(bob?.socket, 'room.say', {
                   from: 'third',
@@ -425,14 +424,28 @@ describe('game slice demo cleanup', () => {
                   from: alice?.name,
                   text: '[v3] hello bob',
                 });
+                // Check the client is still waiting after only unrelated and
+                // wrong-version frames, then release the matching frame.
+                void (async () => {
+                  await tick();
+                  if (methods.at(-1) !== 'game.say') {
+                    wrongGreetingChecked.reject(
+                      new Error('v3 greeting was accepted before v2 frame'),
+                    );
+                  } else {
+                    wrongGreetingChecked.resolve();
+                  }
+                  emit(bob?.socket, 'room.say', {
+                    from: alice?.name,
+                    text: `[v2] ${String(payload.text)}`,
+                  });
+                })();
+              } else {
+                emit(bob?.socket, 'room.say', {
+                  from: alice?.name,
+                  text: payload.text,
+                });
               }
-              emit(bob?.socket, 'room.say', {
-                from: alice?.name,
-                text:
-                  failAt === 'game.look'
-                    ? `[v2] ${String(payload.text)}`
-                    : payload.text,
-              });
             } else if (method === 'game.move' && isRecord(payload)) {
               const east = payload.direction === 'east';
               const mover = socket === alice?.socket ? alice : bob;
@@ -498,6 +511,13 @@ describe('game slice demo cleanup', () => {
       });
       try {
         await withDemo(`ws://127.0.0.1:${server.port}/`, async (demo) => {
+          if (failAt === 'game.look') {
+            await withDeadline(
+              wrongGreetingChecked.promise,
+              CLOSE_CONFIRM_WINDOW_MS,
+              'wrong greeting remains pending',
+            );
+          }
           const confirmedCloses = await withDeadline(
             closed.promise,
             CLOSE_CONFIRM_WINDOW_MS,

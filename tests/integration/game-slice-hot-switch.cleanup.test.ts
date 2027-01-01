@@ -84,6 +84,60 @@ describe('hot-switch drill lifecycle', () => {
 
   const UNREADY_FIXTURE_EXIT_TIMEOUT_MS = 1000;
 
+  test.each(['SIGKILL', 'exit 1'] as const)(
+    'startup failure preserves data after %s despite clean stdout teardown',
+    async (outcome) => {
+      const dataDirectory = mkdtempSync(
+        join(tmpdir(), 'drill-startup-failure-'),
+      );
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          '-e',
+          outcome === 'SIGKILL'
+            ? 'setInterval(() => {}, 1000)'
+            : 'process.exit(1)',
+        ],
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'inherit',
+      });
+      const spawned: PortalProcessHandle = {
+        child,
+        logPids: new Set(),
+        grantedPid: undefined,
+        ready: Promise.resolve({ url: '', controlUrl: '' }),
+        pump: Promise.resolve(),
+        killNow: () => {
+          if (child.exitCode === null) child.kill('SIGKILL');
+        },
+        waitExited: async () => {
+          await child.exited;
+          return true;
+        },
+      };
+      try {
+        const problems = await cleanUp({
+          run: undefined,
+          portal: undefined,
+          process: spawned,
+          dataDirectory,
+          startupFailure: true,
+        });
+        expect(existsSync(dataDirectory)).toBe(true);
+        expect(problems.join('\n')).toContain(`preserved ${dataDirectory}`);
+      } finally {
+        if (child.exitCode === null) child.kill('SIGKILL');
+        await withDeadline(
+          child.exited,
+          UNREADY_FIXTURE_EXIT_TIMEOUT_MS,
+          'startup failure fixture exit',
+        );
+        rmSync(dataDirectory, { recursive: true, force: true });
+      }
+    },
+  );
+
   test(
     'cleanup preserves data before readiness if the spawned exit is unconfirmed',
     async () => {

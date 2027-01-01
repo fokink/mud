@@ -127,6 +127,8 @@ export interface CleanupOptions {
   readonly portal: RunningPortal | undefined;
   readonly process?: PortalProcessHandle;
   readonly dataDirectory: string;
+  /** A pre-ready failure must not treat a signaled child as clean. */
+  readonly startupFailure?: boolean;
 }
 
 /**
@@ -144,11 +146,17 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       const spawned = options.process;
       spawned.killNow();
       const exited = await spawned.waitExited(FORCE_EXIT_TIMEOUT_MS);
+      const exitCode = spawned.child.exitCode;
       const survivors = await waitForServerExits(
         spawned.logPids,
         Date.now() + SERVER_EXIT_TIMEOUT_MS,
       );
-      exitsConfirmed = exited && survivors.length === 0;
+      // `waitExited` only proves that the Portal and inherited stdout ended;
+      // Bun reports a signal as e.g. exited=137 with exitCode=null. When startup
+      // itself failed, only a real zero exit permits removing the evidence.
+      exitsConfirmed = options.startupFailure
+        ? exited && exitCode === 0 && survivors.length === 0
+        : exited && survivors.length === 0;
     } catch (error) {
       problems.push(
         `cleanup: could not stop the starting Portal: ${messageOf(error)}`,
@@ -253,6 +261,10 @@ export async function finish(options: FinishOptions): Promise<void> {
       portal: options.portal,
       process: options.process,
       dataDirectory: options.dataDirectory,
+      startupFailure:
+        run === undefined && options.portal === undefined
+          ? options.preRunFailure !== undefined
+          : false,
     });
   } catch (error) {
     problems = [`cleanup threw: ${messageOf(error)}`];
