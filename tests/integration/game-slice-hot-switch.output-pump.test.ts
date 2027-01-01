@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 import { rejectionOf } from '@fokink/mud-test-support';
 
 import {
+  addressReader,
   listeningPorts,
   readProcessOutput,
 } from './support/game-slice-hot-switch.lifecycle.ts';
@@ -116,6 +117,26 @@ describe('hot-switch drill lifecycle', () => {
     ).toBe(true);
     expect(stream.locked).toBe(false);
   });
+
+  test.each(['Portal', 'drill'] as const)(
+    'waits for both complete %s lines across chunks, even control first',
+    (source) => {
+      const reader = addressReader(source);
+      const control = source === 'Portal' ? 'control on ' : 'control ';
+      const ws = source === 'Portal' ? 'listening on ' : '';
+      expect(
+        reader.push(`portal: ${control}http://127.0.0.1:43`),
+      ).toBeUndefined();
+      expect(
+        reader.push(`211/switch\nportal: ${ws}ws://127.0.0.1:432`),
+      ).toBeUndefined();
+      expect(reader.push('10/')).toBeUndefined();
+      expect(reader.push('\n')).toEqual({
+        url: 'ws://127.0.0.1:43210/',
+        controlUrl: 'http://127.0.0.1:43211/switch',
+      });
+    },
+  );
 
   test('parses the addresses currently published by the drill', () => {
     expect(

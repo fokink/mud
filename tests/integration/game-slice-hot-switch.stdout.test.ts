@@ -1,24 +1,23 @@
 import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { withDeadline } from '@fokink/mud-test-support';
+import { rejectionOf, withDeadline } from '@fokink/mud-test-support';
 
 import {
+  addressReader,
   CLOSE_WAIT_MS,
   EXIT_TIMEOUT_MS,
   expectNoLifecycleLeftovers,
   expectPortalListeners,
   finishChild,
-  listeningPorts,
   logAfterStartup,
   DRILL,
   LOG_TRIGGER_TIMEOUT_MS,
   PORTAL,
   PORT_PROBE_TIMEOUT_MS,
   PROCESS_DEADLINE_MS,
-  portalAddresses,
   readProcessOutput,
   SETTLE_TIMEOUT_MS,
   TAG_NAME,
@@ -29,6 +28,262 @@ import {
 import type { PortalAddresses } from './support/game-slice-hot-switch.lifecycle.ts';
 import { realProcessTestTimeout } from './support/two-process-harness.ts';
 
+// Server stderr is inherited. Retain only known diagnostics or system error
+// names, never arbitrary arguments or paths (even on a cut first line).
+const startupDiagnostics = [
+  /^portal failed: Failed to start server\. Is port \d{1,5} in use\?/,
+  /^portal failed: ipc executor failed to start: server did not become ready within \d{1,10}ms/,
+  /^error: Module not found/,
+  /^FAIL portal stdout closed before it printed both addresses/,
+  /^FAIL cleanup: unclean shutdown; preserved/,
+];
+
+function stderrTail(tail: string): string {
+  const text = Bun.stripANSI(tail).trim();
+  if (!text) return '<empty>';
+  return text
+    .split(/\r?\n/)
+    .slice(-6)
+    .map((line) => {
+      for (const pattern of startupDiagnostics) {
+        const match = pattern.exec(line);
+        if (match !== null) {
+          return match[0] === line ? line : `${match[0]} <redacted>`;
+        }
+      }
+      const code = line
+        .match(/\bE[A-Z0-9]+\b/g)
+        ?.find((name) => Object.hasOwn(constants.errno, name));
+      return code ?? `<redacted: ${line.length} chars>`;
+    })
+    .join(' | ');
+}
+
+async function withPublishedAddresses(
+  child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>,
+  options: {
+    source: 'drill' | 'Portal';
+    deadline: number;
+    tag: string;
+    directory: string;
+    onStdout?: (text: string) => void;
+  },
+  run: (
+    addresses: PortalAddresses,
+    output: {
+      stdout: Promise<string>;
+      stderr: Promise<string>;
+      dropStdout: () => void;
+    },
+  ) => Promise<void>,
+): Promise<void> {
+  const { source, deadline, tag, directory } = options;
+  const reader = addressReader(source);
+  const published = Promise.withResolvers<PortalAddresses>();
+  const output = new AbortController();
+  const dropStdout = new AbortController();
+  const stdout = readProcessOutput(child.stdout, deadline - Date.now(), {
+    signal: AbortSignal.any([output.signal, dropStdout.signal]),
+    onText(text) {
+      options.onStdout?.(text);
+      const addresses = reader.push(text);
+      if (addresses !== undefined) published.resolve(addresses);
+    },
+  });
+  let tail = '';
+  const stderr = readProcessOutput(child.stderr, deadline - Date.now(), {
+    signal: output.signal,
+    onText(text) {
+      tail = (tail + text).slice(-2048);
+    },
+  });
+  const pumps = Promise.allSettled([stdout, stderr]);
+  const eof = new Error(
+    source === 'drill'
+      ? 'drill EOF before published addresses'
+      : 'Portal stdout ended before addresses',
+  );
+  void stdout.then(() => published.reject(eof), published.reject);
+  let failure: unknown;
+  try {
+    const addresses = await withDeadline(
+      published.promise,
+      Math.max(1, deadline - Date.now()),
+      `${source} published addresses`,
+    );
+    await run(addresses, {
+      stdout,
+      stderr,
+      dropStdout: () => dropStdout.abort(),
+    });
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    // Reject on EOF, not exit: a live child can close stdout and hold stderr.
+    // Enrich the same error (also when aggregated) after the bounded drain.
+    const signalAtCleanup = child.signalCode;
+    try {
+      await finishChild(child, output, pumps, { tag, directory, failure });
+    } finally {
+      if (failure === eof) {
+        const signal =
+          signalAtCleanup === null &&
+          (child.signalCode === 'SIGKILL' ||
+            child.signalCode === constants.signals.SIGKILL)
+            ? 'unknown (cleanup requested kill)'
+            : child.signalCode;
+        eof.message += `; ${reader.summary()} exit=${child.exitCode} signal=${signal} stderr=${stderrTail(tail)}`;
+      }
+    }
+  }
+}
+
+function gatedServer(directory: string) {
+  const release = join(directory, 'unused-startup-release');
+  writeFileSync(release, 'release');
+  return {
+    GAME_SLICE_SERVER_ENTRY: join(
+      import.meta.dir,
+      'fixtures',
+      'game-slice-startup-gate.ts',
+    ),
+    HOT_SWITCH_STARTUP_GATE: join(directory, 'unused-startup-gate'),
+    HOT_SWITCH_STARTUP_GATE_RELEASE: release,
+    HOT_SWITCH_SERVER_STDOUT_RELEASE: join(directory, 'release-stdout'),
+  };
+}
+
+const failureTimeout = realProcessTestTimeout({
+  waitsMs: [PROCESS_DEADLINE_MS],
+  cleanupMs: SETTLE_TIMEOUT_MS,
+});
+
+async function publicationFailure(
+  mode: 'control' | 'ws' | 'timeout' | 'noise' | 'alive' | 'signal',
+) {
+  const directory = mkdtempSync(join(tmpdir(), 'publication-eof-'));
+  const tag = `publication-${mode}-${process.pid}-${Date.now()}`;
+  const deadline = Date.now() + PROCESS_DEADLINE_MS;
+  const child = Bun.spawn({
+    cmd: [
+      process.execPath,
+      '--no-env-file',
+      join(import.meta.dir, 'fixtures', 'game-slice-publication-failure.ts'),
+      mode,
+    ],
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: {
+      ...process.env,
+      [TAG_NAME]: tag,
+      PORTAL_PORT: '0',
+      GAME_SLICE_CONTROL: '1',
+      GAME_SLICE_DATA_DIR: directory,
+      ...gatedServer(directory),
+    },
+  });
+  let stdout = '';
+  const failure = await rejectionOf(
+    withPublishedAddresses(
+      child,
+      {
+        source: mode === 'timeout' || mode === 'signal' ? 'drill' : 'Portal',
+        deadline,
+        directory,
+        tag,
+        onStdout(text) {
+          stdout += text;
+        },
+      },
+      async () => {
+        throw new Error('unexpected publication');
+      },
+    ),
+  );
+  expect(failure).not.toBeInstanceOf(AggregateError);
+  expect(taggedProcesses(tag)).toEqual([]);
+  return { message: failure.message, stdout, child };
+}
+
+describe('EOF before address publication', () => {
+  test.each(['control', 'ws'] as const)(
+    'reports a failed %s bind and releases the gated Server',
+    async (mode) => {
+      const { message, stdout } = await publicationFailure(mode);
+      expect(stdout.includes('server process stopped')).toBe(mode === 'ws');
+      expect(stdout.includes('server process did not exit')).toBe(false);
+      expect(message).toContain('Portal stdout ended before addresses');
+      expect(message).toContain(
+        `ws=false control=false serverReady=${mode === 'ws'}`,
+      );
+      expect(message).toContain('exit=1 signal=null');
+      expect(message).toContain(
+        'portal failed: Failed to start server. Is port 0 in use?',
+      );
+    },
+    failureTimeout,
+  );
+
+  test(
+    'retains a drill startup timeout before subsequent cleanup diagnostics',
+    async () => {
+      const { message } = await publicationFailure('timeout');
+      expect(message).toContain('drill EOF before published addresses');
+      expect(message).toContain('ws=false control=false');
+      expect(message).toContain('serverReady=not-forwarded');
+      expect(message).toContain('exit=1 signal=null');
+      expect(message).toContain('Module not found <redacted>');
+      expect(message).toContain('server did not become ready within 10000ms');
+      expect(message).not.toContain('private-');
+    },
+    failureTimeout,
+  );
+
+  test(
+    'still fails on exit zero with only opaque lines in the stderr tail',
+    async () => {
+      const { message } = await publicationFailure('noise');
+      expect(message).toContain('exit=0 signal=null');
+      expect(message).not.toContain('ENOENT');
+      expect(message).not.toContain('private-');
+      expect(message).toEndWith('<redacted: 3 chars>');
+    },
+    failureTimeout,
+  );
+
+  test(
+    'fails on EOF with stderr still open and does not blame cleanup SIGKILL',
+    async () => {
+      const { message, child } = await publicationFailure('alive');
+      expect(child.signalCode).toBe('SIGKILL');
+      expect(message).toContain('ws=false control=true');
+      expect(message).not.toContain('http://127.0.0.1:1234/switch');
+      expect(message).toContain('signal=unknown');
+      expect(message).not.toContain('SIGKILL');
+      expect(message).toContain('stderr=<empty>');
+    },
+    failureTimeout,
+  );
+
+  test(
+    'keeps an observed signal, a partial address set and a bounded, redacted stderr tail',
+    async () => {
+      const { message } = await publicationFailure('signal');
+      expect(message).toContain('ws=true control=false');
+      expect(message).toContain('serverReady=not-forwarded');
+      expect(message).not.toContain('ws://127.0.0.1:1234/');
+      expect(message).toContain('signal=SIGTERM');
+      expect(message).toContain('ENOENT');
+      expect(message).not.toContain('EADDRINUSE');
+      expect(message).not.toContain('private-');
+      expect(message.length).toBeLessThan(1024);
+    },
+    failureTimeout,
+  );
+});
+
 describe('hot-switch drill lifecycle', () => {
   test(
     'SIGINT after published addresses releases a nonempty set of ports',
@@ -37,11 +292,6 @@ describe('hot-switch drill lifecycle', () => {
       const sandbox = mkdtempSync(join(tmpdir(), 'drill-ready-'));
       const dirsBefore = tempDirs(sandbox);
       const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
-      const output = new AbortController();
-      const ready = Promise.withResolvers<void>();
-      let stdout = '';
-      let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
-      let failure: unknown;
       const child = Bun.spawn({
         cmd: [process.execPath, 'run', DRILL],
         stdin: 'ignore',
@@ -49,70 +299,40 @@ describe('hot-switch drill lifecycle', () => {
         stderr: 'pipe',
         env: { ...process.env, TMPDIR: sandbox, [TAG_NAME]: tag },
       });
-      try {
-        const stdoutPump = readProcessOutput(
-          child.stdout,
-          deadline - Date.now(),
-          {
-            signal: output.signal,
-            onText: (text) => {
-              stdout += text;
-              if (listeningPorts(stdout).length === 2) {
-                ready.resolve();
-              }
-            },
-          },
-        );
-        const stderrPump = readProcessOutput(
-          child.stderr,
-          deadline - Date.now(),
-          { signal: output.signal },
-        );
-        pumps = Promise.allSettled([stdoutPump, stderrPump]);
-        void stdoutPump.then(
-          () => ready.reject(new Error('drill EOF before published addresses')),
-          (error: unknown) => ready.reject(error),
-        );
-        await withDeadline(
-          ready.promise,
-          Math.max(1, deadline - Date.now()),
-          'drill published addresses',
-        );
-        const ports = listeningPorts(stdout);
-        expect(ports).toHaveLength(2);
-        const expectReleased = await expectPortalListeners(ports);
-        child.kill('SIGINT');
-        expect(
+      await withPublishedAddresses(
+        child,
+        { source: 'drill', deadline, tag, directory: sandbox },
+        async (addresses, { stdout, stderr }) => {
+          const ports = [
+            Number(new URL(addresses.url).port),
+            Number(new URL(addresses.controlUrl).port),
+          ];
+          expect(ports[0]).not.toBe(ports[1]);
+          const expectReleased = await expectPortalListeners(ports);
+          child.kill('SIGINT');
+          expect(
+            await withDeadline(
+              child.exited,
+              Math.max(1, deadline - Date.now()),
+              'ready SIGINT exit',
+            ),
+          ).toBe(130);
           await withDeadline(
-            child.exited,
+            stdout,
             Math.max(1, deadline - Date.now()),
-            'ready SIGINT exit',
-          ),
-        ).toBe(130);
-        await withDeadline(
-          stdoutPump,
-          Math.max(1, deadline - Date.now()),
-          'ready stdout',
-        );
-        expect(
-          await withDeadline(
-            stderrPump,
-            Math.max(1, deadline - Date.now()),
-            'ready stderr',
-          ),
-        ).toContain('interrupted by SIGINT');
-        expectReleased();
-        expectNoLifecycleLeftovers(dirsBefore, tag, sandbox);
-      } catch (error) {
-        failure = error;
-        throw error;
-      } finally {
-        await finishChild(child, output, pumps, {
-          tag,
-          directory: sandbox,
-          failure,
-        });
-      }
+            'ready stdout',
+          );
+          expect(
+            await withDeadline(
+              stderr,
+              Math.max(1, deadline - Date.now()),
+              'ready stderr',
+            ),
+          ).toContain('interrupted by SIGINT');
+          expectReleased();
+          expectNoLifecycleLeftovers(dirsBefore, tag, sandbox);
+        },
+      );
     },
     realProcessTestTimeout({
       // Only the two reachability checks before SIGINT need socket timeouts.
@@ -194,17 +414,10 @@ describe('hot-switch drill lifecycle', () => {
       const tag = `late-epipe-${trigger}-${process.pid}-${Date.now()}`;
       const dataDirectory = mkdtempSync(join(tmpdir(), TEMP_PREFIX));
       const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
-      const output = new AbortController();
-      const dropStdout = new AbortController();
-      const published = Promise.withResolvers<PortalAddresses>();
-      const releaseStdout = join(dataDirectory, 'release-stdout');
-      const releaseStartup = join(dataDirectory, 'unused-startup-release');
+      const gate = gatedServer(dataDirectory);
       const lateServerLine = 'server: late startup stdout';
       const lateServerOutput = Promise.withResolvers<void>();
       let stdout = '';
-      let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
-      let failure: unknown;
-      writeFileSync(releaseStartup, 'release');
       const child = Bun.spawn({
         cmd: [process.execPath, 'run', PORTAL],
         stdin: 'ignore',
@@ -216,100 +429,70 @@ describe('hot-switch drill lifecycle', () => {
           PORTAL_PORT: '0',
           GAME_SLICE_DATA_DIR: dataDirectory,
           GAME_SLICE_CONTROL: '1',
-          GAME_SLICE_SERVER_ENTRY: join(
-            import.meta.dir,
-            'fixtures',
-            'game-slice-startup-gate.ts',
-          ),
-          HOT_SWITCH_STARTUP_GATE: join(dataDirectory, 'unused-startup-gate'),
-          HOT_SWITCH_STARTUP_GATE_RELEASE: releaseStartup,
-          HOT_SWITCH_SERVER_STDOUT_RELEASE: releaseStdout,
+          ...gate,
         },
       });
-      try {
-        const stdoutPump = readProcessOutput(
-          child.stdout,
-          deadline - Date.now(),
-          {
-            signal: AbortSignal.any([output.signal, dropStdout.signal]),
-            onText: (text) => {
-              stdout += text;
-              if (text.includes(lateServerLine)) {
-                lateServerOutput.resolve();
-              }
-              const addresses = portalAddresses(stdout);
-              if (addresses !== undefined) {
-                published.resolve(addresses);
-              }
-            },
-          },
-        );
-        const stderrPump = readProcessOutput(
-          child.stderr,
-          deadline - Date.now(),
-          { signal: output.signal },
-        );
-        pumps = Promise.allSettled([stdoutPump, stderrPump]);
-        void stdoutPump.then(
-          () =>
-            published.reject(new Error('Portal stdout ended before addresses')),
-          (error: unknown) => published.reject(error),
-        );
-        const addresses = await withDeadline(
-          published.promise,
-          Math.max(1, deadline - Date.now()),
-          'Portal addresses',
-        );
-        writeFileSync(releaseStdout, 'release');
-        await withDeadline(
-          lateServerOutput.promise,
-          Math.max(1, deadline - Date.now()),
-          'late Server stdout read by Portal parent',
-        );
-        expect(stdout).toContain(lateServerLine);
-        dropStdout.abort();
-        await withDeadline(
-          stdoutPump,
-          Math.max(1, deadline - Date.now()),
-          'Portal stdout release',
-        );
-        // The real Server line was read from the shared pipe before its reader
-        // was cancelled; only the explicit trigger below may hit broken stdout.
-        expect(child.exitCode).toBeNull();
-        expect(child.signalCode).toBeNull();
-        const expectReleased = await expectPortalListeners([
-          Number(new URL(addresses.url).port),
-          Number(new URL(addresses.controlUrl).port),
-        ]);
-        await logAfterStartup(
-          trigger,
-          addresses,
-          Math.min(LOG_TRIGGER_TIMEOUT_MS, Math.max(1, deadline - Date.now())),
-        );
-        const code = await withDeadline(
-          child.exited,
-          Math.max(1, deadline - Date.now()),
-          'Portal exit after a failed log write',
-        );
-        const stderr = await withDeadline(
-          stderrPump,
-          Math.max(1, deadline - Date.now()),
-          'late closed stdout stderr',
-        );
-        expect(code).not.toBe(0);
-        expect(stderr).toContain('stdout closed');
-        expect(taggedProcesses(tag)).toEqual([]);
-        expectReleased();
-      } catch (error) {
-        failure = error;
-        throw error;
-      } finally {
-        await finishChild(child, output, pumps, {
+      await withPublishedAddresses(
+        child,
+        {
+          source: 'Portal',
+          deadline,
           tag,
           directory: dataDirectory,
-          failure,
-        });
-      }
+          onStdout(text) {
+            stdout += text;
+            if (stdout.includes(lateServerLine)) lateServerOutput.resolve();
+          },
+        },
+        async (
+          addresses,
+          { stdout: stdoutPump, stderr: stderrPump, dropStdout },
+        ) => {
+          writeFileSync(gate.HOT_SWITCH_SERVER_STDOUT_RELEASE, 'release');
+          await withDeadline(
+            lateServerOutput.promise,
+            Math.max(1, deadline - Date.now()),
+            'late Server stdout read by Portal parent',
+          );
+          expect(stdout).toContain(lateServerLine);
+          dropStdout();
+          await withDeadline(
+            stdoutPump,
+            Math.max(1, deadline - Date.now()),
+            'Portal stdout release',
+          );
+          // The real Server line was read from the shared pipe before its reader
+          // was cancelled; only the explicit trigger below may hit broken stdout.
+          expect(child.exitCode).toBeNull();
+          expect(child.signalCode).toBeNull();
+          const expectReleased = await expectPortalListeners([
+            Number(new URL(addresses.url).port),
+            Number(new URL(addresses.controlUrl).port),
+          ]);
+          await logAfterStartup(
+            trigger,
+            addresses,
+            Math.min(
+              LOG_TRIGGER_TIMEOUT_MS,
+              Math.max(1, deadline - Date.now()),
+            ),
+          );
+          const code = await withDeadline(
+            child.exited,
+            Math.max(1, deadline - Date.now()),
+            'Portal exit after a failed log write',
+          );
+          const stderr = await withDeadline(
+            stderrPump,
+            Math.max(1, deadline - Date.now()),
+            'late closed stdout stderr',
+          );
+          expect(code).not.toBe(0);
+          expect(stderr).toContain('stdout closed');
+          expect(taggedProcesses(tag)).toEqual([]);
+          expectReleased();
+        },
+      );
     },
     realProcessTestTimeout({
       // Login can spend the remaining-derived timeout on both connect and call;
