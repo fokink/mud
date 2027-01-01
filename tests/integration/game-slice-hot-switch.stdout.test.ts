@@ -14,7 +14,6 @@ import { rejectionOf, withDeadline } from '@fokink/mud-test-support';
 import {
   addressReader,
   CLOSE_WAIT_MS,
-  EXIT_TIMEOUT_MS,
   expectNoLifecycleLeftovers,
   expectPortalListeners,
   finishChild,
@@ -146,6 +145,10 @@ async function withPublishedAddresses(
   }
 }
 
+function stdoutReleasePath(directory: string) {
+  return join(directory, 'release-stdout');
+}
+
 function gatedServer(directory: string) {
   const release = join(directory, 'unused-startup-release');
   writeFileSync(release, 'release');
@@ -157,7 +160,7 @@ function gatedServer(directory: string) {
     ),
     HOT_SWITCH_STARTUP_GATE: join(directory, 'unused-startup-gate'),
     HOT_SWITCH_STARTUP_GATE_RELEASE: release,
-    HOT_SWITCH_SERVER_STDOUT_RELEASE: join(directory, 'release-stdout'),
+    HOT_SWITCH_SERVER_STDOUT_RELEASE: stdoutReleasePath(directory),
   };
 }
 
@@ -320,21 +323,78 @@ describe('EOF before address publication', () => {
   );
 });
 
+const stdoutCases = ['drill-ready', 'portal-epipe', 'switch', 'login'] as const;
+
+function spawnStdoutCase(
+  scenario: (typeof stdoutCases)[number],
+  tag: string,
+  { temporaryRoot = tmpdir(), executable = process.execPath } = {},
+) {
+  const gated = scenario === 'switch' || scenario === 'login';
+  const prefix = gated ? TEMP_PREFIX : `${scenario}-`;
+  const directory = mkdtempSync(join(temporaryRoot, prefix));
+  try {
+    const dirsBefore = tempDirs(directory);
+    const deadline = Date.now() + PROCESS_DEADLINE_MS;
+    const drill = scenario === 'drill-ready';
+    const portalEnv = {
+      PORTAL_PORT: '0',
+      GAME_SLICE_DATA_DIR: directory,
+      GAME_SLICE_CONTROL: '1',
+    };
+    const child = Bun.spawn({
+      cmd: [executable, 'run', drill ? DRILL : PORTAL],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: {
+        ...process.env,
+        [TAG_NAME]: tag,
+        ...(drill ? {} : portalEnv),
+        ...(gated ? gatedServer(directory) : { TMPDIR: directory }),
+      },
+    });
+    return { child, directory, dirsBefore, deadline };
+  } catch (error) {
+    return finishUnspawned(directory, error);
+  }
+}
+
 describe('hot-switch drill lifecycle', () => {
+  test.each(stdoutCases)(
+    'synchronous spawn failure for %s preserves ENOENT and leaves no directory or process',
+    async (scenario) => {
+      const tag = `spawn-${scenario}-${process.pid}-${Date.now()}`;
+      const temporaryRoot = mkdtempSync(join(tmpdir(), 'stdout-spawn-'));
+      try {
+        const executable = join(temporaryRoot, 'missing-bun');
+        const failure = await rejectionOf(
+          Promise.try(spawnStdoutCase, scenario, tag, {
+            temporaryRoot,
+            executable,
+          }),
+        );
+        expect(failure).not.toBeInstanceOf(AggregateError);
+        expect(failure).toHaveProperty('code', 'ENOENT');
+        expect(failure).toHaveProperty('path', executable);
+        expect(taggedProcesses(tag)).toEqual([]);
+        expect(readdirSync(temporaryRoot)).toEqual([]);
+      } finally {
+        rmSync(temporaryRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
   test(
     'SIGINT after published addresses releases a nonempty set of ports',
     async () => {
       const tag = `ready-sigint-${process.pid}-${Date.now()}`;
-      const sandbox = mkdtempSync(join(tmpdir(), 'drill-ready-'));
-      const dirsBefore = tempDirs(sandbox);
-      const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
-      const child = Bun.spawn({
-        cmd: [process.execPath, 'run', DRILL],
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-        env: { ...process.env, TMPDIR: sandbox, [TAG_NAME]: tag },
-      });
+      const {
+        child,
+        directory: sandbox,
+        dirsBefore,
+        deadline,
+      } = spawnStdoutCase('drill-ready', tag);
       await withPublishedAddresses(
         child,
         { source: 'drill', deadline, tag, directory: sandbox },
@@ -381,26 +441,15 @@ describe('hot-switch drill lifecycle', () => {
     'closing the Portal stdout stops it and its Server',
     async () => {
       const tag = `epipe-${process.pid}-${Date.now()}`;
-      const sandbox = mkdtempSync(join(tmpdir(), 'portal-epipe-'));
-      const dirsBefore = tempDirs(sandbox);
-      const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
       const output = new AbortController();
       let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
       let failure: unknown;
-      const child = Bun.spawn({
-        cmd: [process.execPath, 'run', PORTAL],
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-        env: {
-          ...process.env,
-          TMPDIR: sandbox,
-          [TAG_NAME]: tag,
-          PORTAL_PORT: '0',
-          GAME_SLICE_DATA_DIR: sandbox,
-          GAME_SLICE_CONTROL: '1',
-        },
-      });
+      const {
+        child,
+        directory: sandbox,
+        dirsBefore,
+        deadline,
+      } = spawnStdoutCase('portal-epipe', tag);
       try {
         const stderrPump = readProcessOutput(
           child.stderr,
@@ -448,26 +497,14 @@ describe('hot-switch drill lifecycle', () => {
     'closing the Portal stdout after startup stops it and its Server at the next %s log line',
     async (trigger) => {
       const tag = `late-epipe-${trigger}-${process.pid}-${Date.now()}`;
-      const dataDirectory = mkdtempSync(join(tmpdir(), TEMP_PREFIX));
-      const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
-      const gate = gatedServer(dataDirectory);
       const lateServerLine = 'server: late startup stdout';
       const lateServerOutput = Promise.withResolvers<void>();
       let stdout = '';
-      const child = Bun.spawn({
-        cmd: [process.execPath, 'run', PORTAL],
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-        env: {
-          ...process.env,
-          [TAG_NAME]: tag,
-          PORTAL_PORT: '0',
-          GAME_SLICE_DATA_DIR: dataDirectory,
-          GAME_SLICE_CONTROL: '1',
-          ...gate,
-        },
-      });
+      const {
+        child,
+        directory: dataDirectory,
+        deadline,
+      } = spawnStdoutCase(trigger, tag);
       await withPublishedAddresses(
         child,
         {
@@ -484,7 +521,7 @@ describe('hot-switch drill lifecycle', () => {
           addresses,
           { stdout: stdoutPump, stderr: stderrPump, dropStdout },
         ) => {
-          writeFileSync(gate.HOT_SWITCH_SERVER_STDOUT_RELEASE, 'release');
+          writeFileSync(stdoutReleasePath(dataDirectory), 'release');
           await withDeadline(
             lateServerOutput.promise,
             Math.max(1, deadline - Date.now()),
