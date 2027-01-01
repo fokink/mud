@@ -290,10 +290,12 @@ export function rawClient(
   hostname = DEFAULT_HOSTNAME,
 ): Promise<net.Socket> {
   const key = randomBytes(16).toString('base64');
+  const host = urlHostname(hostname);
+  const authority = port === 80 ? host : `${host}:${port}`;
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, hostname, () => {
       socket.write(
-        `GET / HTTP/1.1\r\nHost: ${urlHostname(hostname)}\r\nUpgrade: websocket\r\n` +
+        `GET / HTTP/1.1\r\nHost: ${authority}\r\nUpgrade: websocket\r\n` +
           'Connection: Upgrade\r\n' +
           `Sec-WebSocket-Key: ${key}\r\n` +
           'Sec-WebSocket-Version: 13\r\n\r\n',

@@ -20,12 +20,21 @@ const handlers = { onConnect() {}, onMessage() {}, onDisconnect() {} };
 describe('Telnet test client', () => {
   test('dials the configured hostname', async () => {
     const hostname = rebindHostname();
-    await using server = await startTransport({ hostname });
-    const { socket, connection, closed } = await server.connect();
+    const disconnected = deferred<void>();
+    await using server = await startTransport(
+      { hostname },
+      { onDisconnect: () => disconnected.resolve() },
+    );
+    const { socket, connection, closed } = await withDeadline(
+      server.connect(),
+      1000,
+      'client connect',
+    );
     expect(socket.remoteAddress).toBe(hostname);
     socket.end();
-    await closed;
-    await until(() => server.disconnected.length === 1, 'onDisconnect');
+    await withDeadline(closed, 1000, 'client close');
+    await withDeadline(disconnected.promise, 1000, 'onDisconnect');
+    expect(server.disconnected).toHaveLength(1);
     expect(server.disconnected[0].connection).toBe(connection);
   });
 

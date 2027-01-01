@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import type { Socket } from 'node:net';
 
 import { ConnectionLayer } from '@fokink/mud-core';
 import {
@@ -67,15 +68,25 @@ describe('WsTransport lifecycle', () => {
     const { transport, recorded, url } = await startTransport({ hostname });
     try {
       const endpoint = new URL(url);
+      const server = transport['server'];
+      if (server?.port === undefined) {
+        throw new Error('expected the transport to bind a port');
+      }
       const client = await openClient(url);
-      const socket = await rawClient(Number(endpoint.port), hostname);
+      let socket: Socket | undefined;
       try {
+        // Observe only the raw handshake, after the WebSocket client upgraded.
+        using upgrade = spyOn(server, 'upgrade');
+        socket = await rawClient(server.port, hostname);
         await until(() => recorded.connected.length === 2, 'both upgrades');
         expect(endpoint.hostname).toBe(hostname);
         expect(socket.remoteAddress).toBe(hostname);
+        expect(upgrade).toHaveBeenCalledTimes(1);
+        const [request] = first(upgrade.mock.calls);
+        expect(request.headers.get('host')).toBe(endpoint.host);
       } finally {
         client.close();
-        socket.destroy();
+        socket?.destroy();
       }
       await until(() => recorded.disconnected.length === 2, 'both closes');
     } finally {
