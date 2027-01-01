@@ -11,6 +11,7 @@ import {
   flushUntil,
   harness,
   preparedMessage,
+  readyMessage,
   request,
   requestIds,
   serverAt,
@@ -145,6 +146,64 @@ describe('executor handshake and switch barriers', () => {
     expect(requestIds(old)).toEqual(['after']);
     old.send(successMessage('after', 1, 'still-old'));
     expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+    await h.executor.close();
+  });
+
+  test('a failure warning cannot overwrite crash recovery', async () => {
+    let old: ReturnType<typeof serverAt> | undefined;
+    let duringRecovery: Promise<unknown> | undefined;
+    const h = harness({
+      readyOnActivate: true,
+      restartBackoffMs: 100,
+      logger: {
+        ...silentLogger(),
+        warn(_, message) {
+          if (
+            message ===
+            'server switch failed; the previous server keeps serving'
+          ) {
+            duringRecovery = h.executor.execute(
+              request({ requestId: 'during-recovery' }),
+            );
+            old?.crash();
+          }
+        },
+      },
+    });
+    old = await started(h);
+
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        spawn: () => {
+          throw new Error('factory unavailable');
+        },
+      }),
+    );
+    expect(error.message).toContain('factory unavailable');
+    expect(requestIds(old)).not.toContain('during-recovery');
+
+    const overlapping = await rejectionOf(
+      h.executor.switchTo({
+        spawn: () => {
+          throw new Error('unexpected overlapping switch');
+        },
+      }),
+    );
+    expect(overlapping.message).toMatch(
+      /cannot switch while (switching|starting)/,
+    );
+
+    await advanceTimersByTime(100);
+    const recovered = serverAt(h, 1);
+    recovered.send(readyMessage());
+    await flushMicrotasks();
+    expect(requestIds(recovered)).toEqual(['during-recovery']);
+    recovered.send(successMessage('during-recovery', 1, 'recovered'));
+    expect(await duringRecovery).toEqual({ ok: true, result: 'recovered' });
+    const outcome = h.executor.execute(request({ requestId: 'after' }));
+    expect(requestIds(recovered)).toEqual(['during-recovery', 'after']);
+    recovered.send(successMessage('after', 2, 'recovered'));
+    expect(await outcome).toEqual({ ok: true, result: 'recovered' });
     await h.executor.close();
   });
 

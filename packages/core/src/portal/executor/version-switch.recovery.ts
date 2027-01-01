@@ -112,11 +112,12 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         abandoned,
       ),
     );
+    const previous = op.previous;
     this.deps.slot.releaseSwitch(op);
-    if (op.previous !== undefined && !op.previousGone) {
+    if (previous !== undefined && !op.previousGone) {
       // The previous Server can still serve; it is still the current one, so it
       // must be restartable again if it later crashes.
-      op.previous.retiring = false;
+      previous.retiring = false;
     }
     if (op.closeAborted) {
       // `doClose` owns the rest: it shuts down whatever Server is left and
@@ -153,7 +154,15 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
         },
         'server switch failed; the previous server keeps serving',
       );
-      if (!this.deps.slot.isTerminal) {
+      // The exit record can beat its async handler; do not flush a generation
+      // that is already dead while the slot still says it is switching.
+      if (
+        previous !== undefined &&
+        this.deps.slot.status === 'switching' &&
+        this.deps.slot.server === previous &&
+        !previous.exited &&
+        previous.lastExit()?.observed !== true
+      ) {
         this.deps.slot.resumeServing();
         this.deps.pump();
       }
