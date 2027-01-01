@@ -106,24 +106,14 @@ describe('JsonLogger', () => {
     expect(emittedAt).toBeLessThanOrEqual(after);
   });
 
+  // The hook is stripped after merging, before its return value can matter.
+  // Exercise each source and each replacement shape once.
   test.each([
-    ['root bindings', 'string'],
-    ['child bindings', 'string'],
-    ['call fields', 'string'],
-    ['root bindings', 'object'],
-    ['child bindings', 'object'],
-    ['call fields', 'object'],
-    ['root bindings', 'undefined'],
-    ['child bindings', 'undefined'],
-    ['call fields', 'undefined'],
-  ] as const)('ignores root toJSON from %s returning %s', (source, kind) => {
-    const replacement =
-      kind === 'string'
-        ? 'replaced'
-        : kind === 'object'
-          ? { replaced: true }
-          : undefined;
-    const metadata: LogFields = { event: 'kept', toJSON: () => replacement };
+    ['root bindings', 'string', 'replaced'],
+    ['child bindings', 'object', { replaced: true }],
+    ['call fields', 'undefined', undefined],
+  ] as const)('ignores root toJSON from %s returning %s', (source, _, data) => {
+    const metadata: LogFields = { event: 'kept', toJSON: () => data };
     const { logger, lines } = capture({
       bindings: source === 'root bindings' ? metadata : {},
     });

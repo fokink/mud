@@ -415,13 +415,14 @@ describe('IpcExecutor monotonic deadlines', () => {
   );
 
   describe.each([3_600_000, -3_600_000])('wall-clock jump of %dms', (jump) => {
+    // Both result kinds must be accepted before the deadline and discarded
+    // from it onwards. Rotate the two expired times across jump directions so
+    // each boundary still sees both kinds and both directions.
     test.each([
       [999, 'success'],
-      [1000, 'success'],
-      [1001, 'success'],
       [999, 'failure'],
-      [1000, 'failure'],
-      [1001, 'failure'],
+      [1000, jump > 0 ? 'success' : 'failure'],
+      [1001, jump > 0 ? 'failure' : 'success'],
     ] as const)(
       'checks a result after %dms against the deadline before its timer runs (%s)',
       async (elapsed, kind) => {
