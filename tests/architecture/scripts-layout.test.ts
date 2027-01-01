@@ -22,30 +22,11 @@ const workflowScripts = [
   'release-write.ts',
 ];
 const titleWorkflow = '.github/workflows/pr-title.yml';
-const titleCheck = 'check-title';
-const script = `.github/scripts/${titleCheck}.ts`;
-const legacyScript = `scripts/${titleCheck}.sh`;
+const script = '.github/scripts/check-title.ts';
 const formatError =
   '标题格式：<type>(<scope>): <主题>，scope 可省略，主题为 2 至 72 个字符\n' +
   'type：feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert\n';
 const controlError = '标题必须是单行文本，不能包含控制字符\n';
-
-// 迁移前的基线使用 sh；不要从当前工作树或 git 历史加载旧脚本。
-const legacySource = `#!/bin/sh
-title=\${1-}
-case "$title" in
-  *[[:cntrl:]]*) printf '%s\\n' '标题必须是单行文本，不能包含控制字符' >&2; exit 1 ;;
-esac
-
-types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
-scope='(\\([^()[:space:]]+\\))?'
-subject='[^[:space:]].{0,70}[^[:space:]]'
-if ! printf '%s\\n' "$title" | grep -Eq "^($types)$scope!?: $subject\\$"; then
-  printf '%s\\n' '标题格式：<type>(<scope>): <主题>，scope 可省略，主题为 2 至 72 个字符' >&2
-  printf 'type：%s\\n' "$types" >&2
-  exit 1
-fi
-`;
 
 test('keeps local entry points in scripts and workflow scripts in .github/scripts', () => {
   expect(readdirSync(join(root, 'scripts')).toSorted()).toEqual([
@@ -82,7 +63,7 @@ test.each(workflowScripts)('%s is a standalone Bun script', (name) => {
   }
 });
 
-test('resolves script references except the PR base compatibility path', () => {
+test('resolves all script references', () => {
   const reference = /(?:\.github\/)?\bscripts\/[\w/-]+\.(?:[cm]?[jt]s|sh)\b/g;
   const missing: string[] = [];
   for (const pattern of [
@@ -100,9 +81,7 @@ test('resolves script references except the PR base compatibility path', () => {
       }
     }
   }
-  // 旧基线只在稀疏检出和脚本选择两处引用旧路径。
-  const legacy = `${titleWorkflow}: ${legacyScript}`;
-  expect(missing).toEqual([legacy, legacy]);
+  expect(missing).toEqual([]);
 });
 
 test('checks the first title argument with Bun and preserves shell diagnostics', () => {
@@ -152,7 +131,7 @@ function titleSteps() {
   return { source, workflow, title, sourceStep, setup, check, run: check.run };
 }
 
-test('checks out both possible title script paths from the PR base commit', () => {
+test('checks out only the Bun title script and version from the PR base commit', () => {
   const { source, workflow, title, sourceStep, setup, check, run } =
     titleSteps();
   expect(source).not.toMatch(/\bnode\b/i);
@@ -166,7 +145,7 @@ test('checks out both possible title script paths from the PR base commit', () =
   expect(sourceStep.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
   expect(sourceStep.with).toEqual({
     ref: '${{ github.event.pull_request.base.sha }}',
-    'sparse-checkout': `/.bun-version\n${legacyScript}\n${script}\n`,
+    'sparse-checkout': `/.bun-version\n${script}\n`,
     'sparse-checkout-cone-mode': false,
     'persist-credentials': false,
   });
@@ -178,59 +157,39 @@ test('checks out both possible title script paths from the PR base commit', () =
   expect(check.env).toEqual({
     PR_TITLE: '${{ github.event.pull_request.title }}',
   });
-  expect(run).toContain('exec sh "$script" "$PR_TITLE"');
-  expect(run).toContain('exec bun "$script" "$PR_TITLE"');
+  expect(run.trim()).toBe(`script=${script}\nbun "$script" "$PR_TITLE"`);
 });
 
-for (const paths of [[legacyScript], [script], [legacyScript, script], []]) {
-  test(`requires exactly one base title script with ${paths.join(' and ') || 'no scripts'}`, () => {
-    const { run } = titleSteps();
-    const cwd = mkdtempSync(join(tmpdir(), 'pr-title-'));
-    try {
-      for (const path of paths) {
-        const file = join(cwd, path);
-        mkdirSync(dirname(file), { recursive: true });
-        if (paths.length === 2) {
-          // 两个路径同时存在时，即使先执行脚本再报错也不能通过。
-          writeFileSync(
-            file,
-            path === legacyScript
-              ? 'touch ran'
-              : 'import { writeFileSync } from "node:fs"; writeFileSync("ran", "");',
-          );
-        } else if (path === legacyScript) {
-          writeFileSync(file, legacySource);
-        } else {
-          copyFileSync(join(root, script), file);
-        }
-      }
-      const check = (title: string, stderr = '') => {
-        const result = Bun.spawnSync({
-          cmd: ['bash', '-ec', run],
-          cwd,
-          env: { PATH: process.env.PATH, PR_TITLE: title },
-        });
-        expect(result.exitCode, JSON.stringify(title)).toBe(
-          stderr === '' ? 0 : 1,
-        );
-        expect(result.stdout.toString()).toBe('');
-        expect(result.stderr.toString()).toBe(stderr);
-      };
-      if (paths.length === 1) {
-        check('feat(test): 标题检查');
-        check('无效标题', formatError);
-        check('feat: 标\n题', controlError);
-      } else {
-        const error = `Expected exactly one of ${legacyScript} and ${script} in the base commit\n`;
-        check('feat(test): 标题检查', error);
-        check('无效标题', error);
-        expect(existsSync(join(cwd, 'ran'))).toBe(false);
-      }
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
+test('runs the isolated base title script and fails if it is missing', () => {
+  const { run } = titleSteps();
+  const cwd = mkdtempSync(join(tmpdir(), 'pr-title-'));
+  try {
+    const check = (title: string) =>
+      Bun.spawnSync({
+        cmd: ['bash', '-ec', run],
+        cwd,
+        env: { PATH: process.env.PATH, PR_TITLE: title },
+      });
+    expect(check('feat(test): 标题检查').exitCode).not.toBe(0);
+    const file = join(cwd, script);
+    mkdirSync(dirname(file), { recursive: true });
+    copyFileSync(join(root, script), file);
+    for (const [title, stderr] of [
+      ['feat(test): 标题检查', ''],
+      ['无效标题', formatError],
+      ['feat: 标\n题', controlError],
+    ]) {
+      const result = check(title);
+      expect(result.exitCode, JSON.stringify(title)).toBe(
+        stderr === '' ? 0 : 1,
+      );
+      expect(result.stdout.toString()).toBe('');
+      expect(result.stderr.toString()).toBe(stderr);
     }
-  });
-}
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 test('uses the same title check in the commit hook and contributor guide', () => {
   const hook = readFileSync(join(root, '.githooks/commit-msg'), 'utf8');

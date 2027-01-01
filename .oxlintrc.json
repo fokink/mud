@@ -12,6 +12,7 @@
     "import",
     "node"
   ],
+  "jsPlugins": ["./tests/architecture/restrict-test-support-imports.ts"],
   "rules": {
     "prefer-array-find": "error",
     "typescript/no-deprecated": "error",
@@ -100,7 +101,21 @@
       }
     },
     {
-      "files": ["packages/*/src/**/*.ts", "examples/*/src/**/*.ts"],
+      "files": ["examples/**", "benchmarks/**"],
+      "excludeFiles": ["examples/*/tests/**", "benchmarks/tests/**"],
+      "rules": {
+        "eslint/no-restricted-globals": ["error", "require"],
+        "eslint/no-restricted-properties": [
+          "error",
+          { "property": "require" },
+          { "property": "createRequire" }
+        ],
+        "fokink-restrictions/no-dynamic-test-support": "error"
+      }
+    },
+    {
+      "files": ["packages/*/src/**/*.ts", "examples/**", "benchmarks/**"],
+      "excludeFiles": ["examples/*/tests/**", "benchmarks/tests/**"],
       "rules": {
         "eslint/no-restricted-imports": [
           "error",
@@ -113,6 +128,43 @@
               {
                 "regex": "^(bun:test|@fokink/mud-test-support)(/|$)|(^|/)test-support(/|$)",
                 "message": "生产代码不得依赖 bun:test 或共享测试包"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "benchmarks/game/index.ts",
+        "benchmarks/game/restart.ts",
+        "benchmarks/game/support.ts",
+        "benchmarks/game/load/backlog.ts",
+        "benchmarks/game/load/client.ts",
+        "benchmarks/game/load/orchestrator.ts",
+        "benchmarks/game/switch/index.ts",
+        "benchmarks/game/switch/support.ts"
+      ],
+      "rules": {
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "@fokink/mud-test-support",
+                "allowImportNames": [
+                  "isProcessAlive",
+                  "LineReader",
+                  "sleep",
+                  "withDeadline"
+                ],
+                "message": "现有基准只复用进程、行读取和计时工具，不得依赖其他测试助手"
+              }
+            ],
+            "patterns": [
+              {
+                "regex": "^bun:test(/|$)|^@fokink/mud-test-support/|(^|/)(tests|test-support)(/|$)",
+                "message": "基准不得依赖 bun:test、测试目录或共享测试包子路径"
               }
             ]
           }

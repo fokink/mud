@@ -60,6 +60,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify release tag and commit
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
@@ -106,6 +107,7 @@ jobs:
             echo "Refusing to publish private package $package_name" >&2
             exit 1
           fi
+          echo "package_dir=$package_dir" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -124,45 +126,40 @@ jobs:
 
       - name: Publish package to npm
         shell: bash
+        env:
+          PACKAGE_DIR: ${{ steps.verify.outputs.package_dir }}
         run: |
           set -euo pipefail
           out=$(mktemp -d)
           trap 'rm -rf "$out"' EXIT
-          tag="$GITHUB_REF_NAME"
-          package_name="${tag%@*}"
-          version="${tag##*@}"
-          case "$package_name" in
-            @fokink/mud-core) package_dir=core ;;
-            @fokink/mud-connector-ws) package_dir=connector-ws ;;
-            @fokink/mud-connector-telnet) package_dir=connector-telnet ;;
-            @fokink/mud-storage-sqlite) package_dir=storage-sqlite ;;
-            @fokink/mud-storage-postgres) package_dir=storage-postgres ;;
-            *)
-              echo "Tag $tag does not name a public package" >&2
-              exit 1
-              ;;
-          esac
-          spec="$package_name@$version"
+          package_dir="${PACKAGE_DIR:?}"
+          spec="$GITHUB_REF_NAME"
+          version="${spec##*@}"
           view_stdout="$out/view.stdout"
           view_stderr="$out/view.stderr"
           if npm view "$spec" version --json --silent >"$view_stdout" 2>"$view_stderr"; then
-            result=$(<"$view_stdout")
-            if [[ -z $result ]] || ! queried=$(jq -er \
-              'if type == "string" then . else error("npm view returned non-string JSON") end' \
-              "$view_stdout"); then
-              echo "npm view $spec returned invalid JSON version output" >&2
-              exit 1
-            fi
-            if [[ $queried != "$version" ]]; then
-              echo "npm view $spec returned version $queried instead of $version" >&2
+            if [[ -s "$view_stderr" ]] || ! jq -se --arg version "$version" '. == [$version]' "$view_stdout" >/dev/null; then
+              echo "npm view $spec did not return the exact version $version" >&2
               exit 1
             fi
             echo "Skip $spec: already published"
             exit 0
           else
             npm_status=$?
-            error_codes=$(grep -Eho 'E[0-9]{3}' "$view_stdout" "$view_stderr" | sort -u || true)
-            if [[ $error_codes != E404 ]]; then
+            # Require one stream and validate raw UTF-8 before jq can replace bad bytes.
+            # Round-trip the events so a duplicate key cannot hide an error.
+            if [[ -s "$view_stdout" && -s "$view_stderr" ]] ||
+              ! cat "$view_stdout" "$view_stderr" | node -e '
+                const { isUtf8 } = require("node:buffer");
+                const bytes = require("node:fs").readFileSync(0);
+                if (isUtf8(bytes)) process.stdout.write(bytes);
+                else process.exitCode = 1;
+              ' | jq --stream -se '
+                [fromstream(.[])] as $docs |
+                ($docs | length) == 1 and . == [$docs[0] | tostream] and
+                ($docs[0] | keys == ["error"] and .error.code == "E404" and
+                  (.error | (keys - ["code", "summary", "detail"]) == [] and all(.[]; type == "string")))
+              ' >/dev/null; then
               echo "npm view $spec failed with status $npm_status:" >&2
               cat "$view_stdout" "$view_stderr" >&2
               exit 1

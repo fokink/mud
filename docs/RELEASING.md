@@ -42,7 +42,7 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
 
 ## 每次发版
 
-1. 只更新有改动的公开包。用 [`scripts/bump-version.sh`](../scripts/bump-version.sh) 修改版本；它支持 `patch`、`minor`、`major` 或严格的显式版本 `X.Y.Z`（可带 prerelease，例如 `0.2.0-rc.1`），不支持 `prerelease` 关键字，支持短名 `mud-core` 和全名 `@fokink/mud-core`：
+1. 只更新有改动的公开包。用 [`scripts/bump-version.sh`](../scripts/bump-version.sh) 修改版本。包名可用目录名 `core`、短名 `mud-core` 或全名 `@fokink/mud-core`，其他公开包同理。版本参数支持 `patch`、`minor`、`major` 或严格的显式版本 `X.Y.Z`（可带 prerelease，例如 `0.2.0-rc.1`），不支持 `prerelease` 关键字：
 
    ```sh
    sh scripts/bump-version.sh mud-core patch
@@ -66,7 +66,7 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
    多包发版时只为实际更新的包打 tag，并按 `core`、`connector-ws`、`connector-telnet`、`storage-sqlite`、`storage-postgres` 的依赖顺序逐个创建和推送。一次推送超过三个 tag 不会触发相应的 GitHub Actions 事件。建议等前一个包的 Publish 开始运行后再推送下一个 tag；若下一个包依赖前一个包的新版本，则等前一个包发布成功后再推送。禁止移动、删除后重建或重指已经使用过的 tag；同名同版本不能覆盖或重发，内容有误时只提升受影响包的版本。
 
 4. 在 GitHub Actions 中确认同一次 `@fokink/*@*` tag push 独立触发了[两条工作流](../.github/workflows/)：
-   - **Publish**（`publish.yml`）只负责测试和发布到 npm，不写 GitHub Release。`test` job 安装依赖并运行含 PostgreSQL 的完整门禁；`publish` job 校验 tag、清单和 `origin/main` 可达性，查询该包的精确版本，仅在明确不存在时打包并发布。npm 经 OIDC 换取短期令牌；从公开仓库以 OIDC 发布公开包时，npm 自动生成 provenance。
+   - **Publish**（`publish.yml`）只负责测试和发布到 npm，不写 GitHub Release。`test` job 安装依赖并运行含 PostgreSQL 的完整门禁；`publish` job 校验 tag、清单和 `origin/main` 可达性，查询该包的精确版本，仅在明确不存在时打包并发布（`npm view` 失败且仅返回一份 `error.code` 为 `E404` 的 JSON 错误）。npm 经 OIDC 换取短期令牌；从公开仓库以 OIDC 发布公开包时，npm 自动生成 provenance。
    - **Release**（`release.yml`）只维护该包的 GitHub Release。`prepare` job [等待并核实 Publish 成功](#等待-publish-成功)，按包生成正文，再由 `release` job 写入。无需维护者或 agent 另写发布说明。
 
    Publish 在 `npm-publish` 组中使用 `queue: max` 串行排队，最多允许 100 个 pending；队列满时，后续触发可能被取消，需等队列消化后[重跑原工作流](#手动运行工作流)。GitHub Actions 的并发队列按开始等待时间而非触发时间先进先出（FIFO），几乎同时触发的运行可能互换顺序。Release 等待时不占用 `npm-publish`；仅写入 job 在独立的 `github-release-write` 并发组中串行执行（`queue: max`，`cancel-in-progress: false`）。
@@ -86,7 +86,7 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
 ### 按包生成发布说明
 
 - **基线**：从目标提交沿主线找本包最近的已发布 tag，不看仓库 Latest。候选 tag 必须指向目标的严格祖先，版本符合严格 SemVer、低于目标且与当时清单一致，npm 上也必须有该精确版本。未发布的 tag 不截断历史；缺少 GitHub Release 不影响已发版本作为基线。基线有歧义或无法核实时停止。
-- **范围**：稳定版回看上一个稳定版，包含期间所有预发布变更；预发布优先回看同一 `X.Y.Z` 的上一个预发布版，否则回看上一稳定版。沿 `first-parent` 从旧到新逐提交检查（不含基线，含目标），首版从根提交算起（含根）。已完全还原的文件或清单字段不计入。
+- **范围**：稳定版回看上一个稳定版，包含期间所有预发布变更；预发布优先回看同一 `X.Y.Z` 的上一个预发布版，否则回看上一稳定版。沿 `first-parent` 从旧到新逐提交检查（不含基线，含目标），首版从根提交算起（含根）。合并提交只与第一父提交比较，不再单列被合入分支的提交。已完全还原的文件或清单字段不计入。
 - **归属**：按实际改动而非提交标题的 scope 判断。计入 `packages/<dir>/src/**`、本包 `README.md`、`LICENSE` 和 `package.json` 的公开字段变化（如 `exports`、`engines`、`keywords`）。跨包提交可归属多个包。仅改自身 `version`、格式、开发依赖或测试脚本不列为普通条目。共享文件、根目录文件、私有包、CI、测试、仓库文档、示例、基准和 `bun.lock` 不自动归给五个包。
 - **依赖**：比较本包两版 npm 成品元数据，按名称列出 `dependencies`、`optionalDependencies` 和 `peerDependencies` 的增删及范围变化。即使清单仍写 `workspace:^`，成品中的 core 范围也可能从 `^0.1.0` 变为 `^0.1.1`。这不代表用户实际安装的版本一定改变。仅调整依赖范围或仅更新版本时明确说明，不复制上游 PR，也不改写未发版包的说明。
 - **标题与分组**：标题为原始完整 tag。提交主题按破坏性变更（`!` 或 `BREAKING CHANGE`）、新功能（`feat`）、修复和性能（`fix`、`perf`）、其他源码、文档和元数据分组，依赖单列。每个提交或 PR 在同一包内只列一次。
@@ -117,7 +117,7 @@ GitHub Latest 是整个仓库的标记；npm dist-tag（如 `latest`）指向单
 
 **Publish → Run workflow** 会新建一次运行，而非重跑。若需手动发布到 npm，在 **Use workflow from** 中选择完整的 release tag。手动运行仍须通过相同校验，不能选 `main` 或其他非 release tag 绕过检查。它不能替代原 `push` 运行，也不会触发 Release 工作流。
 
-旧 tag 所指提交没有新 `release.yml` 时，重跑旧 Publish 也不会启动新工作流。新规则不追溯 `0.1.0`、`0.1.1` 的既有 Release。无法重跑时不要移动或重建 tag；缺失的 Release 需[另行授权后手动补建](#首次发布bootstrap)。修改已有历史正文须单独审核，不属于日常重跑。
+旧 tag 所指提交没有新 `release.yml` 时，重跑旧 Publish 也不会启动新工作流。新规则不追溯原有四个包（`core`、`connector-ws`、`storage-sqlite`、`storage-postgres`）的 `0.1.0`、`0.1.1` 既有 Release。`@fokink/mud-connector-telnet@0.1.0` 已使用新流程。无法重跑时不要移动或重建 tag；缺失的 Release 需[另行授权后手动补建](#首次发布bootstrap)。修改已有历史正文须单独审核，不属于日常重跑。
 
 ### 发布授权边界
 

@@ -37,7 +37,10 @@
 
 Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/README.md) 或 [TelnetTransport](../packages/connector-telnet/README.md)。两者都实现 `@fokink/mud-core` 的 `Transport` 接口，默认监听 `hostname: '127.0.0.1'`、`port: 0`（系统分配端口），可传入 `logger`。仅 WebSocket 使用 `path` 筛选 Upgrade 请求。空闲、背压和发送选项见[等待超时与底层发送](#等待超时与底层发送)。
 
-直接管理这两种传输时，请在回调外执行 `await transport.stop()`。在 `onConnect`、`onMessage` 或 `onDisconnect` 中等待或直接返回 `transport.stop()` 会形成循环等待，因为 `stop()` 要等当前回调结束。由连接层管理时，使用 [`layer.stop()`](#停止与故障)。
+直接管理传输时，请在 `onConnect`、`onMessage` 和 `onDisconnect` 回调外执行 `await transport.stop()`。若要从回调触发停服，请通知外部调用方后返回。由连接层管理时，使用 [`layer.stop()`](#停止与故障)。
+
+- **WebSocket**：`stop()` 要等待在途回调结束。在回调中等待或直接返回 `transport.stop()` 会形成循环等待。
+- **Telnet**：在带有回调重入保护的版本中，从尚未结束的回调或其异步上下文调用同一传输的 `stop()`，返回的 Promise 会立即被拒绝，不会启动停服。`0.1.0` 没有这项保护，回调内等待或直接返回 `transport.stop()` 也会形成循环等待。
 
 `@fokink/mud-connector-telnet` 在 TCP 上按行收发。默认 JSON 编解码器可直接使用；自定义 `Codec` 也须保证一帧一行。
 
@@ -49,7 +52,8 @@ Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/RE
 
 实现 [`Transport`](../packages/core/src/transport/types.ts) 的 `start`、`stop`，可声明单帧 `sendTimeoutMs`（见[发送等待](#等待超时与底层发送)）。
 
-- 同一连接的回调必须使用同一个 `TransportConnection` 对象。`id` 在整个 `ConnectionLayer` 实例生命周期内唯一，断开后也不能复用。
+- 同一连接的回调必须使用同一个 `TransportConnection` 对象。`id` 须为非空字符串，且在整个 `ConnectionLayer` 实例生命周期内唯一，断开后也不能复用。
+- 即使 `transport.start()` 失败，`transport.stop()` 也必须能清理已取得的资源。此时[连接层](../packages/core/src/portal/connection-layer.ts)会调用 `transport.stop()` 并缓存清理操作的 Promise，后续 `layer.stop()` 复用它。WebSocket 和 Telnet 绑定监听端口失败时没有资源需要释放，重复调用 `transport.stop()` 均成功；从未调用过 `start()` 的空闲实例仍会拒绝 `stop()`。
 - 允许同连接并发 `send()`，写出失败时拒绝 Promise。出站缓冲必须有界，耗尽时显式失败并终止连接。
 - 将 `close(reason)` 的[语义原因](PROTOCOL.md#错误码语义)映射为传输动作。关闭生效或传输决定断开后不得再调用 `onMessage`。`onDisconnect` 可在 `close()` 内或之后上报实际断开原因。
 
@@ -75,7 +79,7 @@ Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/RE
 | PostgreSQL | full         | pooled      | false        | true             | `$1`、`$2` |
 
 - SQLite 默认使用内存库，文件库不创建父目录；`maxTransactionDurationMs` 默认为 `Infinity`，可设为正的有限数；业务唯一约束由应用建表声明。
-- PostgreSQL 不设置隔离级别，使用数据库会话默认值；`maxTransactionDurationMs` 声明为 `Infinity`，池的 `max` 限制事务并行度。
+- PostgreSQL 不设置隔离级别，使用数据库会话默认值；`maxTransactionDurationMs` 声明为 `Infinity`。连接池的 `max` 限制事务并行度，显式设置时须为正安全整数。
 - `PostgresBackend.open` 同步建池，连接留到首个查询；`PostgresBackend.connect({signal})` 等首个连接建立后返回，abort 时立即关池并以 `signal.reason` 拒绝，signal 只覆盖这次连接。SQLite 同步打开，无可中止的步骤，不接收 signal。
 - SQLite 的 `close()` 拒绝新入口并排空已准入事务，现有句柄在事务回调结束后失效；PostgreSQL 的 `close()` 同时拒绝现有句柄的后续读写。
 - [Server 启动](../packages/core/src/server/server-startup.ts)时校验五项声明并记录[能力降级告警](PROTOCOL.md#请求与存储日志)。
@@ -83,6 +87,8 @@ Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/RE
 - `transactions: 'none'` 时，`write` 或 `execute` 首次失败原样抛出后端错误；即使 Handler 捕获了错误，同一请求或内部工作内后续的 `write` 和 `execute` 也会被拒绝，已生效的写入不撤销。`read` 和 `query` 仍可用，读失败不建立写屏障。`full` 和 `limited` 不启用此屏障。无论后端能力如何，Handler 结束或执行进入终态后，[四个入口](../packages/core/src/server/dispatcher-scope.ts)都先报事务上下文已过期。
 
 `StorageTransaction` 的入口按副作用选择，而非按是否返回行选择。`read` 和 `query` 只接受用 `@fokink/mud-core` 的 `read(sql)` 声明为无副作用的 `ReadStatement`。可能写入的语句（包括 DDL、带 `WITH` 的写入和有副作用的函数调用）使用 `write<T>` 取得返回行，无返回行时得到 `[]`；不需要结果时用 `execute`，返回 `void`。
+
+`execute`、`write`、`read`、`query` 每次调用只接受**一条 SQL 语句**。后端必须在执行前拒绝多语句输入，不得只执行首句、部分执行或返回嵌套的结果数组。要在同一事务中执行多条语句，请分次调用。
 
 第三方后端须同时实现四个入口。`read(sql)` 只是调用方的类型声明，不检查 SQL。把写入声明成只读违反契约，框架不保证这类写入受屏障保护。迁移理由见 [ADR-0010](adr/0010-storage-transaction-read-write.md)。
 
@@ -180,7 +186,7 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 
 两个示例都用 `@fokink/mud-core`、`@fokink/mud-connector-ws` 和 `@fokink/mud-storage-sqlite` 的公开入口装配，各有一对 Portal 和 Server 进程、真实 WebSocket 连接和独立的 SQLite 文件。
 
-在支持 `SIGUSR2` 的系统上，从仓库根运行 `bun test tests/integration/type-neutral.test.ts`。[这组集成用例](../tests/integration/type-neutral.test.ts)共四例，本地未配置 [PostgreSQL 测试库](CONTRIBUTING.md#postgresql-测试库)时跳过其中的 PostgreSQL 用例。
+按[贡献指南](CONTRIBUTING.md#测试目录)准备支持 `SIGUSR2` 的集成测试环境，从仓库根运行 `bun test tests/integration/type-neutral.test.ts`。[这组集成用例](../tests/integration/type-neutral.test.ts)共四例，本地未配置 [PostgreSQL 测试库](CONTRIBUTING.md#postgresql-测试库)时跳过其中的 PostgreSQL 用例。
 
 **双示例并行。** 具名玩家移动到 `market`，同时匿名订阅者提交表决。两边互调对方的方法都得到 `UNKNOWN_METHOD`。两条连接都没有在途请求时，向表决 Server 发送 `SIGUSR2`，订阅者收到[只读 SQLite 快照](../examples/vote/README.md#自主快照) `vote.snapshot`。停止表决 Portal 后，玩家仍能在原连接上查看所在房间和背包。
 
@@ -212,8 +218,9 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 
 1. 连接层用 `eventSendTimeoutMs` 限制等待响应与事件写出的时间。显式值和连接层 `shutdownTimeoutMs` 均须在 `[1, 2^31−1]` 毫秒内。未指定时，[resolveSendTimeoutMs](../packages/core/src/portal/connection-layer-options.ts) 对有限且至少 1 ms 的 `Transport.sendTimeoutMs` 加 250 ms 并封顶，否则取 30 秒。
 2. 等待超时后调用方结束等待，记录发送失败；请求的 Session 终态屏障不延长到物理发送结束。[连接单写者](../packages/core/src/portal/connection-writer.ts)和[同 Session 事件](../packages/core/src/portal/session-event-queue.ts)共享额外一次等长恢复窗口。窗口内底层 `send()` 成功或失败即解除对应写出屏障；到期仍未结算，后续冲突响应写出失败、冲突事件丢弃，不能越过旧帧。直到实际结算才释放相应串行位和在写事件的帧数、字节数。队外拒绝不走恢复窗口，未结算仍占名额；断开、abort 或停止等待都不能证明写出已结束。见 [a bounded result write](../packages/core/tests/portal/connection-layer.reply.test.ts)、[takeover cannot overtake / a non-settling send](../packages/core/tests/portal/connection-layer.event-dispatch.test.ts)。
-3. [WsTransport](../packages/connector-ws/src/ws-transport-options.ts) 和 [TelnetTransport](#选择传输) 另以 `maxMessageBytes` 限制单帧（默认 1 MiB），`idleTimeoutSeconds` 限制空闲时长（默认 30 秒，`0` 关闭）。每连接有界 FIFO 出站队列在背压下等待可写，`maxQueuedFrames` 默认 1024，`maxQueuedBytes` 默认取 4 MiB 与 `maxMessageBytes` 中的较大者，显式设置也不得小于 `maxMessageBytes`。队列溢出或排队帧过期时，发送失败并断开连接。
-4. 两者的 `sendTimeoutMs` 默认 30000 毫秒，可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。以 WebSocket 为例，对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
+3. [WsTransport](../packages/connector-ws/src/ws-transport-options.ts) 和 [TelnetTransport](#选择传输) 另以 `maxMessageBytes` 限制单帧（默认 1 MiB）。每连接有界 FIFO 出站队列在背压下等待可写，`maxQueuedFrames` 默认 1024，`maxQueuedBytes` 默认取 4 MiB 与 `maxMessageBytes` 中的较大者，显式设置也不得小于 `maxMessageBytes`。队列溢出或排队帧过期时，发送失败并断开连接。
+4. 两者的 `idleTimeoutSeconds` 默认 30 秒，`0` 关闭。Telnet 按读写均无进展的时长判断空闲。WebSocket 只接受 `0..960` 的整数，Bun 会将 `1..7` 上调到 8 秒。Bun 默认主动发送 Ping，即使没有业务消息，心跳应答也能维持连接。若要限制应用空闲时长，须另行跟踪业务活动。
+5. 两者的 `sendTimeoutMs` 默认 30000 毫秒，可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。以 WebSocket 为例，对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
 
 ### 健康快照与部署
 

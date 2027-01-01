@@ -570,6 +570,31 @@ test('a root baseline checks lower unpublished versions but not higher ones', ()
   }
 });
 
+test('compares merges to the first parent without listing side commits or unrelated merges', () => {
+  using h = new History();
+  h.commit('initial', { [manifest]: pkg('1.0.0'), [source]: 'old' });
+  h.tag(`${core}@1.0.0`);
+  h.git('switch', '-qc', 'docs');
+  h.commit('docs: side change (#1)', { 'docs/guide.md': 'guide' });
+  h.git('switch', '-q', 'main');
+  h.commit('fix: main change (#2)', { 'packages/core/src/main.ts': 'main' });
+  h.git('merge', '-q', '--no-ff', '-m', 'docs: merge docs (#3)', 'docs');
+  h.git('switch', '-qc', 'feature');
+  h.commit('feat: side change (#4)', {
+    [source]: 'new',
+    [manifest]: pkg('1.0.0', core, { keywords: ['mud'] }),
+  });
+  h.git('switch', '-q', 'main');
+  h.git('merge', '-q', '--no-ff', '-m', 'fix: merge feature (#5)', 'feature');
+  h.commit('chore: bump (#6)', {
+    [manifest]: pkg('1.0.1', core, { keywords: ['mud'] }),
+  });
+  h.tag(`${core}@1.0.1`);
+  const { notes } = h.generate(`${core}@1.0.1`, { '1.0.0': {}, '1.0.1': {} });
+  expect(pulls(notes)).toEqual([2, 5]);
+  expect(notes).toContain('merge feature（`keywords`）');
+});
+
 test('cross-package rename affects both sides across interleaved versions; shared and private inputs do not', () => {
   using h = new History();
   const otherManifest = 'packages/connector-ws/package.json';

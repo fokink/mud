@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
+  packageDirectories,
   parseTag,
   renderNotes,
   semver,
@@ -154,20 +155,28 @@ function validateWorkflow(source: string): void {
   const publish = asRecord(jobs.publish, 'publish');
   if (!Array.isArray(publish.steps)) throw new Error('missing publish steps');
   const steps = publish.steps.map((step) => asRecord(step, 'publish step'));
-  for (const stepName of [
-    'Verify release tag and commit',
-    'Publish package to npm',
-  ]) {
+  function script(stepName: string) {
     const matches = steps.filter((step) => step.name === stepName);
     if (matches.length !== 1 || typeof matches[0].run !== 'string') {
       throw new Error(`expected one workflow script for ${stepName}`);
     }
-    const mappings = parseShellCase(matches[0].run, '"$package_name"');
-    const actual = mappings.map(({ name, directory }) => ({ name, directory }));
-    if (JSON.stringify(actual) !== JSON.stringify(canonicalMappings)) {
-      throw new Error(`workflow mapping mismatch in ${stepName}`);
-    }
+    return { step: matches[0], run: matches[0].run };
   }
+  const verify = script('Verify release tag and commit');
+  const npm = script('Publish package to npm');
+  const mappings = parseShellCase(verify.run, '"$package_name"');
+  const actual = mappings.map(({ name, directory }) => ({ name, directory }));
+  if (JSON.stringify(actual) !== JSON.stringify(canonicalMappings)) {
+    throw new Error('workflow mapping mismatch');
+  }
+  expect(verify.step.id).toBe('verify');
+  expect(verify.run).toContain(
+    'echo "package_dir=$package_dir" >> "$GITHUB_OUTPUT"',
+  );
+  expect(npm.step.env).toEqual({
+    PACKAGE_DIR: '${{ steps.verify.outputs.package_dir }}',
+  });
+  expect(npm.run).not.toMatch(/\bcase\b/);
 }
 
 function validateBumpVersion(source: string): void {
@@ -368,6 +377,15 @@ function assertPrivateRejection(run: ScriptRun): void {
 test('keeps the workflow package whitelist and mappings canonical', async () => {
   const workflow = await readText('.github/workflows/publish.yml');
   validateWorkflow(workflow);
+  // The writer cannot import prepare code or trust a generated allowlist.
+  const writer = await readText(writerPath);
+  const names = /^const packages = (\[[^;]+\]);$/m.exec(writer);
+  if (!names) throw new Error('Missing Release writer package list');
+  expect(Bun.YAML.parse(names[1])).toEqual(canonicalNames);
+  expect([...packageDirectories.keys()]).toEqual(canonicalNames);
+  for (const { name, directory } of publicPackages) {
+    expect(parseTag(`${name}@1.0.0`).directory).toBe(directory);
+  }
 });
 
 test('separates tag triggers, permissions and queues without changing npm publishing', async () => {
@@ -589,8 +607,14 @@ test('documents stable-only npm publishing and passive prerelease sync', async (
 });
 
 // Run the actual YAML shell with a closed PATH and only the writer checked out
-// for Release. The gh/npm response tape checks the complete argv in order.
-type Call = { argv: string[]; stdout: string; exit?: number };
+// for Release. The gh/npm response tape checks the complete argv in order,
+// including the package directory and arguments passed to the pack stub.
+type Call = {
+  argv: string[];
+  stdout: string | Uint8Array;
+  stderr?: string | Uint8Array;
+  exit?: number;
+};
 
 async function runStep(
   cli: 'gh' | 'npm',
@@ -618,16 +642,73 @@ async function runStep(
     }
     const bin = join(temp, 'bin');
     mkdirSync(bin);
-    if (github) symlinkSync(process.execPath, join(bin, 'bun'));
-    for (const name of ['bash', 'jq', 'cat', 'mktemp', 'rm']) {
+    const stepEnv: Record<string, string> = { PATH: bin, TMPDIR: temp, ...env };
+    for (const name of [
+      'bash',
+      'jq',
+      'cat',
+      'mktemp',
+      'rm',
+      'mkdir',
+      'node',
+      'grep',
+      'sort',
+    ]) {
       const path = Bun.which(name);
       if (!path) throw new Error(`release fixture requires ${name}`);
       symlinkSync(path, join(bin, name));
+    }
+    if (github) symlinkSync(process.execPath, join(bin, 'bun'));
+    else {
+      // Only stub remote Git access. Run the real manifest check and pass its
+      // step output to the publish script, without sharing any shell variables.
+      const verify = steps.find((step) => step.id === 'verify')?.run;
+      if (typeof verify !== 'string') throw new Error('Missing verify step');
+      const { name, version, directory } = parseTag(env.GITHUB_REF_NAME);
+      const dir = join(temp, 'packages', directory);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'package.json'),
+        JSON.stringify({ name, version }),
+      );
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh
+[ "$*" = "fetch --no-tags origin main" ] ||
+[ "$*" = "merge-base --is-ancestor $GITHUB_SHA origin/main" ]
+`,
+        { mode: 0o755 },
+      );
+      const output = join(temp, 'output');
+      const verified = Bun.spawnSync({
+        cmd: [join(bin, 'bash'), '-c', verify],
+        cwd: temp,
+        env: {
+          ...stepEnv,
+          GITHUB_REF: `refs/tags/${env.GITHUB_REF_NAME}`,
+          GITHUB_SHA: sha,
+          GITHUB_OUTPUT: output,
+        },
+      });
+      expect(verified.exitCode, verified.stderr.toString()).toBe(0);
+      const line = readFileSync(output, 'utf8');
+      expect(line).toBe(`package_dir=${directory}\n`);
+      stepEnv.PACKAGE_DIR = line.slice('package_dir='.length).trimEnd();
+      writeFileSync(
+        join(bin, 'bun'),
+        `#!/bin/sh
+set -eu
+jq -cn --args '$ARGS.positional' -- bun "\${PWD#"$TMPDIR"/}" "$@" >> "$TMPDIR/calls"
+: > "$4/archive.tgz"
+`,
+        { mode: 0o755 },
+      );
     }
     writeFileSync(join(temp, 'calls'), '');
     writeFileSync(join(temp, 'notes'), '');
     for (const [n, call] of tape.entries()) {
       writeFileSync(join(temp, `${n}.out`), call.stdout);
+      writeFileSync(join(temp, `${n}.err`), call.stderr ?? '');
       writeFileSync(join(temp, `${n}.exit`), String(call.exit ?? 0));
     }
     writeFileSync(
@@ -639,6 +720,7 @@ while read -r line; do n=$((n + 1)); done < calls
 jq -cn --args '$ARGS.positional' -- "$@" >> calls
 if [ "$1 $2" = 'release create' ]; then cat "$5" > notes; fi
 cat "$n.out"
+cat "$n.err" >&2
 exit "$(cat "$n.exit")"
 `,
       { mode: 0o755 },
@@ -646,7 +728,7 @@ exit "$(cat "$n.exit")"
     const result = Bun.spawnSync({
       cmd: [join(bin, 'bash'), '-c', script],
       cwd: temp,
-      env: { PATH: bin, TMPDIR: temp, ...env },
+      env: stepEnv,
       stdout: 'pipe',
       stderr: 'pipe',
     });
@@ -750,17 +832,120 @@ function writerFixture(tag = coreTag) {
   };
 }
 
-async function expectPublishSkip(tag: string, version: string) {
-  const run = await runStep(
+function runPublish(tag: string, view: Omit<Call, 'argv'>, ...next: Call[]) {
+  return runStep(
     'npm',
     [
-      {
-        argv: ['view', tag, 'version', '--json', '--silent'],
-        stdout: `"${version}"\n`,
-      },
+      { argv: ['view', tag, 'version', '--json', '--silent'], ...view },
+      ...next,
     ],
     { GITHUB_REF_NAME: tag },
   );
+}
+
+const missingVersion = JSON.stringify({
+  error: { code: 'E404', summary: 'No match found for version', detail: '' },
+});
+
+for (const { name, directory } of publicPackages) {
+  test(`packs and publishes only the verified directory for an explicit npm E404: ${directory}`, async () => {
+    const run = await runPublish(
+      `${name}@0.2.0`,
+      { stdout: missingVersion, exit: 1 },
+      {
+        argv: [
+          'bun',
+          `packages/${directory}`,
+          'pm',
+          'pack',
+          '--destination',
+          expect.stringMatching(new RegExp(`/${directory}$`)),
+        ],
+        stdout: '',
+      },
+      {
+        argv: [
+          'publish',
+          expect.stringMatching(new RegExp(`/${directory}/archive\\.tgz$`)),
+          '--access',
+          'public',
+        ],
+        stdout: '',
+      },
+    );
+    expect(run.exit, run.stderr).toBe(0);
+  });
+}
+
+test.each([
+  [
+    'network failure',
+    '{"error":{"code":"ENETUNREACH","detail":"1.2.3-E404"}}',
+    '',
+  ],
+  ['longer code', '{"error":{"code":"E4040"}}', ''],
+  ['mixed errors', missingVersion, '{"error":{"code":"E403"}}'],
+  ['mixed diagnostics', missingVersion, 'network failure'],
+  ['JSON split across streams', '{"error":', '{"code":"E404"}}'],
+  ['invalid detail', '{"error":{"code":"E404","detail":false}}', ''],
+  ['multiple documents', `${missingVersion}\n${missingVersion}`, ''],
+  ['duplicate code', '{"error":{"code":"E403","code":"E404"}}', ''],
+  ['duplicate error', '{"error":{"code":"E403"},"error":{"code":"E404"}}', ''],
+  ['other error', '{"error":{"code":"E404"},"errors":[{"code":"E403"}]}', ''],
+  ['malformed JSON', '{"error":{"code":"E404"}', ''],
+  ['wrong shape', '[{"error":{"code":"E404"}}]', ''],
+  ['missing code', '{"error":{"detail":"E404"}}', ''],
+  ['empty response', '', ''],
+])('does not pack after npm view fails with %s', async (_, stdout, stderr) => {
+  const run = await runPublish(coreTag, { stdout, stderr, exit: 1 });
+  expect(run.exit).not.toBe(0);
+  expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
+});
+
+test.each([
+  ['invalid UTF-8 byte', [0xff]],
+  ['invalid UTF-8 code point', [0xf4, 0x90, 0x80, 0x80]],
+])('does not pack when npm returns %s in an E404 detail', async (_, bytes) => {
+  const invalidResult = Buffer.concat([
+    Buffer.from('{"error":{"code":"E404","detail":"'),
+    Buffer.from(bytes),
+    Buffer.from('"}}'),
+  ]);
+  for (const stream of ['stdout', 'stderr']) {
+    // The exact call tape must end at npm view, before pack or publish.
+    const run = await runPublish(coreTag, {
+      stdout: '',
+      [stream]: invalidResult,
+      exit: 1,
+    });
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
+    expect(run.stdout).not.toContain('Skip');
+  }
+});
+
+test('npm view must return only the exact version to skip', async () => {
+  for (const stdout of ['', '"0.2.1"', '"0.2.0"\n"0.2.0"', missingVersion]) {
+    const run = await runPublish(coreTag, { stdout });
+    expect(run.exit).not.toBe(0);
+    expect(run.stdout).not.toContain('Skip');
+  }
+});
+
+test('an exact version with stderr fails instead of skipping', async () => {
+  const run = await runPublish(coreTag, {
+    stdout: '"0.2.0"\n',
+    stderr: 'unexpected warning\n',
+  });
+  expect(run.exit).not.toBe(0);
+  expect(run.stderr).toContain(
+    `npm view ${coreTag} did not return the exact version 0.2.0`,
+  );
+  expect(run.stdout).not.toContain('Skip');
+});
+
+async function expectPublishSkip(tag: string, version: string) {
+  const run = await runPublish(tag, { stdout: `"${version}"\n` });
   expect(run.exit, run.stderr).toBe(0);
   expect(run.stdout).toContain(`Skip ${tag}: already published`);
 }
@@ -1046,13 +1231,10 @@ test('rejects invalid or private tags and broken prepare outputs before any gh c
 
 test('rejects workflow mutations that lose, mismatch, or hide a branch', async () => {
   const workflow = await readText('.github/workflows/publish.yml');
-  const secondCase = 'Publish package to npm';
-  const secondStart = workflow.indexOf(`- name: ${secondCase}`);
-  const caseStart = workflow.indexOf('case "$package_name" in', secondStart);
+  const caseStart = workflow.indexOf('case "$package_name" in');
   const caseEnd = workflow.indexOf('esac', caseStart) + 'esac'.length;
-  const withoutSecondCase =
-    workflow.slice(0, caseStart) + workflow.slice(caseEnd);
-  expect(() => validateWorkflow(withoutSecondCase)).toThrow();
+  const withoutCase = workflow.slice(0, caseStart) + workflow.slice(caseEnd);
+  expect(() => validateWorkflow(withoutCase)).toThrow();
   const duplicateCase =
     workflow.slice(0, caseEnd) + '\n          ' + workflow.slice(caseStart);
   expect(() => validateWorkflow(duplicateCase)).toThrow(
@@ -1065,12 +1247,13 @@ test('rejects workflow mutations that lose, mismatch, or hide a branch', async (
     'package_dir=storage-postgres ;&\n            @fokink/mud-test-support) package_dir="test-support" ;;',
     'package_dir=storage-postgres ;;&',
   ]) {
-    const changed = workflow
-      .slice(secondStart)
-      .replace(/package_dir=storage-postgres\s*;;/, replacement);
-    expect(() =>
-      validateWorkflow(workflow.slice(0, secondStart) + changed),
-    ).toThrow('invalid "$package_name" branch');
+    const changed = workflow.replace(
+      /package_dir=storage-postgres\s*;;/,
+      replacement,
+    );
+    expect(() => validateWorkflow(changed)).toThrow(
+      'invalid "$package_name" branch',
+    );
   }
 
   const mismatched = workflow.replace(
@@ -1097,35 +1280,55 @@ test('keeps bump-version labels, mappings, and output order canonical', async ()
   validateBumpVersion(script);
 });
 
-test('suggests exactly one tag and push per package in dependency order for reversed input', async () => {
-  const script = await readText('scripts/bump-version.sh');
-  const targets = publicPackages.map(({ name }, index) => ({
-    name,
-    version: `1.0.${index}`,
-  }));
-  const requested = targets.toReversed();
-  const args = requested.flatMap(({ name, version }) => [name, version]);
-  const run = runBumpInIsolation(script, args);
-  expect(run.exitCode, run.stderr).toBe(0);
-  expect(run.bunCalls).toBe('install\n');
+// Directory names, short names, then the original five full names.
+test.each([
+  [1, 0],
+  [3, 1],
+  [5, 2],
+])(
+  'suggests a valid commit and one ordered tag and push per package for %i reversed inputs',
+  async (count, alias) => {
+    const script = await readText('scripts/bump-version.sh');
+    const targets = publicPackages.slice(0, count).map(({ name }, index) => ({
+      name,
+      version: `1.0.${index}`,
+    }));
+    const requested = targets.toReversed();
+    const args = targets
+      .map(({ version }, index) => [bumpAliases[index][alias], version])
+      .toReversed()
+      .flat();
+    const run = runBumpInIsolation(script, args);
+    expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.bunCalls).toBe('install\n');
 
-  // The commit lists the requested changes; only the git commands are sorted.
-  const commit = requested
-    .map(({ name, version }) => `${name}@${version}`)
-    .join(', ');
-  const commands = targets.flatMap(({ name, version }) => [
-    `git tag ${name}@${version}`,
-    `git push origin ${name}@${version}`,
-  ]);
-  const suggestions = run.stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => /^(?:git\b|Suggested commit:)/.test(line));
-  expect(suggestions).toEqual([
-    `Suggested commit: chore(release): ${commit}`,
-    ...commands,
-  ]);
-});
+    const title = /^Suggested commit: (.+)$/m.exec(run.stdout)?.[1] ?? '';
+    const check = Bun.spawnSync([
+      process.execPath,
+      join(root, '.github/scripts/check-title.ts'),
+      title,
+    ]);
+    expect(check.exitCode, check.stderr.toString()).toBe(0);
+    // Keep package details in input order, separate from the bounded subject.
+    const details = Array.from(
+      run.stdout.matchAll(/^  (\S+): \S+ -> (\S+)$/gm),
+      ([, name, version]) => ({ name, version }),
+    );
+    expect(details).toEqual(requested);
+    const commands = targets.flatMap(({ name, version }) => [
+      `git tag ${name}@${version}`,
+      `git push origin ${name}@${version}`,
+    ]);
+    const suggestions = run.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => /^(?:git\b|Suggested commit:)/.test(line));
+    expect(suggestions).toEqual([
+      `Suggested commit: chore(release): 更新 ${count} 个公开包的版本`,
+      ...commands,
+    ]);
+  },
+);
 
 test('rejects bump-version mapping and alias mutations', async () => {
   const script = await readText('scripts/bump-version.sh');
@@ -1140,6 +1343,18 @@ test('rejects bump-version mapping and alias mutations', async () => {
     'storage-postgres|mud-storage-postgres|mud-test-support|@fokink/mud-storage-postgres)',
   );
   expect(() => validateBumpVersion(privateAlias)).toThrow();
+});
+
+test('documents the three accepted package aliases and the scope of legacy releases', async () => {
+  const doc = await readText('docs/RELEASING.md');
+  const bump = extractSection(doc, '## 每次发版', '```sh');
+  for (const alias of bumpAliases[0]) expect(bump).toContain(`\`${alias}\``);
+  const legacy = extractSection(doc, '旧 tag 所指提交', '### 发布授权边界');
+  for (const { directory } of publicPackages) {
+    if (directory !== 'connector-telnet')
+      expect(legacy).toContain(`\`${directory}\``);
+  }
+  expect(legacy).toContain('`@fokink/mud-connector-telnet@0.1.0`');
 });
 
 test('keeps documented release order canonical', async () => {
@@ -1176,7 +1391,31 @@ test('rejects documented order mutations without pre-filtering unknown items', a
   );
 });
 
+test('pins Bun types to the runtime used for the gates', async () => {
+  const pinned = (await readText('.bun-version')).trim();
+  const manifest = asRecord(
+    JSON.parse(await readText('package.json')),
+    'package.json',
+  );
+  const dependencies = asRecord(
+    manifest.devDependencies,
+    'root devDependencies',
+  );
+  expect(dependencies['@types/bun']).toBe(pinned);
+  expect(pinned).toBe(minimumBun);
+});
+
 test('keeps package metadata and documentation on the same minimum Bun version', async () => {
+  const rootManifest = asRecord(
+    JSON.parse(await readText('package.json')),
+    'package.json',
+  );
+  expect(asRecord(rootManifest.engines, 'root engines').bun).toBe(
+    `>=${minimumBun}`,
+  );
+  const readme = await readText('README.md');
+  expect(extractBunMinimums(readme)).toEqual([minimumBun, minimumBun]);
+  expect(readme).toContain(`Bun-%3E%3D${minimumBun}-`);
   const releasing = await readText('docs/RELEASING.md');
   const sources: Record<string, string> = { 'docs/RELEASING.md': releasing };
   for (const packageInfo of publicPackages) {

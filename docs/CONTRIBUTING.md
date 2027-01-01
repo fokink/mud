@@ -20,11 +20,14 @@
 ### 测试目录
 
 - `packages/<包>/src/` 只放包实现。测试可以引用实现，生产代码不得反向依赖测试目录、`bun:test` 或 `@fokink/mud-test-support`。
+- 示例和基准的非测试代码也遵守此限制。为便于静态检查，不得使用 `require()` 或 `createRequire()`，`import()` 只接受字符串字面量，且不得指向共享测试包。仅[规则中列出的游戏基准文件](../.oxlintrc.json)可从共享测试包静态按名导入进程、行读取和计时工具。
 - 包内用例放在同级 `tests/`，按 `src/` 的模块层级组织。`*.test.ts` 由 Bun 运行；`*.typecheck.ts` 只由类型检查验证。示例在各自的 `tests/` 下放用例，基准用例放在 `benchmarks/tests/`。
 - `tests/support/` 放当前套件复用的辅助函数和装配逻辑；`tests/fixtures/` 放测试替身、数据和子进程入口。需要显式启动的夹具不要命名为 `*.test.ts`，避免 Bun 自动执行。跨包通用助手放在 [@fokink/mud-test-support](../packages/test-support/src/index.ts)，只以 `workspace:*` 声明在 `devDependencies` 中。
 - 仓库级架构检查放在 [tests/architecture](../tests/architecture/)，跨包行为放在 [tests/integration](../tests/integration/)。框架核心测试不依赖真实数据库或网络；涉及真实实现的测试放在后端包、传输包或仓库级集成测试中。
 
-开发时可按需运行 `bun run test:unit` 或 `bun run test:integration`。单独验证一个包可运行 `bun test ./packages/storage-sqlite/tests`（以 SQLite 为例）。集成测试中的[无房间表决](../examples/vote/README.md)和[自主通知](INTEGRATION.md#类型中立验证)用例需要支持 `SIGUSR2` 的系统。
+开发时可按需运行 `bun run test:unit` 或 `bun run test:integration`。单独验证一个包可运行 `bun test ./packages/storage-sqlite/tests`（以 SQLite 为例）。
+
+运行完整测试需要 Linux 环境。Oxlint 要加载 TypeScript 规则，发布脚本的架构测试要调用 Node.js 的 `buffer.isUtf8` 和 `jq`，建议使用与 [Publish](../.github/workflows/publish.yml) 一致的 Node.js 24。集成测试要求 `libc.so.6` 提供 [`pidfd_open`](../tests/integration/support/process-exit.ts)，内核支持该调用，且能读取 `/proc` 下相关进程的信息。若无法确认进程已退出并被回收，测试会明确报错，不会将其视为没有残留进程。[无房间表决](../examples/vote/README.md)和[自主通知](INTEGRATION.md#类型中立验证)用例还需要系统支持 `SIGUSR2`。
 
 ### 本地门禁
 

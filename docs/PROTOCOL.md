@@ -139,6 +139,8 @@ Portal 是连接层进程，Server 是业务进程。IPC 传结构化对象，�
 2. Server 的有界关闭流程结束后尝试发送 `{type: 'closed', reason: 'shutdown'}`，再关闭 IPC。未激活时不打开存储；已激活但尚未 `ready` 时中断启动，撤销注册权限并释放已取得的资源。
 3. Portal 有界等待确认与进程退出，必要时 kill 后再次有界等待；仍无法确认退出则关闭失败，并保留写者屏障。
 
+[`IpcChannel.close()`](../packages/core/src/ipc/channel.ts) 幂等，只通知对端，不触发本地 `onClose`，关闭后才注册的本地处理器也不会收到这次通知。对端断开先于本地注册时，注册 `onClose` 会立即收到已记录的断开原因；同一通道至多通知一次。
+
 `closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放。回调或事务仍未退出、扩展清理失败、后端关闭失败、超时或创建仍未完成时都可能发送 `closed`，详见[关闭日志](#关闭日志)。旧写者退出必须以进程退出观测为准。
 
 处理器仍在时，停收后的新请求记 warn `SERVER_SHUTTING_DOWN`（`code`、`reason`、[请求身份](#请求与存储日志)和可得的 `extension`）并回报 `FRAMEWORK_SHUTDOWN`；原在途请求可正常完成。重复关闭不刷新预算，记 warn `SHUTDOWN_IN_PROGRESS`（`code`、`reason`）。见 [readTimerDelay](../packages/core/src/ipc/protocol-parse.ts) 与 [bounds a shutdown budget](../packages/core/tests/ipc/protocol.request.test.ts)、[ServerShutdown.begin](../packages/core/src/server/server-shutdown.ts) 与 [answers every request / shares one deadline](../packages/core/tests/server/server-process.shutdown.test.ts)、[doClose](../packages/core/src/portal/executor/executor-shutdown.ts) 与 [another generation / acknowledges closed but never exits](../packages/core/tests/portal/executor/ipc-executor.close.test.ts)。
@@ -181,7 +183,9 @@ Server 只对获准请求按 method、入口 Session、`authorize` 的顺序检�
 
 下文列出框架提供的字段，不含自定义 logger 的额外绑定。默认 [JsonLogger](../packages/core/src/logging/json-logger.ts) 按级别过滤，输出 `level`、`time`、`msg`；字段无法序列化时输出简化记录。见 [one line of valid JSON / degrades to a simplified line](../packages/core/tests/logging/json-logger.test.ts)。
 
-[请求身份](../packages/core/src/shared/identity.ts)包含 `requestId`、`connectionId`，入口有值时加 `clientRequestId`、`sessionId`。`sessionChange` 不覆盖入口身份，见 [keeps a newly bound session distinct](../packages/core/tests/server/request-runner.result.test.ts)。Server 已知注册信息时可带 `extension`；`attemptId` 不是通用日志字段。
+[请求身份](../packages/core/src/shared/identity.ts)包含 `requestId`、`connectionId`，入口有值时加 `clientRequestId`、`sessionId`。`sessionChange` 不改写请求的入口身份，见 [keeps a newly bound session distinct](../packages/core/tests/server/request-runner.result.test.ts)。Server 已知注册信息时可带 `extension`；`attemptId` 不是通用日志字段。
+
+[SessionRouter](../packages/core/src/portal/session-router.ts) 的路由日志例外：本次操作的字段优先于请求日志的同名绑定。绑定和接管时 `sessionId` 是目标 Session，解除绑定时是实际释放的 Session。例如首次绑定的请求没有入口 Session，但 [`session bound` 仍记录新 ID](../packages/core/tests/portal/connection-layer.session.contract.test.ts)。
 
 - `storage capability degraded`（warn）：Server 启动时按[降级维度](../packages/core/src/storage/degradations.ts)各记一次：`transactions` 非 `full`、`concurrency` 为 `single`、`snapshotRead` 或 `uniqueConstraint` 为 `false`。字段为 `capability`、`declared`、`consequence`。见 [four weak dimensions](../packages/core/tests/server/server-process.degradation.test.ts)。
 - `CANCEL_LOST_TO_COMMIT`（warn）：请求或内部工作因超时或取消结束，但事务已提交。[logLostCommit](../packages/core/src/server/dispatcher-scope.ts) 在对应身份的日志上记录 `code`、`durationMs`，不补发成功结果、绑定或事件。见 [logs CANCEL_LOST_TO_COMMIT](../packages/core/tests/server/dispatcher.cancel.test.ts) 和 [times out when a synchronous COMMIT](../packages/core/tests/server/dispatcher.timeout.test.ts)。
