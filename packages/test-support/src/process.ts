@@ -1,12 +1,11 @@
 import { isRecord } from './json.ts';
 
 /**
- * A bind retry must reclaim the same port after its owner stops. On Linux the
- * whole 127/8 is loopback, so encode the worker PID outside 127.0/16 to keep
- * other workers' port-zero listeners from taking it during that gap.
+ * Bind-retry tests require Linux's 127/8 loopback routing. Encode the worker
+ * PID outside 127.0/16 so port-zero listeners on 127.0.0.1 and other workers
+ * cannot claim the released address and port before the retry.
  */
 export function rebindHostname(): string {
-  if (process.platform !== 'linux') return '127.0.0.1';
   const { pid } = process;
   return `127.${1 + (pid >>> 16)}.${(pid >>> 8) & 255}.${pid & 255}`;
 }
