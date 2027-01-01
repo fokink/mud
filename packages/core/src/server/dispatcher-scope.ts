@@ -172,6 +172,10 @@ export function recordMultiEvent(
   }
   const ids: readonly string[] = sessionIds;
   const count = ids.length;
+  // Array proxies can otherwise skip the loop but still buffer empty targets.
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error('emitToSessions requires a valid session id array length');
+  }
   if (count === 0) {
     return;
   }

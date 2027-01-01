@@ -57,6 +57,32 @@ describe('RequestRunner', () => {
     });
   });
 
+  test('a cancel from a failing setup hook suppresses the IPC result', async () => {
+    const h = startRunner();
+    const request = requestMessage({ method: 'echo' });
+    h.register('echo', async () => 'ok', { access: 'public' });
+    h.backend.capabilities = () => {
+      h.runner.cancel({
+        type: 'cancel',
+        requestId: request.requestId,
+        attemptId: request.attemptId,
+        code: 'TRANSPORT_CLOSED',
+      });
+      throw new Error('capabilities failed');
+    };
+
+    h.runner.accept(request);
+    await tick();
+
+    expect(h.sent).toEqual([]);
+    expect(h.runner.pending).toBe(0);
+    expect(h.dispatcher.execution.pending.pendingRequests).toBe(0);
+    expect(h.backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
+    expect(
+      h.logs().find((line) => line.reason === 'result suppressed after cancel'),
+    ).toMatchObject({ code: 'TRANSPORT_CLOSED' });
+  });
+
   test('a cancel for an older attempt cannot invalidate a reused requestId', async () => {
     const harness = startRunner();
     const held = heldHandler('done');

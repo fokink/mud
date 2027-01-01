@@ -115,6 +115,35 @@ describe('Dispatcher server events', () => {
     expect(outcome).not.toHaveProperty('events');
   });
 
+  test.each([-1, 0.5, Number.NaN])(
+    'rejects a target list claiming length %d before a request or work can commit',
+    async (length) => {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+      const ids = new Proxy(['s'], {
+        get: (target, key) =>
+          key === 'length' ? length : Reflect.get(target, key),
+      });
+      dispatcher.register(
+        'echo',
+        async (ctx) => ctx.emitToSessions(ids, 'ping', null),
+        { access: 'public' },
+      );
+      const request = dispatcher.dispatch('echo', null, { attemptId: 1 });
+      const error = await rejectionOf(request);
+      expect(error.message).toContain('emitToSessions');
+      const work = await dispatcher.execution.runWork('clock', (ctx) =>
+        ctx.emitToSessions(ids, 'ping', null),
+      );
+      expect(work).toMatchObject({
+        ok: false,
+        code: 'WORK_FAILED',
+        reason: error.message,
+      });
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 2 });
+    },
+  );
+
   test('keeps duplicate ids so a broadcast can deliver twice to one session', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });

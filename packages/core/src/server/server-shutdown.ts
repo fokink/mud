@@ -62,9 +62,10 @@ export class ServerShutdown {
   }
 
   begin(target: CloseTarget, message: ShutdownMessage): void {
-    resourcesOf(target).markStopping();
+    // The facade claims the phase before stopping admission: a work source's
+    // stopping listener can synchronously close IPC and re-enter the facade.
     this.deps.markShuttingDown();
-    // Stop admitting both requests and work before taking the drain snapshot.
+    resourcesOf(target).markStopping();
     const budgetMs = message.timeoutMs;
     const pending =
       'runtime' in target
@@ -121,8 +122,8 @@ export class ServerShutdown {
     try {
       await this.drainAndClose(target, limitMs);
     } catch (error) {
-      // Every caller uses `void abort(...)`, so a throw here would be an
-      // unhandled rejection while `completion` never settles.
+      // Message and liveness handlers start abort without awaiting it. A throw
+      // would leave completion pending and mask any subscription failure.
       this.deps.logger.error(
         { code: 'ABORT_DRAIN_FAILED', reason: messageOf(error) },
         'server abort drain failed',

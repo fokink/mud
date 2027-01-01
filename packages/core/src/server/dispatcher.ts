@@ -173,6 +173,7 @@ export class Dispatcher {
     try {
       const requestId = entry.id;
       key = dispatchKey(requestId, meta.attemptId);
+      this.inFlight.set(key, entry);
       const registered = this.handlers.get(name);
       const identity = {
         requestId,
@@ -188,6 +189,7 @@ export class Dispatcher {
         fields.extension = identity.extension;
       }
       const logger = this.execution.logger.child(fields);
+      if (entry.cancellation) throw entry.cancellation;
       if (registered === undefined) {
         logger.warn({ method: name }, 'dispatch rejected: unknown method');
         throw new UnknownHandlerError(name);
@@ -199,7 +201,6 @@ export class Dispatcher {
         );
         throw new AuthenticationRequiredError(name);
       }
-      this.inFlight.set(key, entry);
       const change: SessionChangeHolder = {};
       const policy = this.authorize;
       const { result, buffer } = await this.execution.execute(entry, {
@@ -258,7 +259,12 @@ export class Dispatcher {
       }
       if (buffer.events.length > 0) outcome.events = buffer.events;
       return outcome;
+    } catch (error) {
+      // A setup hook can cancel and then throw before Admission.start runs.
+      throw entry.cancellation ?? error;
     } finally {
+      // Method, access and setup failures can settle without entering execute.
+      entry.settle();
       // A new local attempt may already have reused this key.
       if (key !== undefined && this.inFlight.get(key) === entry) {
         this.inFlight.delete(key);
@@ -268,10 +274,8 @@ export class Dispatcher {
   }
 
   cancel(requestId: string, code: string, attemptId: number): boolean {
-    const cancel = this.inFlight.get(dispatchKey(requestId, attemptId))?.cancel;
-    if (!cancel) return false;
-    cancel(code);
-    return true;
+    const entry = this.inFlight.get(dispatchKey(requestId, attemptId));
+    return entry?.cancel(code) !== undefined;
   }
 }
 

@@ -118,6 +118,58 @@ describe('runServerProcess startup', () => {
     expect(messageTypes(h.messages)).toEqual(['prepared']);
   });
 
+  test('reads extensions once even when every extension is skipped', async () => {
+    const h = startupLink();
+    const backend = new MemoryStorageBackend({
+      capabilities: { transactions: 'none' },
+    });
+    let reads = 0;
+    const done = runServerProcessWithTestOptions({
+      ...h.options,
+      createBackend: () => backend,
+      get extensions() {
+        if (++reads > 1) throw new Error('extensions read twice');
+        return [
+          {
+            name: 'needs-full',
+            requires: { transactions: 'full' as const },
+            register: echoRegistration,
+          },
+        ];
+      },
+    });
+    h.portal.send({ type: 'hello' });
+    await done;
+    expect(reads).toBe(1);
+    expect(messageTypes(h.messages)).toEqual([
+      'prepared',
+      'ready',
+      'granted',
+      'closed',
+    ]);
+    expect(h.errors()).toEqual([]);
+    expect(() => backend.capabilities()).toThrow(/closed/);
+  });
+
+  test('a throwing extensions getter reports one startup failure and closes storage', async () => {
+    const h = startupLink();
+    const backend = new MemoryStorageBackend();
+    const done = runServerProcessWithTestOptions({
+      ...h.options,
+      createBackend: () => backend,
+      get extensions(): never {
+        throw new Error('extensions unavailable');
+      },
+    });
+    h.portal.send({ type: 'hello' });
+    expect((await startupFailure(done)).reason).toBe('extensions unavailable');
+    expect(h.errors()).toEqual([
+      { code: 'SERVER_STARTUP_FAILED', reason: 'extensions unavailable' },
+    ]);
+    expect(messageTypes(h.messages)).toEqual(['prepared']);
+    expect(() => backend.capabilities()).toThrow(/closed/);
+  });
+
   test('sends ready with the backend declaration', async () => {
     const backend = new MemoryStorageBackend({
       capabilities: {

@@ -120,6 +120,132 @@ function stopAsTheStartReturns(stop: (portal: IpcChannel) => void) {
 describe('stop requests while the start is running', () => {
   afterEach(() => vi.useRealTimers());
 
+  test('a subscription throwing after replay aborts startup and closes a late backend', async () => {
+    vi.useFakeTimers();
+    const failure = new Error('subscription failed after replay');
+    const storage = countedBackend();
+    const creation = Promise.withResolvers<StorageBackend>();
+    const stalled = stalledExtension();
+    const events: string[] = [];
+    const h = activationHarness({
+      buffered: [{ type: 'hello' }],
+      respond(message, portal) {
+        if (message.type === 'prepared') portal.send({ type: 'activate' });
+      },
+      wrapChannel: (channel) => ({
+        ...channel,
+        onMessage(handler) {
+          channel.onMessage(handler);
+          throw failure;
+        },
+      }),
+      abortTimeoutMs: BUDGET_MS,
+      createBackend({ signal, onDispose }) {
+        signal.addEventListener('abort', () => events.push('abort'));
+        onDispose(() => {
+          events.push('dispose');
+        });
+        return creation.promise;
+      },
+      extensions: [stalled.extension],
+    });
+    const rejected = rejectionOf(h.done);
+    expect(events).toContain('abort');
+    await advanceTimersByTime(BUDGET_MS - 1);
+    expect(Bun.peek.status(h.done)).toBe('pending');
+    await advanceTimersByTime(1);
+    expect(await rejected).toBe(failure);
+    expect(h.created()).toBe(1);
+    expect(events).toEqual(['abort', 'dispose']);
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_CREATE_TIMEOUT'),
+    ).toHaveLength(1);
+    expect(() => hello(h)).toThrow(/closed/);
+    creation.resolve(storage.backend);
+    await flushMicrotasks();
+    expect(storage.closes()).toBe(1);
+    expect(stalled.started()).toBe(false);
+    expect(types(h)).toEqual(['prepared']);
+  });
+
+  test.each([
+    ['shutdown', 200, 'release'],
+    ['disconnect', BUDGET_MS, 'release'],
+    ['shutdown', 200, 'timeout'],
+    ['disconnect', BUDGET_MS, 'timeout'],
+  ] as const)(
+    'a subscription throwing after replay and %s waits for the original %dms stop until %s',
+    async (stop, budget, until) => {
+      vi.useFakeTimers();
+      const failure = new Error('subscription failed after stop');
+      const elapsedBeforeThrow = 5;
+      const storage = countedBackend();
+      const release = Promise.withResolvers<void>();
+      const events: string[] = [];
+      let portal: IpcChannel;
+      const h = activationHarness({
+        buffered: [{ type: 'hello' }],
+        respond(message, sender) {
+          if (message.type === 'prepared') {
+            portal = sender;
+            portal.send({ type: 'activate' });
+          }
+        },
+        wrapChannel: (channel) => ({
+          ...channel,
+          onMessage(handler) {
+            channel.onMessage(handler);
+            if (stop === 'shutdown') {
+              portal.send({ type: 'shutdown', timeoutMs: budget });
+            } else {
+              portal.close('portal gone');
+            }
+            // Part of the original budget has elapsed before begin fails.
+            vi.advanceTimersByTime(elapsedBeforeThrow);
+            throw failure;
+          },
+        }),
+        abortTimeoutMs: BUDGET_MS,
+        createBackend({ signal, onDispose }) {
+          signal.addEventListener('abort', () => events.push('abort'));
+          onDispose(async () => {
+            events.push('dispose');
+            await release.promise;
+          });
+          return Promise.resolve(storage.backend);
+        },
+      });
+      // Observe the close at rejection, not after later cleanup microtasks.
+      const rejected = h.done.catch((error: unknown) => ({
+        error,
+        closes: storage.closes(),
+        messages: types(h),
+      }));
+      await advanceTimersByTime(budget - elapsedBeforeThrow - 1);
+      expect(events).toEqual(['abort', 'dispose']);
+      expect(storage.closes()).toBe(0);
+      expect(types(h)).toEqual(['prepared']);
+      expect(Bun.peek.status(h.done)).toBe('pending');
+
+      if (until === 'release') release.resolve();
+      await advanceTimersByTime(until === 'timeout' ? 1 : 0);
+      expect(Bun.peek.status(h.done)).toBe('rejected');
+      const atRejection = await rejected;
+      expect(atRejection?.error).toBe(failure);
+      expect(atRejection?.closes).toBe(1);
+      expect(atRejection?.messages).toEqual(
+        stop === 'shutdown' ? ['prepared', 'closed'] : ['prepared'],
+      );
+      if (until === 'timeout') release.resolve();
+      expect(
+        h.logs().filter((line) => line.code === 'EXTENSION_DISPOSE_TIMEOUT'),
+      ).toHaveLength(until === 'timeout' ? 1 : 0);
+      expect(
+        h.logs().filter((line) => line.code === 'IPC_SEND_FAILED'),
+      ).toEqual([]);
+    },
+  );
+
   test('a close in the prepare log prevents sending prepared even during buffered hello replay', async () => {
     const attempted: string[] = [];
     const h = activationHarness({

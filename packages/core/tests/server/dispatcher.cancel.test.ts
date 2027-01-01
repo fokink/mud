@@ -1,8 +1,11 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn, rejectionOf } from '@fokink/mud-test-support';
+import { nextTurn, rejectionOf, silentLogger } from '@fokink/mud-test-support';
 
-import type { DispatchResult } from '../../src/server/dispatcher.ts';
+import {
+  Dispatcher,
+  type DispatchResult,
+} from '../../src/server/dispatcher.ts';
 import {
   FrameworkTimeoutError,
   RequestCancelledError,
@@ -80,6 +83,79 @@ describe('Dispatcher.cancel', () => {
     }
     expect(backend.stats()).toEqual({ committed: 0, rolledBack: 2 });
   });
+
+  test('direct dispatch accepts an exact cancel from its logger before authorization', async () => {
+    const backend = new MemoryStorageBackend();
+    const logger = silentLogger();
+    const accepted: boolean[] = [];
+    let authorized = false;
+    logger.child = (fields) => {
+      if (fields.requestId === 'r') {
+        accepted.push(dispatcher.cancel('r', 'TRANSPORT_CLOSED', 1));
+        accepted.push(dispatcher.cancel('r', 'FRAMEWORK_TIMEOUT', 1));
+      }
+      return logger;
+    };
+    const dispatcher = new Dispatcher({
+      backend,
+      logger,
+      timeoutMs: 1000,
+      authorize: () => {
+        authorized = true;
+        return true;
+      },
+    });
+    dispatcher.register('echo', async () => 'ok', { access: 'public' });
+    const result = await settlementOf(
+      dispatcher.dispatch('echo', null, { requestId: 'r', attemptId: 1 }),
+    );
+    expect(accepted).toEqual([true, false]);
+    expect(result).toEqual({ cancelled: 'TRANSPORT_CLOSED' });
+    expect(authorized).toBe(false);
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
+    expect(dispatcher.execution.pending.pendingRequests).toBe(0);
+  });
+
+  test.each(['missing session', 'unknown method', 'throwing capabilities'])(
+    'an accepted cancel wins over %s before execution starts',
+    async (failure) => {
+      const backend = new MemoryStorageBackend();
+      const logger = silentLogger();
+      const dispatcher = new Dispatcher({ backend, logger, timeoutMs: 1000 });
+      const accepted: boolean[] = [];
+      const cancel = () => {
+        accepted.push(dispatcher.cancel('r', 'TRANSPORT_CLOSED', 1));
+      };
+      if (failure === 'throwing capabilities') {
+        backend.capabilities = () => {
+          cancel();
+          throw new Error('capabilities failed');
+        };
+      } else {
+        logger.child = (fields) => {
+          if (fields.requestId === 'r') cancel();
+          return logger;
+        };
+      }
+      let ran = false;
+      dispatcher.register('private', async () => {
+        ran = true;
+      });
+      const method = failure === 'unknown method' ? 'unknown' : 'private';
+      const result = await settlementOf(
+        dispatcher.dispatch(method, null, {
+          requestId: 'r',
+          attemptId: 1,
+          sessionId: failure === 'throwing capabilities' ? 's' : undefined,
+        }),
+      );
+      expect(accepted).toEqual([true]);
+      expect(result).toEqual({ cancelled: 'TRANSPORT_CLOSED' });
+      expect(ran).toBe(false);
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
+      expect(dispatcher.execution.pending.pendingRequests).toBe(0);
+    },
+  );
 
   test('cancel rejects later writes and rolls the transaction back', async () => {
     const backend = new MemoryStorageBackend();
