@@ -1,6 +1,6 @@
 import type { SpawnedServer } from '../../ipc/spawn-port.ts';
 import { settleWithin } from '../../shared/timeout.ts';
-import { toError } from '../../shared/validation.ts';
+import { messageOf, toError } from '../../shared/validation.ts';
 import { closeChannelQuietly, killQuietly } from './server-launcher.ts';
 import type { ServerState } from './server-slot.ts';
 import { VersionSwitchRecovery } from './version-switch.recovery.ts';
@@ -51,8 +51,11 @@ export class VersionSwitch extends VersionSwitchRecovery {
     const deferred = Promise.withResolvers<void>();
     const completion = Promise.withResolvers<void>();
     const abortSignal = Promise.withResolvers<void>();
+    let spawn: () => SpawnedServer;
     const op: SwitchOperation = {
-      spawn: options.spawn,
+      get spawn() {
+        return spawn;
+      },
       resolve: deferred.resolve,
       reject: deferred.reject,
       completion: completion.promise,
@@ -84,7 +87,20 @@ export class VersionSwitch extends VersionSwitchRecovery {
       granted: newBarrier(),
       failure: undefined,
     };
+    // Claim the slot before a caller's getter can re-enter close() or switchTo().
+    // Snapshot the factory once for both staging and post-promotion recovery.
     slot.beginSwitch(op);
+    try {
+      spawn = options.spawn;
+    } catch (error) {
+      // Snapshot while the switch owns the slot: logging after release must
+      // not re-enter a caller's message getter during recovery.
+      op.failure = new Error(messageOf(error));
+    }
+    if (op.abortError !== undefined || op.failure !== undefined) {
+      void this.completeSwitch(op);
+      return deferred.promise;
+    }
     this.deps.logger.info({}, 'server switch started');
     void this.runSwitch(op);
     return deferred.promise;

@@ -11,8 +11,11 @@ import {
   flushUntil,
   harness,
   preparedMessage,
+  request,
+  requestIds,
   serverAt,
   started,
+  successMessage,
 } from '../../support/ipc-executor.ts';
 import { messagesTo } from '../../support/version-switch.ts';
 
@@ -49,6 +52,101 @@ describe('executor handshake and switch barriers', () => {
       await executor.close();
     },
   );
+
+  test('close from the spawn getter aborts before starting a candidate', async () => {
+    const h = harness();
+    const old = await started(h);
+    let closing: Promise<void> | undefined;
+    const failure = rejectionOf(
+      h.executor.switchTo({
+        get spawn() {
+          closing = h.executor.close();
+          return () => h.makeServer({ readyOnActivate: true });
+        },
+      }),
+    );
+    expect(closing).toBeDefined();
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    await closing;
+    expect(await failure).toMatchObject({
+      details: {
+        stage: 'preparing',
+        closeAborted: true,
+        promoted: false,
+        previousServing: false,
+        rolledBack: false,
+      },
+    });
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    expect(h.servers).toHaveLength(1);
+    expect(messagesTo(old)).toContain('shutdown');
+    expect(old.handle.lastExit()).toMatchObject({ observed: true, code: 0 });
+  });
+
+  test('a throwing spawn getter releases the switch for a retry', async () => {
+    const h = harness();
+    await started(h);
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        get spawn(): never {
+          throw new Error('factory unavailable');
+        },
+      }),
+    );
+    expect(error).toMatchObject({
+      details: {
+        stage: 'preparing',
+        previousServing: true,
+        closeAborted: false,
+      },
+    });
+    expect(h.servers).toHaveLength(1);
+    await h.executor.switchTo({
+      spawn: () => h.makeServer({ readyOnActivate: true }),
+    });
+    await h.executor.close();
+  });
+
+  test('a spawn getter failure reads the message once and keeps serving after a timed-out retry', async () => {
+    const h = harness({ closeChannelOnExit: true, startTimeoutMs: 50 });
+    const old = await started(h);
+    let messageReads = 0;
+    const failure = Object.defineProperty(new Error(), 'message', {
+      get() {
+        messageReads += 1;
+        if (messageReads === 2) old.crash();
+        return 'factory unavailable';
+      },
+    });
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        get spawn(): never {
+          throw failure;
+        },
+      }),
+    );
+    // Retry before any scheduled crash recovery can run.
+    const retry = rejectionOf(
+      h.executor.switchTo({
+        spawn: () => h.makeServer({ silentOnHello: true }),
+      }),
+    );
+    await advanceTimersByTime(50);
+    const timeout = await retry;
+    expect(timeout.message).toMatch(/did not prepare/);
+    expect(timeout).toMatchObject({
+      details: { stage: 'preparing', previousServing: true },
+    });
+    expect(error.message).toContain('factory unavailable');
+    expect(messageReads).toBe(1);
+    expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+
+    const outcome = h.executor.execute(request({ requestId: 'after' }));
+    expect(requestIds(old)).toEqual(['after']);
+    old.send(successMessage('after', 1, 'still-old'));
+    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+    await h.executor.close();
+  });
 
   test('close from the retirement log prevents candidate activation', async () => {
     let closing: Promise<void> | undefined;
