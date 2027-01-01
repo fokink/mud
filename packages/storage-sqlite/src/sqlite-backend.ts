@@ -218,15 +218,16 @@ export class SqliteBackend implements StorageBackend {
       this.assertInTransaction(scope);
       if (!Array.isArray(params))
         throw new TypeError('SQLite bindings must be an array');
-      const statement = this.statementFor(sql);
+      // Preparing a PRAGMA can change the connection even across ROLLBACK.
+      const bindings = toBindings(params);
+      const statement = this.statementFor(sql, bindings.length > 0);
       // Without arguments Bun can reuse previous bindings or insert NULL.
-      if (params.length !== statement.paramsCount) {
+      if (bindings.length !== statement.paramsCount) {
         throw new TypeError(
           `SQL takes ${statement.paramsCount} bindings but ` +
-            `${params.length} were provided`,
+            `${bindings.length} were provided`,
         );
       }
-      const bindings = toBindings(params);
       try {
         if (!discard) return statement.all(...bindings);
         statement.run(...bindings);
@@ -251,12 +252,15 @@ export class SqliteBackend implements StorageBackend {
     };
   }
 
-  private statementFor(sql: string): Statement<never, SQLQueryBindings[]> {
+  private statementFor(
+    sql: string,
+    hasBindings: boolean,
+  ): Statement<never, SQLQueryBindings[]> {
     const cached = this.statements.get(sql);
     if (cached !== undefined) {
       return cached;
     }
-    assertSingleStatement(sql);
+    assertSingleStatement(sql, hasBindings);
     if (this.statements.size >= STATEMENT_CACHE_LIMIT) {
       // size >= STATEMENT_CACHE_LIMIT >= 1, so the first entry always exists.
       const [oldestSql, oldestStatement] = this.statements

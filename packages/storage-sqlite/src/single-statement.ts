@@ -9,9 +9,11 @@ const tokens =
 const trigger =
   /^(?:EXPLAIN (?:QUERY PLAN )?)?CREATE (?:TEMP(?:ORARY)? )?TRIGGER$/i;
 
-export function assertSingleStatement(sql: string): void {
+export function assertSingleStatement(sql: string, hasBindings: boolean): void {
   if (sql.includes('\0')) throw new SyntaxError('SQL cannot contain NUL');
-  if (!sql.includes(';') && /^[ \t\r\n\f\v\uFEFF]*\w/.test(sql)) return;
+  const checkPragma = hasBindings && /\bPRAGMA\b/i.test(sql);
+  if (!checkPragma && !sql.includes(';') && /^[ \t\r\n\f\v\uFEFF]*\w/.test(sql))
+    return;
 
   const prefix: string[] = [];
   let inTrigger = false;
@@ -38,4 +40,11 @@ export function assertSingleStatement(sql: string): void {
     afterSemicolon = false;
   }
   if (prefix.length === 0) throw new SyntaxError('Expected a SQL statement');
+  // PRAGMA takes no parameters, and even EXPLAIN can apply it during prepare.
+  if (
+    checkPragma &&
+    /^(?:EXPLAIN (?:QUERY PLAN )?)?PRAGMA(?: |$)/i.test(prefix.join(' '))
+  ) {
+    throw new TypeError('SQLite PRAGMA does not accept bindings');
+  }
 }

@@ -296,6 +296,42 @@ describe('SqliteBackend', () => {
     },
   );
 
+  const sparseBindings: unknown[] = [];
+  sparseBindings.length = 1;
+  test.each([
+    ['PRAGMA query_only = ON', [undefined], /unsupported SQLite binding/],
+    ['PRAGMA query_only = ON', sparseBindings, /missing SQLite binding/],
+    ['PRAGMA query_only = ON', [1], /bindings/],
+    [
+      '/* hint */ EXPLAIN QUERY /* plan */ PLAN pRaGmA main.query_only(ON);',
+      [1],
+      /bindings/,
+    ],
+  ] as const)(
+    'rejects %s with %p before preparing a PRAGMA',
+    async (sql, params, reason) => {
+      const backend = SqliteBackend.open();
+      try {
+        const error = await rejectionOf(
+          backend.transaction((tx) => tx.execute(sql, params)),
+        );
+        expect(error).toBeInstanceOf(TypeError);
+        // Preparing query_only would make even the next BEGIN IMMEDIATE fail.
+        await backend.transaction((tx) =>
+          tx.execute('CREATE TABLE t AS SELECT ? AS pragma', [1]),
+        );
+        expect(
+          await backend.transaction((tx) =>
+            tx.read(read('SELECT pragma FROM t')),
+          ),
+        ).toEqual([{ pragma: 1 }]);
+        expect(error.message).toMatch(reason);
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
   test('accepts semicolons in SQLite quoted tokens, comments, parameters and trigger bodies', async () => {
     const backend = SqliteBackend.open();
     try {
