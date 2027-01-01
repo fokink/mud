@@ -44,12 +44,7 @@ const overrides = [
   'getter',
 ] as const;
 
-function boundSend(
-  options: SendCase,
-  realm: 'local' | 'foreign',
-  override: (typeof overrides)[number],
-) {
-  const send = settledSend(options, realm);
+function delegatedThen(override: (typeof overrides)[number]) {
   const gate = Promise.withResolvers<void>();
   const bound = gate.promise.then.bind(gate.promise);
   const counts = { accesses: 0, subscriptions: 0 };
@@ -75,8 +70,6 @@ function boundSend(
     Object.defineProperty(value, 'name', { value: 'then' });
   }
   if (override === 'proxy') value = new Proxy(bound, {});
-  const owner =
-    options.kind === 'instance' ? send : Object.getPrototypeOf(send);
   const descriptor =
     override === 'getter'
       ? {
@@ -86,8 +79,44 @@ function boundSend(
           },
         }
       : { value };
+  return { gate, counts, descriptor };
+}
+
+function boundSend(
+  options: SendCase,
+  realm: 'local' | 'foreign',
+  override: (typeof overrides)[number],
+) {
+  const send = settledSend(options, realm);
+  const owner =
+    options.kind === 'instance' ? send : Object.getPrototypeOf(send);
+  const { gate, counts, descriptor } = delegatedThen(override);
   // oxlint-disable-next-line unicorn/no-thenable -- the transport delegates its real completion to another promise
   Object.defineProperty(owner, 'then', descriptor);
+  return { send, gate, counts };
+}
+
+function disguisedSend(kind: 'forged subclass' | 'zero-arity binding') {
+  const P: PromiseConstructor = vm.runInNewContext('Promise');
+  if (kind === 'zero-arity binding') {
+    const send = P.resolve();
+    const { gate, counts, descriptor } = delegatedThen(
+      'renamed same-name custom',
+    );
+    // oxlint-disable-next-line unicorn/no-thenable -- only the arity differs from the intrinsic
+    void Object.defineProperty(P.prototype, 'then', descriptor);
+    return { send, gate, counts };
+  }
+
+  class Subclass extends P<void> {}
+  const send = new Subclass((resolve) => resolve());
+  const ctor = Object.defineProperty(P.bind(null), 'name', {
+    value: 'Promise',
+  });
+  Reflect.set(ctor, 'prototype', Subclass.prototype);
+  Subclass.prototype.constructor = ctor;
+  const { gate, counts, descriptor } = delegatedThen('renamed bound');
+  Reflect.set(Subclass.prototype, 'then', descriptor.value);
   return { send, gate, counts };
 }
 
@@ -128,6 +157,53 @@ async function refusalBurst(send: Promise<void>, release?: () => void) {
     connection.send = original;
     h.controlled.release();
     await Promise.all([running, queued, ...burst]);
+    await h.layer.stop();
+  }
+}
+
+async function expectRefusalLimit({
+  send,
+  gate,
+  counts,
+}: ReturnType<typeof boundSend>) {
+  expect(await refusalBurst(send, gate.resolve)).toEqual({
+    writes: 64,
+    pending: 64,
+    close: 'refusal-backlog',
+    overflow: 'r64',
+    failures: 0,
+  });
+  expect(counts.subscriptions).toBe(64);
+}
+
+async function expectOrderedFailure({
+  send,
+  gate,
+  counts,
+}: ReturnType<typeof boundSend>) {
+  const h = sessionHarness();
+  await h.layer.start();
+  const connection = h.transport.connect('c1');
+  const writes: unknown[] = [];
+  connection.send = (frame) => {
+    writes.push(parseFrame(frame).id);
+    return writes.length === 1 ? send : Promise.resolve();
+  };
+  const first = h.transport.receive('c1', '{"id":"first","method":"work"}');
+  const second = h.transport.receive('c1', '{"id":"second","method":"work"}');
+  try {
+    await nextTurn();
+    expect(writes).toEqual(['first']);
+    expect(Bun.peek.status(first)).toBe('pending');
+    expect(counts.subscriptions).toBe(1);
+    gate.reject(new Error('bound write failed'));
+    await Promise.all([first, second]);
+    expect(writes).toEqual(['first', 'second']);
+    expect(
+      h.logs().filter((line) => line.code === 'TRANSPORT_SEND_FAILED'),
+    ).toMatchObject([{ stage: 'send', reason: 'bound write failed' }]);
+  } finally {
+    gate.resolve();
     await h.layer.stop();
   }
 }
@@ -176,70 +252,79 @@ describe('connection writer promise status', () => {
         test.each(['local', 'foreign'] as const)(
           `%s ${state} ${kind} with a ${override} then keeps the refusal limit`,
           async (realm) => {
-            const { send, gate, counts } = boundSend(options, realm, override);
-            expect(sendStatus(send)).toBe('pending');
-            expect(counts).toEqual({ accesses: 0, subscriptions: 0 });
-            expect(await refusalBurst(send, gate.resolve)).toEqual({
-              writes: 64,
-              pending: 64,
-              close: 'refusal-backlog',
-              overflow: 'r64',
-              failures: 0,
-            });
-            expect(counts.subscriptions).toBe(64);
+            const delegated = boundSend(options, realm, override);
+            expect(sendStatus(delegated.send)).toBe('pending');
+            expect(delegated.counts).toEqual({ accesses: 0, subscriptions: 0 });
+            await expectRefusalLimit(delegated);
           },
         );
 
         test.each(['local', 'foreign'] as const)(
           `%s ordered replies wait for a ${override} then and report its failure: ${state} ${kind}`,
-          async (realm) => {
-            const { send, gate, counts } = boundSend(options, realm, override);
-            const h = sessionHarness();
-            await h.layer.start();
-            const connection = h.transport.connect('c1');
-            const writes: unknown[] = [];
-            connection.send = (frame) => {
-              writes.push(parseFrame(frame).id);
-              return writes.length === 1 ? send : Promise.resolve();
-            };
-            const first = h.transport.receive(
-              'c1',
-              '{"id":"first","method":"work"}',
-            );
-            const second = h.transport.receive(
-              'c1',
-              '{"id":"second","method":"work"}',
-            );
-            try {
-              await nextTurn();
-              expect(writes).toEqual(['first']);
-              expect(Bun.peek.status(first)).toBe('pending');
-              expect(counts.subscriptions).toBe(1);
-              gate.reject(new Error('bound write failed'));
-              await Promise.all([first, second]);
-              expect(writes).toEqual(['first', 'second']);
-              expect(
-                h
-                  .logs()
-                  .filter((line) => line.code === 'TRANSPORT_SEND_FAILED'),
-              ).toMatchObject([
-                { stage: 'send', reason: 'bound write failed' },
-              ]);
-            } finally {
-              gate.resolve();
-              await h.layer.stop();
-            }
-          },
+          (realm) => expectOrderedFailure(boundSend(options, realm, override)),
         );
       }
     }
   }
 
+  for (const kind of ['forged subclass', 'zero-arity binding'] as const) {
+    test(`${kind} stays pending without subscribing`, () => {
+      const { send, gate, counts } = disguisedSend(kind);
+      expect(sendStatus(send)).toBe('pending');
+      expect(counts).toEqual({ accesses: 0, subscriptions: 0 });
+      gate.resolve();
+    });
+    test(`${kind} keeps the refusal limit`, () =>
+      expectRefusalLimit(disguisedSend(kind)));
+    test(`${kind} waits for the ordered write and reports its failure`, () =>
+      expectOrderedFailure(disguisedSend(kind)));
+  }
+
+  // Match the other checked metadata so no second mismatch masks the guard.
+  test.each([
+    'parent depth',
+    'parent then',
+    'tag',
+    'writable',
+    'enumerable',
+    'configurable',
+  ] as const)('forged subclass still differs in its %s', (difference) => {
+    const { send, gate, counts } = disguisedSend('forged subclass');
+    const owner = Object.getPrototypeOf(send);
+    // oxlint-disable-next-line unicorn/no-thenable -- match the native method descriptor
+    Object.defineProperty(owner, 'then', { enumerable: false });
+    Object.defineProperty(owner.constructor, 'prototype', {
+      writable: difference === 'writable',
+      enumerable: difference === 'enumerable',
+      configurable: difference === 'configurable',
+    });
+    const parent = Object.getPrototypeOf(owner);
+    if (difference === 'parent depth') {
+      Reflect.deleteProperty(parent, 'then');
+    } else if (difference === 'parent then') {
+      Object.setPrototypeOf(parent, null);
+    } else {
+      Object.setPrototypeOf(owner, Object.getPrototypeOf(parent));
+    }
+    if (difference !== 'tag') {
+      Object.defineProperty(owner, Symbol.toStringTag, {
+        value: 'Promise',
+        configurable: true,
+      });
+    }
+    expect(sendStatus(send)).toBe('pending');
+    expect(counts).toEqual({ accesses: 0, subscriptions: 0 });
+    gate.resolve();
+  });
+
   test.each([
     'prototype proxy',
+    'parent proxy',
     'then proxy',
     'constructor getter',
+    'tag getter',
     'name getter',
+    'length getter',
     'then getter',
   ] as const)('status never triggers a foreign %s', (kind) => {
     const send = crossRealmPromise('Promise.resolve()');
@@ -249,11 +334,13 @@ describe('connection writer promise status', () => {
       'then',
     )?.value;
     let calls = 0;
+    function trap(): never {
+      calls += 1;
+      throw new Error('unexpected proxy inspection');
+    }
     const traps: ProxyHandler<object> = {
-      getOwnPropertyDescriptor() {
-        calls += 1;
-        throw new Error('unexpected proxy inspection');
-      },
+      getOwnPropertyDescriptor: trap,
+      getPrototypeOf: trap,
     };
     const getter = {
       get() {
@@ -265,6 +352,12 @@ describe('connection writer promise status', () => {
       case 'prototype proxy':
         Object.setPrototypeOf(send, new Proxy(owner, traps));
         break;
+      case 'parent proxy':
+        Object.setPrototypeOf(
+          owner,
+          new Proxy(Object.getPrototypeOf(owner), traps),
+        );
+        break;
       case 'then proxy':
         // oxlint-disable-next-line unicorn/no-thenable -- simulate a proxied intrinsic method
         Object.defineProperty(owner, 'then', {
@@ -274,8 +367,14 @@ describe('connection writer promise status', () => {
       case 'constructor getter':
         Object.defineProperty(owner, 'constructor', getter);
         break;
+      case 'tag getter':
+        Object.defineProperty(owner, Symbol.toStringTag, getter);
+        break;
       case 'name getter':
         Object.defineProperty(original, 'name', getter);
+        break;
+      case 'length getter':
+        Object.defineProperty(original, 'length', getter);
         break;
       case 'then getter':
         // oxlint-disable-next-line unicorn/no-thenable -- simulate a custom then accessor
@@ -285,6 +384,23 @@ describe('connection writer promise status', () => {
     expect(sendStatus(send)).toBe('pending');
     expect(calls).toBe(0);
   });
+
+  test.each(['then', 'name', 'length'] as const)(
+    'a renamed prototype binding with an enumerable %s stays pending',
+    (key) => {
+      const send = crossRealmPromise('Promise.resolve()');
+      const owner = Object.getPrototypeOf(send);
+      const { gate, counts, descriptor } = delegatedThen('renamed bound');
+      // oxlint-disable-next-line unicorn/no-thenable -- only one descriptor flag differs
+      Object.defineProperty(owner, 'then', descriptor);
+      Object.defineProperty(key === 'then' ? owner : descriptor.value, key, {
+        enumerable: true,
+      });
+      expect(sendStatus(send)).toBe('pending');
+      expect(counts).toEqual({ accesses: 0, subscriptions: 0 });
+      gate.resolve();
+    },
+  );
 
   test('an indistinguishable foreign prototype binding never subscribes twice', () => {
     const send = crossRealmPromise('Promise.resolve()');
@@ -311,10 +427,9 @@ describe('connection writer promise status', () => {
     gate.resolve();
   });
 
-  // An ordinary binding has the distinguishable name 'bound then'. Global
-  // replacement of Promise.prototype.then with an exact metadata match is
-  // unsupported: a renamed binding (even of a user function called `then`)
-  // looks intrinsic on Bun. Report the raw status, but never execute the match.
+  // Only an exact match on Promise.prototype itself is out of scope: Bun
+  // gives a renamed binding of a two-argument `then` the same name, length,
+  // descriptors and native source. Use the raw status without executing it.
   test.each([
     'getter',
     'missing',

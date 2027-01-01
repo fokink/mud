@@ -11,8 +11,17 @@ import type {
   UnfinishedWrite,
 } from './event-write.ts';
 
-function dataValue(descriptor: PropertyDescriptor | undefined): unknown {
-  return descriptor && Object.hasOwn(descriptor, 'value')
+// Methods and the constructor link are writable; name, length and the tag
+// are not. Only the constructor's own `prototype` is also non-configurable.
+function builtinValue(
+  descriptor: PropertyDescriptor | undefined,
+  kind: 'member' | 'metadata' | 'prototype',
+): unknown {
+  return descriptor &&
+    Object.hasOwn(descriptor, 'value') &&
+    descriptor.enumerable === false &&
+    descriptor.writable === (kind === 'member') &&
+    descriptor.configurable === (kind !== 'prototype')
     ? descriptor.value
     : undefined;
 }
@@ -20,30 +29,49 @@ function dataValue(descriptor: PropertyDescriptor | undefined): unknown {
 // Never use whatever was installed at import time as the native reference.
 // Reject unknown Bun representations, accessors and proxies without calling them.
 function looksBuiltin(value: unknown, name: 'Promise' | 'then'): boolean {
+  if (typeof value !== 'function' || isProxy(value)) return false;
+  const ownName = Object.getOwnPropertyDescriptor(value, 'name');
+  const length = Object.getOwnPropertyDescriptor(value, 'length');
   return (
-    typeof value === 'function' &&
-    !isProxy(value) &&
-    dataValue(Object.getOwnPropertyDescriptor(value, 'name')) === name &&
+    builtinValue(ownName, 'metadata') === name &&
+    builtinValue(length, 'metadata') === (name === 'then' ? 2 : 1) &&
     Function.prototype.toString.call(value) ===
       `function ${name}() { [native code] }`
   );
 }
 
-// Only the realm's Promise.prototype may supply `then`. An instance or a
-// subclass can shadow it even with a native-looking, renamed bound function.
+// A subclass can point a renamed bound constructor back at its prototype.
+// The intrinsic holder sits directly above Object.prototype and owns the
+// Promise tag itself; a subclass only inherits it until detached.
 function isPromisePrototype(owner: object): boolean {
   if (owner === Promise.prototype) return true;
-  const ctor = dataValue(Object.getOwnPropertyDescriptor(owner, 'constructor'));
+  const parent = Reflect.getPrototypeOf(owner);
+  if (
+    parent === null ||
+    isProxy(parent) ||
+    Reflect.getPrototypeOf(parent) !== null ||
+    Object.hasOwn(parent, 'then')
+  )
+    return false;
+  const tag = Object.getOwnPropertyDescriptor(owner, Symbol.toStringTag);
+  if (builtinValue(tag, 'metadata') !== 'Promise') return false;
+  const ctor = builtinValue(
+    Object.getOwnPropertyDescriptor(owner, 'constructor'),
+    'member',
+  );
   return (
     looksBuiltin(ctor, 'Promise') &&
-    dataValue(Object.getOwnPropertyDescriptor(ctor, 'prototype')) === owner
+    builtinValue(
+      Object.getOwnPropertyDescriptor(ctor, 'prototype'),
+      'prototype',
+    ) === owner
   );
 }
 
-// Never call a candidate to verify it: a binding can ignore our receiver and
-// subscribe to a real write or run user code. On Bun a renamed binding installed
-// on Promise.prototype itself can match all intrinsic metadata. Such global
-// tampering is unsupported and indistinguishable here; we use the raw status.
+// Never call a candidate: a binding can ignore our receiver and subscribe to a
+// real write or run user code. On Bun a renamed binding on Promise.prototype
+// itself can match the intrinsic name, length, descriptors and native source.
+// Such an indistinguishable global replacement still gets the raw status.
 export function sendStatus(
   pending: Promise<void>,
 ): 'pending' | 'fulfilled' | 'rejected' {
@@ -59,7 +87,7 @@ export function sendStatus(
     const then = Object.getOwnPropertyDescriptor(current, 'then');
     if (then !== undefined) {
       return isPromisePrototype(current) &&
-        looksBuiltin(dataValue(then), 'then')
+        looksBuiltin(builtinValue(then, 'member'), 'then')
         ? status
         : 'pending';
     }
