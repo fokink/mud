@@ -226,6 +226,82 @@ describe('game slice Portal lifecycle checks', () => {
   );
 
   test.each(['clean', 'orphan'])(
+    'a throwing startup observer fails once but still drains stdout on SIGTERM (%s)',
+    async (mode) => {
+      const database = tempDatabase({ prefix: 'mud-startup-observer-' });
+      const failure = new Error('startup observer failed');
+      const observed: string[] = [];
+      let replacement: Bun.Subprocess | undefined;
+      try {
+        if (mode === 'orphan') {
+          replacement = Bun.spawn({
+            cmd: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
+            stdin: 'ignore',
+            stdout: 'ignore',
+            stderr: 'ignore',
+          });
+        }
+        const error = await rejectionOf(
+          startPortal(database.directory, {
+            // The listening line must not call the failed observer again. Only
+            // SIGTERM reveals the replacement PID, with no trailing newline.
+            command: [
+              process.execPath,
+              '-e',
+              `import { writeSync } from 'node:fs';
+               process.on('SIGTERM', () => {
+                 if (process.argv[1]) writeSync(1, JSON.stringify({
+                   msg: 'replacement server ready', pid: Number(process.argv[1]),
+                 }));
+                 process.exit(0);
+               });
+               writeSync(1, process.pid + '\\nportal: listening on ws://127.0.0.1:1/\\n');
+               setInterval(() => {}, 1000);`,
+              replacement?.pid.toString() ?? '',
+            ],
+            onStartupLine(line) {
+              observed.push(line);
+              throw failure;
+            },
+            exitTimeoutMs: FIXTURE_EXIT_TIMEOUT_MS,
+            remove: () => database.remove(),
+          }),
+        );
+        expect(error.cause).toBe(failure);
+        expect(observed).toHaveLength(1);
+        const portalPid = Number(observed[0]);
+        expect(portalPid).toBeGreaterThan(0);
+        expect(isProcessAlive(portalPid)).toBe(false);
+        if (replacement !== undefined) {
+          expect(isProcessAlive(replacement.pid)).toBe(false);
+          expect(error.message).toContain(
+            `kept data dir ${database.directory} (forced stop`,
+          );
+        } else {
+          expect(error.message).toContain(
+            `removed data dir ${database.directory}`,
+          );
+        }
+        expect(existsSync(database.directory)).toBe(replacement !== undefined);
+      } finally {
+        if (replacement !== undefined) {
+          replacement.kill('SIGKILL');
+          await withDeadline(
+            replacement.exited,
+            FIXTURE_EXIT_TIMEOUT_MS,
+            'replacement Server exit',
+          );
+        }
+        database.remove();
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [startPortalBudgetMs(FIXTURE_EXIT_TIMEOUT_MS)],
+      cleanupMs: FIXTURE_EXIT_TIMEOUT_MS,
+    }),
+  );
+
+  test.each(['clean', 'orphan'])(
     'startup keeps one ready deadline and drains final PID lines on SIGTERM (%s)',
     async (mode) => {
       const database = tempDatabase({
