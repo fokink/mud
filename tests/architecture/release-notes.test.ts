@@ -15,7 +15,13 @@ import {
   semver,
 } from '../../.github/scripts/release-notes.ts';
 
-const dirs = ['core', 'connector-ws', 'storage-sqlite', 'storage-postgres'];
+// Only these four packages existed at the 0.1.0 and 0.1.1 releases in #16 and #23.
+const historicalDirs = [
+  'core',
+  'connector-ws',
+  'storage-sqlite',
+  'storage-postgres',
+];
 const core = '@fokink/mud-core';
 const ws = '@fokink/mud-connector-ws';
 const repo = 'fokink/mud';
@@ -286,7 +292,7 @@ const firstChanges = [
 
 function historicalManifests(version: string, keywords: boolean) {
   const files: Files = {};
-  for (const dir of dirs) {
+  for (const dir of historicalDirs) {
     files[`packages/${dir}/package.json`] = pkg(version, `@fokink/mud-${dir}`, {
       ...(dir === 'core' ? {} : { dependencies: { [core]: 'workspace:^' } }),
       ...(keywords ? { keywords: ['bun', 'mud'] } : {}),
@@ -299,7 +305,7 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
   using h = new History();
   const initial: Files = {};
   const bootstrap = historicalManifests('0.1.0', false);
-  for (const dir of dirs) {
+  for (const dir of historicalDirs) {
     initial[`packages/${dir}/src/index.ts`] = 'initial';
     initial[`packages/${dir}/package.json`] = JSON.stringify({
       name: `mud-framework-${dir}`,
@@ -313,8 +319,8 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
   for (const [subject, path] of firstChanges)
     h.commit(subject, { [path]: subject });
   h.commit('chore(release): 配置 @fokink npm 公开发布 (#16)', bootstrap);
-  for (const dir of dirs) h.tag(`@fokink/mud-${dir}@0.1.0`);
-  for (const dir of dirs) {
+  for (const dir of historicalDirs) h.tag(`@fokink/mud-${dir}@0.1.0`);
+  for (const dir of historicalDirs) {
     const tag = `@fokink/mud-${dir}@0.1.0`;
     const first = h.generate(tag, {
       ...staged,
@@ -357,8 +363,8 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
     ...historicalManifests('0.1.1', true),
     'bun.lock': 'bump',
   });
-  for (const dir of dirs) h.tag(`@fokink/mud-${dir}@0.1.1`);
-  for (const dir of dirs) {
+  for (const dir of historicalDirs) h.tag(`@fokink/mud-${dir}@0.1.1`);
+  for (const dir of historicalDirs) {
     const name = `@fokink/mud-${dir}`;
     const next = h.generate(`${name}@0.1.1`, {
       ...staged,
@@ -381,6 +387,31 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
       );
   }
 }, 20_000);
+
+test('the first Telnet release includes only its own history and published core range', () => {
+  using h = new History();
+  h.commit('feat: existing packages (#1)', historicalManifests('0.1.1', true));
+  h.tag(`${ws}@0.1.1`);
+  const name = '@fokink/mud-connector-telnet';
+  const tag = `${name}@0.1.0`;
+  h.commit('feat: add Telnet (#2)', {
+    'packages/connector-telnet/package.json': pkg('0.1.0', name, {
+      dependencies: { [core]: 'workspace:^' },
+    }),
+    'packages/connector-telnet/src/index.ts': 'transport',
+    'packages/connector-telnet/LICENSE': 'MIT',
+  });
+  h.tag(tag);
+  const { base, notes } = h.generate(tag, {
+    '0.1.0': { dependencies: { [core]: '^0.1.1' } },
+  });
+  expect(base).toBe('root');
+  expect(pulls(notes)).toEqual([2]);
+  expect(notes).toContain('运行依赖 `@fokink/mud-core`：新增 `^0.1.1`');
+  expect(notes).toContain(
+    `[本包源码树](${web}/tree/%40fokink/mud-connector-telnet%400.1.0/packages/connector-telnet)`,
+  );
+});
 
 test('0.1.2 ignores the staged npm placeholder but requires every real lower version to have a tag', () => {
   using h = new History();

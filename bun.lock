@@ -16,6 +16,16 @@
         "typescript": "7.1.2",
       },
     },
+    "packages/connector-telnet": {
+      "name": "@fokink/mud-connector-telnet",
+      "version": "0.1.0",
+      "dependencies": {
+        "@fokink/mud-core": "workspace:^",
+      },
+      "devDependencies": {
+        "@fokink/mud-test-support": "workspace:*",
+      },
+    },
     "packages/connector-ws": {
       "name": "@fokink/mud-connector-ws",
       "version": "0.1.1",
@@ -59,6 +69,8 @@
     },
   },
   "packages": {
+    "@fokink/mud-connector-telnet": ["@fokink/mud-connector-telnet@workspace:packages/connector-telnet"],
+
     "@fokink/mud-connector-ws": ["@fokink/mud-connector-ws@workspace:packages/connector-ws"],
 
     "@fokink/mud-core": ["@fokink/mud-core@workspace:packages/core"],

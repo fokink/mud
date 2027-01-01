@@ -37,6 +37,10 @@ resolve_package() {
       package_dir=connector-ws
       package_name=@fokink/mud-connector-ws
       ;;
+    connector-telnet|mud-connector-telnet|@fokink/mud-connector-telnet)
+      package_dir=connector-telnet
+      package_name=@fokink/mud-connector-telnet
+      ;;
     storage-sqlite|mud-storage-sqlite|@fokink/mud-storage-sqlite)
       package_dir=storage-sqlite
       package_name=@fokink/mud-storage-sqlite
@@ -121,7 +125,7 @@ done <"$plan"
 echo
 echo "Suggested commit: chore(release): $(awk -F '\t' '{printf "%s%s@%s", (NR == 1 ? "" : ", "), $2, $4}' "$plan")"
 echo "Suggested tags (push in dependency order):"
-for package_dir in core connector-ws storage-sqlite storage-postgres; do
+for package_dir in core connector-ws connector-telnet storage-sqlite storage-postgres; do
   while IFS="$(printf '\t')" read -r planned_dir package_name current target; do
     if [ "$planned_dir" = "$package_dir" ]; then
       printf '  git tag %s@%s\n' "$package_name" "$target"

@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 const packages = new Map([
   ['@fokink/mud-core', 'core'],
   ['@fokink/mud-connector-ws', 'connector-ws'],
+  ['@fokink/mud-connector-telnet', 'connector-telnet'],
   ['@fokink/mud-storage-sqlite', 'storage-sqlite'],
   ['@fokink/mud-storage-postgres', 'storage-postgres'],
 ]);

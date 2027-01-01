@@ -18,6 +18,7 @@ const {
 const packages = [
   '@fokink/mud-core',
   '@fokink/mud-connector-ws',
+  '@fokink/mud-connector-telnet',
   '@fokink/mud-storage-sqlite',
   '@fokink/mud-storage-postgres',
 ];

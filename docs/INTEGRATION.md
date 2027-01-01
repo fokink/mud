@@ -33,6 +33,16 @@
 3. **Server**：需要自主工作的扩展改用 [WorkSource](../packages/core/src/server/work.ts)，在装配处[明确批准](#server-内部工作)。仅处理请求的扩展不必增加钩子。两种装配都要完成[许可握手](PROTOCOL.md#自主运行许可与通知)。
 4. **自定义 IPC 与测试夹具**：更新 [IpcMessage、IpcParseResult 和 parseIpcMessage](../packages/core/src/index.ts) 的使用方，处理 `grant`、`granted`、`revoke`、`notice`、`credit`。模拟 Server 时须回显许可世代，见 [FakeServerProcess](../packages/core/tests/fixtures/fake-server-process.ts)；设 `confirmGrant: false` 可[验证确认缺失](../packages/core/tests/portal/executor/ipc-executor.notices.test.ts)。模拟执行器时用 [controlledExecutor.notify](../packages/core/tests/fixtures/layer-controlled.ts) 单独交付批次。真实进程可用 [holdHandshake](../tests/integration/support/two-process-harness.ts) 暂扣 `grant`，核对[接管顺序](../tests/integration/work-notices.test.ts)。
 
+### 选择传输
+
+Portal 可向 `ConnectionLayer` 注入 [WsTransport](../packages/connector-ws/README.md) 或 [TelnetTransport](../packages/connector-telnet/README.md)。两者都实现 `@fokink/mud-core` 的 `Transport` 接口，默认监听 `hostname: '127.0.0.1'`、`port: 0`（系统分配端口），可传入 `logger`。仅 WebSocket 使用 `path` 筛选 Upgrade 请求。空闲、背压和发送选项见[等待超时与底层发送](#等待超时与底层发送)。
+
+`@fokink/mud-connector-telnet` 在 TCP 上按行收发。默认 JSON 编解码器可直接使用；自定义 `Codec` 也须保证一帧一行。
+
+- 入站接受 LF 或 CRLF，按 UTF-8 解码，空行也交付。出站 `send(string | Uint8Array)` 拒绝含 CR、LF 或超过 `maxMessageBytes` 的消息体，将每个 IAC 字节转义为两个 IAC 后追加 CRLF。
+- 拒绝所有选项协商，跳过子协商，不启用 NAWS、TTYPE、CHARSET、MCCP 或 GMCP。详见 [Telnet 行帧](PROTOCOL.md#telnet-行帧)。
+- `close(reason)` 只接受 `connection-limit`、`event-backlog`、`refusal-backlog`，均关闭 TCP 连接。此包不提供 TLS、客户端模式或连接级元数据。
+
 ### 自定义传输
 
 实现 [`Transport`](../packages/core/src/transport/types.ts) 的 `start`、`stop`，可声明单帧 `sendTimeoutMs`（见[发送等待](#等待超时与底层发送)）。
@@ -200,13 +210,14 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 
 1. 连接层用 `eventSendTimeoutMs` 限制等待响应与事件写出的时间。显式值和连接层 `shutdownTimeoutMs` 均须在 `[1, 2^31−1]` 毫秒内。未指定时，[resolveSendTimeoutMs](../packages/core/src/portal/connection-layer-options.ts) 对有限且至少 1 ms 的 `Transport.sendTimeoutMs` 加 250 ms 并封顶，否则取 30 秒。
 2. 等待超时后调用方结束等待，记录发送失败；请求的 Session 终态屏障不延长到物理发送结束。[连接单写者](../packages/core/src/portal/connection-writer.ts)和[同 Session 事件](../packages/core/src/portal/session-event-queue.ts)共享额外一次等长恢复窗口。窗口内底层 `send()` 成功或失败即解除对应写出屏障；到期仍未结算，后续冲突响应写出失败、冲突事件丢弃，不能越过旧帧。直到实际结算才释放相应串行位和在写事件的帧数、字节数。队外拒绝不走恢复窗口，未结算仍占名额；断开、abort 或停止等待都不能证明写出已结束。见 [a bounded result write](../packages/core/tests/portal/connection-layer.reply.test.ts)、[takeover cannot overtake / a non-settling send](../packages/core/tests/portal/connection-layer.event-dispatch.test.ts)。
-3. [WsTransport](../packages/connector-ws/src/ws-transport-options.ts) 另以 `maxMessageBytes` 限制单帧、`maxQueuedFrames` / `maxQueuedBytes` 限制每连接出站容量，`maxQueuedBytes` 不得小于 `maxMessageBytes`；`idleTimeoutSeconds` 限制空闲时长。其 `sendTimeoutMs` 可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
+3. [WsTransport](../packages/connector-ws/src/ws-transport-options.ts) 和 [TelnetTransport](#选择传输) 另以 `maxMessageBytes` 限制单帧（默认 1 MiB），`idleTimeoutSeconds` 限制空闲时长（默认 30 秒，`0` 关闭）。每连接有界 FIFO 出站队列在背压下等待可写，`maxQueuedFrames` 默认 1024，`maxQueuedBytes` 默认取 4 MiB 与 `maxMessageBytes` 中的较大者，显式设置也不得小于 `maxMessageBytes`。队列溢出或排队帧过期时，发送失败并断开连接。
+4. 两者的 `sendTimeoutMs` 默认 30000 毫秒，可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。以 WebSocket 为例，对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
 
 ### 健康快照与部署
 
 - [`layer.health()`](../packages/core/src/portal/health.ts) 是无副作用的同步快照，不提供 HTTP 端点。`ready` 表示已启动且执行器就绪；已启动但执行器未就绪时 `health().state` 为 `degraded`。写者退出未确认而阻塞恢复时看 `health().executor.state` 的 `blocked`；执行器报告抛错或形状无效时为 `unknown`。快照不能替代请求准入或资源释放确认。
 - `health().eventBacklog` 的 `frames` / `bytes` 包含全部事件缓冲及在写帧，`connections` 只数非空 Connection 队列，`backlogDisconnects` 是事件积压断开的累计连接数，不含拒绝积压断开与关闭期丢弃。
-- core 与 `WsTransport` 不终止 TLS；不可信网络前由反向代理或其他传输实现终止 TLS，代理须转发 WebSocket Upgrade，后端明文监听与健康端点置于受保护网络；TLS 不替代认证与授权。
+- core、`WsTransport` 和 `TelnetTransport` 均不终止 TLS。面向不可信网络时，由代理或其他传输实现终止 TLS；WebSocket 代理须转发 Upgrade，Telnet 需使用 TCP 代理。后端明文监听与健康端点置于受保护网络；TLS 不替代认证与授权。
 
 ## 运行与关闭
 

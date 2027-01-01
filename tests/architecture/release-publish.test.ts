@@ -68,17 +68,20 @@ function jobPage(...items: unknown[]) {
   return { total_count: items.length, jobs: items };
 }
 
-test('waits for the exact tag on a four-package SHA, then checks the current attempt only', async () => {
-  const siblings = ['connector-ws', 'storage-sqlite', 'storage-postgres'].map(
-    (dir, id) => {
-      const tag = `@fokink/mud-${dir}@0.2.0`;
-      return Object.assign({}, run, {
-        id: id + 1,
-        head_branch: tag,
-        display_title: `Publish refs/tags/${tag}`,
-      });
-    },
-  );
+test('waits for the exact tag on a five-package SHA, then checks the current attempt only', async () => {
+  const siblings = [
+    'connector-ws',
+    'connector-telnet',
+    'storage-sqlite',
+    'storage-postgres',
+  ].map((dir, id) => {
+    const tag = `@fokink/mud-${dir}@0.2.0`;
+    return Object.assign({}, run, {
+      id: id + 1,
+      head_branch: tag,
+      display_title: `Publish refs/tags/${tag}`,
+    });
+  });
   const api = fixture(
     runPage(),
     runPage(...siblings),
