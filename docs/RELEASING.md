@@ -48,7 +48,9 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
 
    脚本只修改对应 `packages/<包>/package.json` 的 `version`，不会自动调整依赖范围，然后运行 `bun install` 刷新 `bun.lock`。它不会自动 commit、tag 或 push；成功后会打印建议的 Conventional Commit 和按依赖顺序执行的 tag/push 命令。若 core 有不兼容变更，需同步适配、验证并提升依赖方版本，重新打包发布以更新范围；已发布的 tarball 不会自动改变。
 
-   **当前只发布稳定版。** 脚本能写入预发布版本，但 `npm publish` 未配置预发布 dist-tag（如 `--tag next`），默认会拒绝发布 RC。Publish 失败时，Release 也会停止，不会创建 GitHub Release。
+   **当前发布链只支持稳定版。** `bump-version.sh` 可以写入预发布版本，但 `npm publish` 未配置预发布 dist-tag（如 `--tag next`），不支持向 npm 发布新的预发布版本。若 Publish 未成功，Release 会在[等待 Publish 成功](#等待-publish-成功)时停止，不会创建或更新 GitHub Release。
+
+   如果该包的精确预发布版本已由维护者手动发布或经外部流程发布到 npm，Publish 核实后会输出 `Skip` 并成功退出。通过其余校验后，Release 才会按 [Latest 约定](#github-release-的-latest-约定)创建或同步 GitHub 预发布。这只是对 npm 已有版本的被动同步，不是发布新预发布版本的途径。
 
 2. 检查脚本输出和下游依赖范围，通过[本地门禁](CONTRIBUTING.md#本地门禁)后，将清单和锁文件一起提交，例如 `chore(release): @fokink/mud-core@0.2.0`，按正常 PR 流程合并。
 3. 仅维护者可以在**已审核并合入 `main` 的提交**上创建并推送 release tag。tag 使用 npm 风格的全包名和版本，不带 `v` 前缀，例如：
@@ -92,7 +94,8 @@ npm 不支持为尚未创建的包预设 Trusted Publisher。首版由具有 `@f
 GitHub Latest 是整个仓库的标记；npm dist-tag（如 `latest`）指向单个包的版本。修改 GitHub Latest 不会调整 npm dist-tag。
 
 - 只有 `@fokink/mud-core` 的稳定新版显式设为 Latest（`make_latest=true`）。写入前检查已发布的稳定 core Release；已有更高版本时，重跑或补建旧 core 不得提升为 Latest（`make_latest=false`）。无法确认时停止。
-- `@fokink/mud-connector-ws`、`@fokink/mud-storage-sqlite` 和 `@fokink/mud-storage-postgres` 均显式设为非 Latest（`make_latest=false`）。任何包的预发布都应设 `prerelease=true`、`make_latest=false`。
+- `@fokink/mud-connector-ws`、`@fokink/mud-storage-sqlite` 和 `@fokink/mud-storage-postgres` 均显式设为非 Latest（`make_latest=false`）。
+- 对于 npm 已有且 Publish 核实后 `Skip` 的预发布版本，所有包（含 core）都按 `prerelease=true`、`make_latest=false` 创建 GitHub Release。已有 Release 必须已标为预发布，才会同步 `make_latest=false`；状态不符时停止，不自动更改发布类型。
 
 ### 写入与人工编辑保护
 

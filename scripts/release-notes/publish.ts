@@ -1,7 +1,7 @@
 import {
-  checkManifest,
   type Manifest,
   record,
+  type RegistryVersions,
   registryVersions,
   type Release,
 } from './package';
@@ -196,16 +196,13 @@ export async function publishedVersions(
   target: Release,
   sleep: Sleep = Bun.sleep,
   attempt = 0,
-): Promise<Manifest> {
+): Promise<RegistryVersions> {
   const value = await get(
     `https://registry.npmjs.org/${target.name.replaceAll('/', '%2f')}`,
   );
   if (value !== undefined) {
     const versions = registryVersions(target, value);
-    if (Object.hasOwn(versions, target.version)) {
-      checkManifest(target, versions[target.version]);
-      return versions;
-    }
+    if (Object.hasOwn(versions, target.version)) return versions;
   }
   // A newly published version can be absent from a cached packument or
   // the registry may still return 404. Other HTTP/JSON errors fail closed.

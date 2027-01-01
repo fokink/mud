@@ -5,7 +5,6 @@ import {
   verifyTarget,
 } from './release-notes/history';
 import {
-  checkManifest,
   dependencyChanges,
   record,
   type Release,
@@ -18,6 +17,8 @@ import {
   waitForPublish,
 } from './release-notes/publish';
 import { pinnedBase, renderNotes } from './release-notes/render';
+
+export const prepareTimeoutMs = 90 * 60_000;
 
 // Unpublished attempts are not baselines. Only a confirmed terminal failure
 // can be crossed; absent, pending or successful-but-invisible runs need review.
@@ -64,8 +65,8 @@ export async function prepare(
   await checkUnpublished(github, repo, unpublished);
   const changes = collectChanges(target, base);
   const dependencies = dependencyChanges(
-    base ? checkManifest(base, versions[base.version]) : {},
-    checkManifest(target, versions[target.version]),
+    base ? versions[base.version] : {},
+    versions[target.version],
   );
   const notes = renderNotes(repo, target, base, changes, dependencies);
   return {
@@ -96,7 +97,7 @@ if (import.meta.main) {
   }
   const target = verifyTarget(tag, sha);
   process.stderr.write(`Preparing ${tag} at ${sha}\n`);
-  const deadline = Date.now() + 90 * 60_000;
+  const deadline = Date.now() + prepareTimeoutMs;
   const result = await prepare(
     repo,
     target,

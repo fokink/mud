@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
 import { rejects } from 'node:assert/strict';
-import { prepare } from '../../scripts/release-notes';
+import { prepare, prepareTimeoutMs } from '../../scripts/release-notes';
 import {
   publishedVersions,
   readJSON,
@@ -41,7 +41,7 @@ const jobs = 'actions/runs/42/attempts/3/jobs?per_page=100&page=1';
 const manifest = { name: target.name, version: target.version };
 const packument = { name: target.name, versions: { '0.2.0': manifest } };
 const registry = 'https://registry.npmjs.org/@fokink%2fmud-core';
-const deadline = () => Date.now() + 90 * 60_000;
+const deadline = () => Date.now() + prepareTimeoutMs;
 
 function fixture(...values: unknown[]) {
   const requests: string[] = [];
@@ -195,6 +195,10 @@ test('green workflow with missing, skipped, failed, duplicate, stale or foreign 
   }
 });
 
+test('prepare limits the Publish wait to 90 minutes', () => {
+  expect(prepareTimeoutMs).toBe(5_400_000);
+});
+
 test('stops waiting before the next poll would exceed the deadline', async () => {
   const api = fixture(runPage());
   await rejects(
@@ -218,6 +222,49 @@ test('retries a 404 or stale npm inventory but requires the precise version', as
     /not visible/,
   );
   expect(absent.waits).toEqual([2000, 4000, 8000, 16000]);
+});
+
+test('rejects an npm placeholder target immediately rather than waiting for visibility', async () => {
+  const placeholder = {
+    ...manifest,
+    stub: true,
+    description: 'Temporary package placeholder for staged publishing',
+  };
+  const npm = fixture({
+    name: target.name,
+    versions: { '0.2.0': placeholder },
+  });
+  await rejects(publishedVersions(npm.get, target, npm.sleep), /placeholder/);
+  expect(npm.requests).toEqual([registry]);
+  expect(npm.waits).toEqual([]);
+});
+
+test('inconsistent staging metadata or identity cannot hide a historical version', async () => {
+  const staged = {
+    name: target.name,
+    version: '0.0.0-stage',
+    stub: true,
+    description: 'Temporary package placeholder for staged publishing',
+  };
+  for (const override of [
+    { name: 'other' },
+    { version: '0.1.0' },
+    { stub: 'true' },
+    { stub: false },
+    { description: 'ordinary release' },
+    { description: null },
+  ]) {
+    const npm = fixture({
+      name: target.name,
+      versions: {
+        ...packument.versions,
+        [staged.version]: { ...staged, ...override },
+      },
+    });
+    await rejects(publishedVersions(npm.get, target, npm.sleep));
+    expect(npm.requests).toEqual([registry]);
+    expect(npm.waits).toEqual([]);
+  }
 });
 
 test('malformed npm inventory or wrong exact manifest is not treated as eventual consistency', async () => {

@@ -22,13 +22,19 @@ const entry = join(import.meta.dir, '../../scripts/release-notes.ts');
 const preload = join(import.meta.dir, 'fixtures/release-http.ts');
 const manifest = 'packages/core/package.json';
 const source = 'packages/core/src/index.ts';
+const staged = {
+  '0.0.0-stage': {
+    stub: true,
+    description: 'Temporary package placeholder for staged publishing',
+  },
+};
 
 type Files = Record<string, string | null>;
 type Metadata = Record<string, unknown>;
 type Inventory = Record<string, Metadata>;
 type Scenario = {
   body?: string;
-  previous?: { tag: string; sha: string; conclusion: string | null };
+  previous?: { tag: string; sha: string; conclusion?: string | null };
 };
 
 function pkg(version: string, name = core, extra: Metadata = {}) {
@@ -157,7 +163,9 @@ class History {
       const prev = scenario.previous;
       routes.push([
         runURL(prev.sha),
-        runs(prev.sha, prev.tag, prev.conclusion),
+        prev.conclusion === undefined
+          ? { total_count: 0, workflow_runs: [] }
+          : runs(prev.sha, prev.tag, prev.conclusion),
       ]);
     }
     const output = join(this.dir, '.git', 'output');
@@ -312,6 +320,7 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
   for (const dir of dirs) {
     const tag = `@fokink/mud-${dir}@0.1.0`;
     const first = h.generate(tag, {
+      ...staged,
       '0.1.0': dir === 'core' ? {} : { dependencies: { [core]: '^0.1.0' } },
     });
     expect(first.base).toBe('root');
@@ -355,6 +364,7 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
   for (const dir of dirs) {
     const name = `@fokink/mud-${dir}`;
     const next = h.generate(`${name}@0.1.1`, {
+      ...staged,
       '0.1.0': dir === 'core' ? {} : { dependencies: { [core]: '^0.1.0' } },
       '0.1.1': dir === 'core' ? {} : { dependencies: { [core]: '^0.1.1' } },
     });
@@ -374,6 +384,23 @@ test('replays the eight 0.1.0/0.1.1 package histories, not the repository change
       );
   }
 }, 20_000);
+
+test('0.1.2 ignores the staged npm placeholder but requires every real lower version to have a tag', () => {
+  using h = new History();
+  for (const version of ['0.1.0', '0.1.1', '0.1.2']) {
+    h.commit('chore: bump', { [manifest]: pkg(version) });
+    h.tag(`${core}@${version}`);
+  }
+  const tag = `${core}@0.1.2`;
+  const versions = { ...staged, '0.1.0': {}, '0.1.1': {}, '0.1.2': {} };
+  expect(h.generate(tag, versions).base).toBe(`${core}@0.1.1`);
+  expect(() => h.generate(tag, { ...versions, '0.1.2-rc.1': {} })).toThrow(
+    'Missing ancestor tag for npm versions: 0.1.2-rc.1',
+  );
+  expect(() => h.generate(tag, { ...versions, '0.0.0-stage': {} })).toThrow(
+    'Missing ancestor tag for npm versions: 0.0.0-stage',
+  );
+});
 
 test('an annotated first tag includes the root, and a pure bump has its own empty summary', () => {
   using h = new History();
@@ -449,6 +476,8 @@ test('only confirmed failed earlier tags can be crossed, and a delayed publicati
     body: first.notes.replaceAll('\n', '\r\n'),
   });
   expect(rerun.notes).toBe(first.notes);
+  const edited = first.notes.replace('retained', 'manually edited');
+  expect(h.generate(tag, delayed, { body: edited }).base).toBe(previous.tag);
   expect(() =>
     h.generate(tag, delayed, { body: first.notes.replace('sha=', 'sha=b') }),
   ).toThrow('different commit');
@@ -460,6 +489,57 @@ test('only confirmed failed earlier tags can be crossed, and a delayed publicati
   expect(() => h.generate(tag, { ...delayed, '0.9.0': {} })).toThrow(
     'Missing ancestor tag',
   );
+});
+
+test('checks unpublished tags only between the effective baseline and target, including pinned reruns', () => {
+  using h = new History();
+  h.commit('first', { [manifest]: pkg('1.0.0') });
+  h.tag(`${core}@1.0.0`);
+  const sha = h.commit('fix: earlier attempt (#1)', {
+    [manifest]: pkg('1.0.1'),
+    [source]: 'fix',
+  });
+  const previous = { sha, tag: `${core}@1.0.1` };
+  h.tag(previous.tag);
+  const delayed = h.commit('bump', { [manifest]: pkg('1.0.2') });
+  h.commit('bump', { [manifest]: pkg('1.0.3') });
+  const tag = `${core}@1.0.3`;
+  h.tag(tag);
+  const versions = { '1.0.0': {}, '1.0.3': {} };
+  const failed = { ...previous, conclusion: 'cancelled' };
+  const first = h.generate(tag, versions, { previous: failed });
+  expect(first.base).toBe(`${core}@1.0.0`);
+  h.git('tag', `${core}@1.0.2`, delayed);
+  const current = { ...versions, '1.0.2': {} };
+  // No HTTP route for 1.0.1: even querying that old run would fail.
+  expect(h.generate(tag, current).base).toBe(`${core}@1.0.2`);
+  expect(() =>
+    h.generate(tag, current, { body: first.notes, previous }),
+  ).toThrow(`Unresolved earlier publication: ${previous.tag}`);
+  expect(
+    h.generate(tag, current, { body: first.notes, previous: failed }).notes,
+  ).toBe(first.notes);
+});
+
+test('a root baseline checks lower unpublished versions but not higher ones', () => {
+  using h = new History();
+  h.commit('higher', { [manifest]: pkg('1.0.10') });
+  h.tag(`${core}@1.0.10`);
+  const sha = h.commit('earlier', { [manifest]: pkg('1.0.1') });
+  const previous = { sha, tag: `${core}@1.0.1` };
+  h.tag(previous.tag);
+  h.commit('first published', { [manifest]: pkg('1.0.2') });
+  const tag = `${core}@1.0.2`;
+  h.tag(tag);
+  const versions = { '1.0.2': {} };
+  expect(() => h.generate(tag, versions, { previous })).toThrow(
+    `Unresolved earlier publication: ${previous.tag}`,
+  );
+  for (const conclusion of ['skipped', 'timed_out', 'startup_failure']) {
+    expect(
+      h.generate(tag, versions, { previous: { ...previous, conclusion } }).base,
+    ).toBe('root');
+  }
 });
 
 test('cross-package rename affects both sides across interleaved versions; shared and private inputs do not', () => {

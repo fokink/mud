@@ -35,7 +35,10 @@ export function record(value: unknown, label: string): Manifest {
   return value;
 }
 
-export function checkManifest(release: Release, value: unknown): Manifest {
+export function checkManifest(
+  release: Pick<Release, 'name' | 'version' | 'tag'>,
+  value: unknown,
+): Manifest {
   const manifest = record(value, release.tag);
   if (
     manifest.name !== release.name ||
@@ -47,16 +50,48 @@ export function checkManifest(release: Release, value: unknown): Manifest {
   return manifest;
 }
 
+const stagedDescription = 'Temporary package placeholder for staged publishing';
+
+// A version like 0.0.0-stage can also be a real prerelease. Require both npm
+// signals to agree before omitting a version from the ancestor checks.
+function isPlaceholder({ stub, description }: Manifest, tag: string) {
+  if (stub === true && description === stagedDescription) return true;
+  if (
+    (stub !== undefined && stub !== false) ||
+    description === stagedDescription ||
+    (description !== undefined && typeof description !== 'string')
+  ) {
+    throw new Error(`Invalid npm placeholder metadata for ${tag}`);
+  }
+  return false;
+}
+
+export type RegistryVersions = Record<string, Manifest>;
+
 // One registry document supplies both the version inventory and the exact
 // published manifests. Do not resolve dist-tags or use workspace ranges.
-export function registryVersions(target: Release, value: unknown): Manifest {
+export function registryVersions(
+  target: Release,
+  value: unknown,
+): RegistryVersions {
   const packument = record(value, 'npm package');
-  if (packument.name !== target.name) throw new Error('Unexpected npm package');
+  const { name } = target;
+  if (packument.name !== name) throw new Error('Unexpected npm package');
   const versions = record(packument.versions, 'npm versions');
-  if (Object.keys(versions).some((version) => !semver.test(version))) {
-    throw new Error('Unsupported npm version in package history');
+  const published: RegistryVersions = {};
+  for (const [version, entry] of Object.entries(versions)) {
+    if (!semver.test(version))
+      throw new Error('Unsupported npm version in package history');
+    const tag = `${name}@${version}`;
+    const manifest = checkManifest({ name, version, tag }, entry);
+    if (isPlaceholder(manifest, tag)) {
+      if (version === target.version)
+        throw new Error(`Refusing npm placeholder target: ${tag}`);
+      continue;
+    }
+    published[version] = manifest;
   }
-  return versions;
+  return published;
 }
 
 const dependencyLabels = {

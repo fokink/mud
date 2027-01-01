@@ -71,7 +71,7 @@ jobs:
             PACKAGE_NAME: name, PREPARED_SHA, BASE_TAG: base, NOTES_BASE64: encoded } = process.env;
           const packages = ['@fokink/mud-core', '@fokink/mud-connector-ws',
             '@fokink/mud-storage-sqlite', '@fokink/mud-storage-postgres'];
-          const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)))*)?$/;
+          const semver = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*))(\.((0|[1-9][0-9]*)|([0-9]*[A-Za-z-][0-9A-Za-z-]*)))*)?$/;
           const fullSha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
           function versionOf(value) {
             if (!value?.startsWith(`${name}@`)) throw new Error('Unexpected package');

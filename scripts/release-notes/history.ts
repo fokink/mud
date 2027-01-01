@@ -6,6 +6,7 @@ import {
   parseTag,
   publicFields,
   record,
+  type RegistryVersions,
   type Release,
   semver,
 } from './package';
@@ -134,7 +135,7 @@ export function selectBaseline(
 
 export function packageHistory(
   target: Release,
-  versions: Manifest,
+  versions: RegistryVersions,
   pinned?: string,
 ) {
   const order = new Map(
@@ -155,16 +156,21 @@ export function packageHistory(
         throw new Error(`Tag outside first-parent history: ${tag}`);
       if (Object.hasOwn(versions, release.version)) {
         checkManifest(release, manifestAt(release.directory, release.sha));
-        checkManifest(release, versions[release.version]);
       }
       return Object.assign(release, { position });
     })
     .toSorted((a, b) => a.position - b.position);
   const published = new Set(Object.keys(versions));
-  return {
-    base: selectBaseline(target, history, published, pinned),
-    unpublished: history.filter(({ version }) => !published.has(version)),
-  };
+  const base = selectBaseline(target, history, published, pinned);
+  // Older failed runs can expire. Only unresolved versions in this release's
+  // range matter, using the pinned baseline on a managed rerun.
+  const unpublished = history.filter(
+    ({ version }) =>
+      !published.has(version) &&
+      (!base || Bun.semver.order(version, base.version) > 0) &&
+      Bun.semver.order(version, target.version) < 0,
+  );
+  return { base, unpublished };
 }
 
 export interface Change {

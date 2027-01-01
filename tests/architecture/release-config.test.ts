@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { parseTag } from '../../scripts/release-notes/package';
+import { parseTag, semver } from '../../scripts/release-notes/package';
 import { renderNotes } from '../../scripts/release-notes/render';
 
 const root = join(import.meta.dir, '../..');
@@ -387,8 +387,8 @@ test('separates tag triggers, permissions and queues without changing npm publis
   expect(publish.source).not.toMatch(/gh release|\/releases\/|contents: write/);
   expect(publish.source).toContain('npm install -g npm@11.21.3');
   expect(publish.source).toContain('bun pm pack --destination');
-  expect(publish.source).toContain(
-    'npm publish "$out/$package_dir"/*.tgz --access public',
+  expect(publish.source).toMatch(
+    /^[ \t]*npm publish "\$out\/\$package_dir"\/\*\.tgz --access public$/m,
   );
 
   expect(release.config.on).toEqual({ push });
@@ -462,6 +462,30 @@ test('separates tag triggers, permissions and queues without changing npm publis
   }
 });
 
+test('the isolated Release writer uses the exact prepare SemVer rule', async () => {
+  const { source } = await readWorkflow('release');
+  const literal = /^[ \t]*const semver = \/(.+)\/([a-z]*);$/m.exec(source);
+  if (!literal) throw new Error('Missing inline SemVer literal');
+  const writer = new RegExp(literal[1], literal[2]);
+  expect(writer.source).toBe(semver.source);
+  expect(writer.flags).toBe(semver.flags);
+
+  const prefix = `1.2.3-${'--.'.repeat(1000)}`;
+  for (const [version, valid] of [
+    ['0.0.0', true],
+    ['1.2.3-rc.0', true],
+    [`${prefix}01a`, true],
+    [prefix, false],
+    ['01.2.3', false],
+    ['1.2.3-rc.01', false],
+    ['1.2.3-rc_1', false],
+    ['1.2.3+build', false],
+  ] as const) {
+    expect(semver.test(version), version).toBe(valid);
+    expect(writer.test(version), version).toBe(valid);
+  }
+});
+
 test('documents independent triggers, per-package notes and safe Latest recovery', async () => {
   const doc = await readText('docs/RELEASING.md');
   const bootstrap = extractSection(
@@ -488,6 +512,24 @@ test('documents independent triggers, per-package notes and safe Latest recovery
   ]) {
     expect(release).toContain(term);
   }
+});
+
+test('documents stable-only npm publishing and passive prerelease sync', async () => {
+  const doc = await readText('docs/RELEASING.md');
+  const policy = extractSection(doc, '## 每次发版', '### 等待 Publish 成功');
+  expect(policy).toContain('当前发布链只支持稳定版');
+  expect(policy).toContain('未配置预发布 dist-tag');
+  expect(policy).toMatch(/Publish 未成功[^。]*不会创建或更新 GitHub Release/);
+  expect(policy).toMatch(/精确预发布版本[^。]*npm[^。]*`Skip` 并成功退出/);
+  expect(policy).toContain('被动同步');
+  const latest = extractSection(
+    doc,
+    '### GitHub Release 的 Latest 约定',
+    '### 写入与人工编辑保护',
+  );
+  expect(latest).toMatch(
+    /npm 已有[^。]*`Skip`[^。]*`prerelease=true`、`make_latest=false`/,
+  );
 });
 
 // Run the actual YAML shell with an empty worktree and a closed PATH. The only
@@ -566,8 +608,14 @@ exit "$(cat "$n.exit")"
 const coreTag = '@fokink/mud-core@0.2.0';
 const sha = 'a'.repeat(40);
 const rootApi = 'repos/{owner}/{repo}';
-const response = (value: unknown) =>
-  `HTTP/2 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(value)}\n`;
+const response = (value: unknown, headers: string[] = []) =>
+  [
+    'HTTP/2 200 OK',
+    'Content-Type: application/json',
+    ...headers,
+    '',
+    `${JSON.stringify(value)}\n`,
+  ].join('\r\n');
 
 const api = (path: string) => ['api', '--include', `${rootApi}/${path}`];
 
@@ -596,9 +644,9 @@ function writerFixture(tag = coreTag) {
     get,
     missing,
     remote,
-    list: (items: unknown[], page = 1) => ({
+    list: (items: unknown[], page = 1, headers?: string[]) => ({
       argv: api(`releases?per_page=100&page=${page}`),
-      stdout: response(items),
+      stdout: response(items, headers),
     }),
     patch: (latest: boolean) => ({
       argv: [
@@ -640,25 +688,46 @@ function writerFixture(tag = coreTag) {
   };
 }
 
-test('an exact already-published version exits successfully without packing or publishing', async () => {
+async function expectPublishSkip(tag: string, version: string) {
   const run = await runStep(
     'npm',
     [
       {
-        argv: ['view', coreTag, 'version', '--json', '--silent'],
-        stdout: '"0.2.0"\n',
+        argv: ['view', tag, 'version', '--json', '--silent'],
+        stdout: `"${version}"\n`,
       },
     ],
-    { GITHUB_REF_NAME: coreTag },
+    { GITHUB_REF_NAME: tag },
   );
   expect(run.exit, run.stderr).toBe(0);
-  expect(run.stdout).toContain(`Skip ${coreTag}: already published`);
+  expect(run.stdout).toContain(`Skip ${tag}: already published`);
+}
+
+test('an exact already-published version exits successfully without packing or publishing', async () => {
+  await expectPublishSkip(coreTag, '0.2.0');
 });
 
-for (const tag of [
-  ...canonicalNames.map((name) => `${name}@0.2.0`),
-  `${coreTag}-rc.1`,
-]) {
+test('passively syncs a prerelease without Latest after Publish skips the exact version already on npm', async () => {
+  const tag = `${coreTag}-rc.1`;
+  await expectPublishSkip(tag, '0.2.0-rc.1');
+  const w = writerFixture(tag);
+  const created = await w.run([w.missing, w.remote(), w.create(false)]);
+  expect(created.exit, created.stderr).toBe(0);
+  expect(created.notes).toBe(w.notes);
+  const existing = await w.run([w.get, w.remote(), w.patch(false)]);
+  expect(existing.exit, existing.stderr).toBe(0);
+  expect(existing.stderr).toBe('');
+
+  const mismatch = await w.run([
+    { ...w.get, stdout: response({ ...w.item, prerelease: false }) },
+    w.remote(),
+  ]);
+  expect(mismatch.exit).not.toBe(0);
+  expect(mismatch.stderr).toContain('Invalid Release identity');
+});
+
+for (const name of canonicalNames) {
+  const tag = `${name}@0.2.0`;
   test(`creates only on 404 and PATCHes only Latest on 200: ${tag}`, async () => {
     const w = writerFixture(tag);
     const latest = tag === coreTag;
@@ -726,7 +795,36 @@ test('keeps a newer stable core on page two Latest and peels annotated tags befo
   expect(broken.exit).not.toBe(0);
 });
 
+test('follows a short page with a next Link before deciding Latest', async () => {
+  const w = writerFixture();
+  const run = await w.run([
+    w.list([w.item], 1, [
+      'Link: <https://api.github.com/repos/fokink/mud/releases?per_page=100&page=2>; rel="next"',
+    ]),
+    w.list([{ ...w.item, id: 43, tag_name: '@fokink/mud-core@0.3.0' }], 2),
+    w.get,
+    w.remote(),
+    w.patch(false),
+  ]);
+  expect(run.exit, run.stderr).toBe(0);
+  expect(run.stdout).toContain('make_latest=false');
+});
+
 const downstream = writerFixture('@fokink/mud-connector-ws@0.2.0');
+
+test('rejects an invalid annotated tag object SHA before requesting git/tags', async () => {
+  const w = downstream;
+  for (const invalid of [
+    'b'.repeat(39),
+    'b'.repeat(41),
+    'B'.repeat(40),
+    'g'.repeat(64),
+  ]) {
+    const run = await w.run([w.missing, w.remote('tag', invalid)]);
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain('Invalid tag object SHA');
+  }
+});
 
 test.each([
   [401, 1],
@@ -835,6 +933,25 @@ test('a valid digest pinned to a different commit or baseline prevents even a La
   }
 });
 
+test('enforces the encoded and decoded notes limits independently before any gh call', async () => {
+  const w = writerFixture();
+  // Both byte counts encode to 43692 characters. At the inclusive limits
+  // unmarked text must reach the marker check, not either size error.
+  const atLimit = Buffer.alloc(32768, 'a').toString('base64');
+  const overBytes = Buffer.alloc(32769, 'a').toString('base64');
+  expect(atLimit).toHaveLength(43692);
+  expect(overBytes).toHaveLength(43692);
+  for (const [NOTES_BASE64, error] of [
+    [atLimit, 'Invalid generated notes marker or digest'],
+    [overBytes, 'Invalid notes encoding or size'],
+    [`${overBytes}A`, 'Missing or invalid notes output'],
+  ]) {
+    const run = await w.run([], { NOTES_BASE64 });
+    expect(run.exit).not.toBe(0);
+    expect(run.stderr).toContain(error);
+  }
+});
+
 test('rejects invalid or private tags and broken prepare outputs before any gh call', async () => {
   const w = writerFixture();
   for (const tag of [
@@ -858,7 +975,6 @@ test('rejects invalid or private tags and broken prepare outputs before any gh c
     ...[
       '',
       '***',
-      Buffer.from('a'.repeat(32769)).toString('base64'),
       Buffer.from(w.notes.replace('本包', 'edited')).toString('base64'),
     ].map((NOTES_BASE64) => ({ NOTES_BASE64 })),
   ];
