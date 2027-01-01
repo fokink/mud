@@ -74,8 +74,8 @@ bun run examples/game-slice/hot-switch.ts
 
 ## 验证
 
-[集成用例](../../tests/integration/game-slice.test.ts)覆盖房间事件与同名接管。与无房间表决同时运行的步骤见[类型中立验证](../../docs/INTEGRATION.md#类型中立验证)。
+[集成用例](../../tests/integration/game-slice.portal.test.ts)覆盖房间事件与同名接管。与无房间表决同时运行的步骤见[类型中立验证](../../docs/INTEGRATION.md#类型中立验证)。
 
 ```sh
-bun test tests/integration/game-slice.test.ts
+bun test tests/integration/game-slice.*.test.ts --parallel
 ```

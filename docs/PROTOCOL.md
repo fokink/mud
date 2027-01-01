@@ -19,7 +19,7 @@
 2. 未开始关闭时，[忽略未跟踪连接的输入](../packages/core/tests/portal/connection-layer.disconnect.test.ts)。已跟踪连接的输入队列已满时，拒绝码为 `FRAMEWORK_QUEUE_FULL`，坏帧也按队列满处理，无法关联时用 `''`。以上两类拒绝绕过请求队列；[在途拒绝已满](#积压日志)时不写响应，仍记录。
 3. 未满时，坏帧与其它输入一起排队，轮到它时以 `INVALID_ENVELOPE` 和 `id: ''` 拒绝。
 
-见 [onMessage](../packages/core/src/portal/connection-request.ts)、[refuseAfterShutdown / refuseQueue](../packages/core/src/portal/connection-admission.ts)、[rejectEnvelope](../packages/core/src/portal/connection-reply.ts)；用例 [refuses an undecodable frame](../packages/core/tests/portal/connection-layer.shutdown.test.ts)、[malformed frames consume / bounds shutdown refusals](../packages/core/tests/portal/connection-layer.queue.test.ts)。
+见 [onMessage](../packages/core/src/portal/connection-request.ts)、[refuseAfterShutdown / refuseQueue](../packages/core/src/portal/connection-admission.ts)、[rejectEnvelope](../packages/core/src/portal/connection-reply.ts)；用例 [refuses an undecodable frame](../packages/core/tests/portal/connection-layer.shutdown.requests.test.ts)、[malformed frames consume](../packages/core/tests/portal/connection-layer.queue.test.ts)、[bounds shutdown refusals](../packages/core/tests/portal/connection-layer.refusal.backlog.test.ts)。
 
 只要客户端语义无需改变，IPC 升级就不改变客户端线格式。自主通知沿用事件帧，不增加帧类型或字段。事件不带请求的 `id`。[deliverEventBatch](../packages/core/src/portal/connection-events.ts) 按批次内从 0 开始的发射序分配 `eventId`：请求事件仍为 `${requestId}:${index}`，自主通知为 `work:${workId}#${index}`。一次广播的目标共享该 ID，重复目标可收到多份。它不含尝试号，不保证全局唯一或可靠送达。见 [encodes one shared frame / duplicate targets](../packages/core/tests/portal/connection-layer.events.broadcast.test.ts) 和 [uses one encoding](../packages/core/tests/portal/connection-layer.notices.test.ts)。
 
@@ -174,7 +174,7 @@ Server 只对获准请求按 method、入口 Session、`authorize` 的顺序检�
 
 码可枚举不代表客户端必能收到失败帧。断线或写出失败时可能只见日志。`encodeReply` 编码失败先记 error `INTERNAL_ERROR`，再尝试编码同 `id` 的错误响应；再次失败记 warn `TRANSPORT_SEND_FAILED`（`stage: 'encode'`），不写帧。发送失败或等待超时则记同一 warn 码（`stage: 'send'`），均含 `connectionId` 和 `reason`。见 [a fallback that cannot be encoded](../packages/core/tests/portal/connection-layer.events.outcome.test.ts)。下文其它诊断码不加入框架错误码集合。
 
-`close(reason)` 的框架原因仅有 `connection-limit`、`event-backlog`、`refusal-backlog`。传输可在 `close()` 内或之后报告断开，连接层[按相同规则处理这两种时序](../packages/core/tests/portal/connection-layer.queue.test.ts)（`with the report $report`）。
+`close(reason)` 的框架原因仅有 `connection-limit`、`event-backlog`、`refusal-backlog`。传输可在 `close()` 内或之后报告断开，连接层[按相同规则处理这两种时序](../packages/core/tests/portal/connection-layer.refusal.backlog.test.ts)（`with the report $report`）。
 
 - [Telnet 适配包](#telnet-行帧)对这三种原因均关闭 TCP 连接，不向客户端发送关闭码或额外的行帧。发送队列溢出或排队帧过期也会断开连接。
 - [WebSocket 适配包](../packages/connector-ws/src/close-codes.ts)将这三种原因映射为 `1013`。自身发送队列溢出也尝试 `1013`，有时限的排队发送过期则终止连接，不等待关闭帧。见 [WsTransport.overflow / abandon](../packages/connector-ws/src/ws-transport.ts)、[maps the framework / send-backlog close code / drops it on timeout](../packages/connector-ws/tests/ws-transport.send.test.ts) 和[逐帧截止点](INTEGRATION.md#容量健康与部署)。
@@ -234,7 +234,7 @@ Portal 的以下四种积压日志均为 warn：
 查证：
 
 - 事件：见 [deliverEncoded](../packages/core/src/portal/connection-events.ts)、[enqueueSessionEvent / deliverToHolder](../packages/core/src/portal/session-event-queue.ts)、[closeForBacklog](../packages/core/src/portal/connection-admission.ts) 与 [checkWarning](../packages/core/src/portal/event-backlog.ts)；用例 [closes the Session holder / no holder / rearms only](../packages/core/tests/portal/connection-layer.events.backlog.test.ts)。
-- 拒绝：见 [writeRefusal / refuseOverBound](../packages/core/src/portal/connection-admission.ts)、[only settled refusal sends / already closing / without closing again](../packages/core/tests/portal/connection-layer.queue.test.ts)。断开请求不等于传输已断开，也不取消已开始的请求（[INV-018/019](INVARIANTS.md#容量诊断与包边界)）。
+- 拒绝：见 [writeRefusal / refuseOverBound](../packages/core/src/portal/connection-admission.ts)、[only settled refusal sends / already closing / without closing again](../packages/core/tests/portal/connection-layer.refusal.backlog.test.ts)。断开请求不等于传输已断开，也不取消已开始的请求（[INV-018/019](INVARIANTS.md#容量诊断与包边界)）。
 
 ## 事件丢弃日志
 
@@ -293,5 +293,5 @@ Portal 的等待超时与 Server 的诊断分开，以下日志不带上述 Serv
 
 `ConnectionLayer.doStop` 另记以下 warn：
 
-- `EVENT_BACKLOG_DISCARDED`：仅丢弃未写帧时汇总一次。含 `code`、`reason: 'shutdown'`、`count`、`frames`、`bytes`、`connections`；`count` 等于 `frames`，包含 Session 等待队列和交接中尚未写出的帧，`connections` 只计丢弃了帧的连接缓冲。见 [one discard summary](../packages/core/tests/portal/connection-layer.events.backlog.test.ts)、[stop during a takeover hand-off](../packages/core/tests/portal/connection-layer.events.test.ts)。
-- `REQUEST_DROPPED_AT_SHUTDOWN`：排空后仍未开始且有请求标识的输入逐条记 `code`、`reason`、`requestId`、`connectionId`、`method` 和可得的 `clientRequestId`。未解码成请求的坏帧不算在内。见 [drops a request queued / graceful shutdown still runs](../packages/core/tests/portal/connection-layer.shutdown.test.ts) 和 [a dropped malformed frame](../packages/core/tests/portal/connection-layer.queue.test.ts)。
+- `EVENT_BACKLOG_DISCARDED`：仅丢弃未写帧时汇总一次。含 `code`、`reason: 'shutdown'`、`count`、`frames`、`bytes`、`connections`；`count` 等于 `frames`，包含 Session 等待队列和交接中尚未写出的帧，`connections` 只计丢弃了帧的连接缓冲。见 [one discard summary](../packages/core/tests/portal/connection-layer.events.backlog.accounting.test.ts)、[stop during a takeover hand-off](../packages/core/tests/portal/connection-layer.events.test.ts)。
+- `REQUEST_DROPPED_AT_SHUTDOWN`：排空后仍未开始且有请求标识的输入逐条记 `code`、`reason`、`requestId`、`connectionId`、`method` 和可得的 `clientRequestId`。未解码成请求的坏帧不算在内。见 [drops a request queued / graceful shutdown still runs](../packages/core/tests/portal/connection-layer.shutdown.requests.test.ts) 和 [a dropped malformed frame](../packages/core/tests/portal/connection-layer.queue.test.ts)。

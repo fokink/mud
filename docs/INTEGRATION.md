@@ -197,7 +197,7 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 - **额度耗尽（同两例）**：将 `maxPendingNotices` 设为 1，在 IPC 通道上暂扣 Portal 发回的首个 `credit`。测试在 `target` 收到首帧后再次向 Server 发送 `SIGUSR2`。第二次写入成功提交，但 Server 因无额度整批丢弃通知，记录 [`EVENTS_DROPPED`](PROTOCOL.md#事件丢弃日志)（`reason: 'notice-no-credit'`）。放行 `credit` 后，`other` 能读到两行，第三次信号产生新通知，不补发第二批。额度不是客户端收件回执。
 - **背压（SQLite）**：将 Portal 的 `maxQueuedEventBytes` 设为 1。编码后的事件超出 Session 缓冲上限，只有 `target` 的 holder 因 `event-backlog` 断开（WebSocket 关闭码 `1013`）。Portal 记录 [`EVENT_BACKLOG_DISCONNECTED`](PROTOCOL.md#积压日志)，`other` 仍能读到已提交的行。
 
-**共同保证的边界。** 并行用例验证两套应用互不依赖；[房间事件与接管](../tests/integration/game-slice.test.ts)和[表决跨版本广播与快照](../tests/integration/no-room-vote.test.ts)分别验证各自的玩法。事务强度受[后端能力](#存储)限制。[INV-021 至 INV-027](INVARIANTS.md#注册执行与资源) 中的准入、执行、排空与交付规则另有独立用例：
+**共同保证的边界。** 并行用例验证两套应用互不依赖；[房间事件与接管](../tests/integration/game-slice.portal.test.ts)和[表决跨版本广播与快照](../tests/integration/no-room-vote.test.ts)分别验证各自的玩法。事务强度受[后端能力](#存储)限制。[INV-021 至 INV-027](INVARIANTS.md#注册执行与资源) 中的准入、执行、排空与交付规则另有独立用例：
 
 - [事务与排空](../tests/integration/server-execution.test.ts)：在 SQLite、PostgreSQL 上，请求和内部工作取消或超时后，Server 在关闭预算内等待 Handler 退出、事务结算，再释放扩展资源和关库。已开始的提交可能成功，但不补发事件。
 - [切换与通知](../tests/integration/work-notices.test.ts)：两种后端的用例都检查旧代停收后，已准入的工作仍可在排空窗口内交付提交后的通知；新代在获许可前不启动触发源，原连接保持打开。这不保证通知必达，也不表示两个示例可以互相热切换。
@@ -221,7 +221,7 @@ Portal 通过 [`IpcExecutorOptions.maxPendingNotices`](../packages/core/src/port
 2. 等待超时后调用方结束等待，记录发送失败；请求的 Session 终态屏障不延长到物理发送结束。[连接单写者](../packages/core/src/portal/connection-writer.ts)和[同 Session 事件](../packages/core/src/portal/session-event-queue.ts)共享额外一次等长恢复窗口。窗口内底层 `send()` 成功或失败即解除对应写出屏障；到期仍未结算，后续冲突响应写出失败、冲突事件丢弃，不能越过旧帧。直到实际结算才释放相应串行位和在写事件的帧数、字节数。队外拒绝不走恢复窗口，未结算仍占名额；断开、abort 或停止等待都不能证明写出已结束。见 [a bounded result write](../packages/core/tests/portal/connection-layer.reply.test.ts)、[takeover cannot overtake / a non-settling send](../packages/core/tests/portal/connection-layer.event-dispatch.test.ts)。
 3. [WsTransport](../packages/connector-ws/src/ws-transport-options.ts) 和 [TelnetTransport](#选择传输) 另以 `maxMessageBytes` 限制单帧（默认 1 MiB）。每连接有界 FIFO 出站队列在背压下等待可写，`maxQueuedFrames` 默认 1024，`maxQueuedBytes` 默认取 4 MiB 与 `maxMessageBytes` 中的较大者，显式设置也不得小于 `maxMessageBytes`。队列溢出或排队帧过期时，发送失败并断开连接。
 4. 两者的 `idleTimeoutSeconds` 默认 30 秒，`0` 关闭。Telnet 按读写均无进展的时长判断空闲。WebSocket 只接受 `0..960` 的整数，Bun 会将 `1..7` 上调到 8 秒。Bun 默认主动发送 Ping，即使没有业务消息，心跳应答也能维持连接。若要限制应用空闲时长，须另行跟踪业务活动。
-5. 两者的 `sendTimeoutMs` 默认 30000 毫秒，可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。以 WebSocket 为例，对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
+5. 两者的 `sendTimeoutMs` 默认 30000 毫秒，可为 `Infinity`（不设发送时限）或不超过 `2^31−1` 毫秒的有限正数。以 WebSocket 为例，对有时限的排队帧，[SendQueue.flush](../packages/connector-ws/src/send-queue.ts) 在已写帧等到 drain 后结算前、待写队首写出前及同步写返回后核验各帧的单调截止点，到点即过期。已交给底层的帧不重发，也不能保证撤回。见 [checks the held frame / checks an unwritten head / reentrant drain](../packages/connector-ws/tests/send-queue.monotonic.test.ts) 及[关闭动作](PROTOCOL.md#错误码语义)。`send()` 结算不代表对端已收到。
 
 ### 健康快照与部署
 

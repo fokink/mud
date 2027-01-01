@@ -66,7 +66,7 @@
 - **INV-015**：[Transport](../packages/core/src/transport/types.ts) 由 [ConnectionLayerOptions](../packages/core/src/portal/connection-layer-options.ts) 注入。[core package boundary](../tests/architecture/core-boundary.test.ts) 检查包依赖、公开入口、模块导入及常见的内嵌传输与后端实现。
 - **INV-016**：[StorageBackend](../packages/core/src/storage/types.ts) 由 [createBackend](../packages/core/src/server/server-startup.ts) 注入。与 INV-015 共用 [core package boundary](../tests/architecture/core-boundary.test.ts) 专测。
 - **INV-018**：[ConnectionWriter.enqueue](../packages/core/src/portal/connection-writer.ts) 与 [enqueueSessionEvent](../packages/core/src/portal/session-event-queue.ts) 各自设限。见 [closes the connection / closes the Session holder / no holder](../packages/core/tests/portal/connection-layer.events.backlog.test.ts) 及 [a timed-out event remains charged](../packages/core/tests/portal/connection-layer.event-dispatch.test.ts)。
-- **INV-019**：[writeRefusal / refuseOverBound](../packages/core/src/portal/connection-admission.ts)；见 [only settled refusal sends free capacity / already closing for an event backlog](../packages/core/tests/portal/connection-layer.queue.test.ts)。[发送等待超时](INTEGRATION.md#容量健康与部署)不等于底层写出结束。
+- **INV-019**：[writeRefusal / refuseOverBound](../packages/core/src/portal/connection-admission.ts)；见 [only settled refusal sends free capacity / already closing for an event backlog](../packages/core/tests/portal/connection-layer.refusal.backlog.test.ts)。[发送等待超时](INTEGRATION.md#容量健康与部署)不等于底层写出结束。
 
 ### 注册、执行与资源
 
