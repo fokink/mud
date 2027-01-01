@@ -110,9 +110,7 @@ function forgedCopy(
 
   const realOwner = P.prototype;
   const owner = Object.create(Object.getPrototypeOf(realOwner)) as object;
-  const { gate, counts, descriptor } = delegatedThen(
-    'renamed same-name custom',
-  );
+  const { gate, counts, descriptor } = delegatedThen('renamed bound');
   const thenDescriptor: PropertyDescriptor = {
     ...descriptor,
     configurable: true,
