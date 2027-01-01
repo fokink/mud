@@ -27,7 +27,14 @@ import {
 import { realProcessTestTimeout } from './support/two-process-harness.ts';
 
 describe('hot-switch drill lifecycle', () => {
-  test.each(['unconfirmed', 'null exit code', 'survivor', 'throw'] as const)(
+  test.each([
+    'unconfirmed',
+    'null exit code',
+    'nonzero exit',
+    'forced',
+    'survivor',
+    'throw',
+  ] as const)(
     'cleanup preserves data when stop reports %s',
     async (outcome) => {
       const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-cleanup-'));
@@ -49,8 +56,10 @@ describe('hot-switch drill lifecycle', () => {
                 ? undefined
                 : outcome === 'null exit code'
                   ? null
-                  : 0,
-            forced: false,
+                  : outcome === 'nonzero exit'
+                    ? 1
+                    : 0,
+            forced: outcome === 'forced',
             pids: [process.pid],
             survivors: outcome === 'survivor' ? [process.pid] : [],
           });
@@ -88,6 +97,7 @@ describe('hot-switch drill lifecycle', () => {
       const spawned: PortalProcessHandle = {
         child,
         logPids: new Set(),
+        grantedPid: undefined,
         ready: Promise.resolve({ url: '', controlUrl: '' }),
         pump: Promise.resolve(),
         killNow: () => child.kill('SIGKILL'),

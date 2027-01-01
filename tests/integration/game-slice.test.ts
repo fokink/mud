@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { SqliteBackend } from '@fokink/mud-storage-sqlite';
 import {
   isRecord,
+  recordingLogger,
   tick,
   tempDatabase,
   withDeadline,
@@ -25,6 +26,8 @@ import type {
   ItemView,
   RoomSnapshot,
 } from '../../examples/game-slice/src/world.ts';
+import { requestOutcome } from '../../packages/core/src/server/request-runner.ts';
+import { ServerStartup } from '../../packages/core/src/server/server-startup.ts';
 import {
   received,
   requestMessage,
@@ -350,6 +353,7 @@ describe('game slice demo cleanup', () => {
     'game.move',
     'game.take',
     'game.inventory',
+    'game.look',
   ] as const)(
     '%s failure closes acquired clients and reports only the primary error',
     async (failAt) => {
@@ -410,37 +414,70 @@ describe('game slice demo cleanup', () => {
               });
             } else if (method === 'game.say' && isRecord(payload)) {
               answer({ said: true });
+              // Only the last case reaches the end of the demo. Exercise a v2
+              // room with unrelated broadcasts ahead of each expected event.
+              if (failAt === 'game.look') {
+                emit(bob?.socket, 'room.say', {
+                  from: 'third',
+                  text: payload.text,
+                });
+                emit(bob?.socket, 'room.say', {
+                  from: alice?.name,
+                  text: '[v3] hello bob',
+                });
+              }
               emit(bob?.socket, 'room.say', {
                 from: alice?.name,
-                text: payload.text,
+                text:
+                  failAt === 'game.look'
+                    ? `[v2] ${String(payload.text)}`
+                    : payload.text,
               });
-            } else if (method === 'game.move') {
-              answer({ moved: true, room: { id: 'market' } });
+            } else if (method === 'game.move' && isRecord(payload)) {
+              const east = payload.direction === 'east';
               const mover = socket === alice?.socket ? alice : bob;
               const move = {
                 player: mover?.name,
-                direction: 'north',
-                from: 'square',
-                to: 'market',
+                direction: payload.direction,
+                from: east ? 'market' : 'square',
+                to: east ? 'smithy' : 'market',
               };
-              if (mover === alice) {
-                emit(bob?.socket, 'room.left', move);
-              } else {
-                emit(alice?.socket, 'room.entered', move);
-              }
+              answer({ moved: true, room: { id: move.to } });
+              const target = mover === alice ? bob : alice;
+              const event = mover === alice ? 'room.left' : 'room.entered';
+              emit(target?.socket, event, { ...move, player: 'third' });
+              emit(target?.socket, event, { ...move, to: 'tavern' });
+              emit(target?.socket, event, move);
             } else if (method === 'game.take') {
               answer({ item: bread, alreadyOwned: false });
+              emit(bob?.socket, 'item.taken', {
+                player: 'third',
+                item: bread,
+                room: 'market',
+              });
               emit(bob?.socket, 'item.taken', {
                 player: alice?.name,
                 item: bread,
                 room: 'market',
               });
+            } else if (method === 'game.inventory') {
+              answer({ items: [bread] });
             } else if (method === 'game.drop') {
               drops.push({
                 by: players.find((player) => player.socket === socket)?.name,
                 payload,
               });
               answer({ item: bread, alreadyHere: false });
+              emit(bob?.socket, 'item.dropped', {
+                player: alice?.name,
+                item: { id: 'sword' },
+                room: 'market',
+              });
+              emit(bob?.socket, 'item.dropped', {
+                player: alice?.name,
+                item: bread,
+                room: 'market',
+              });
             } else {
               socket.send(
                 JSON.stringify({
@@ -487,6 +524,14 @@ describe('game slice demo cleanup', () => {
             'game.move': ['game.login', 'game.login', 'game.say', 'game.move'],
             // From the take on, a failure puts the bread back before logout.
             'game.take': [...beforeTake, 'game.take', 'game.drop'],
+            'game.look': [
+              ...beforeTake,
+              'game.take',
+              'game.inventory',
+              'game.drop',
+              'game.move',
+              'game.look',
+            ],
             'game.inventory': [
               ...beforeTake,
               'game.take',
@@ -499,7 +544,9 @@ describe('game slice demo cleanup', () => {
             ...Array.from({ length: acquiredClients }, () => 'game.logout'),
           ]);
           expect(drops).toEqual(
-            failAt === 'game.take' || failAt === 'game.inventory'
+            failAt === 'game.take' ||
+              failAt === 'game.inventory' ||
+              failAt === 'game.look'
               ? [{ by: players[0]?.name, payload: { item: 'bread' } }]
               : [],
           );
@@ -611,12 +658,10 @@ describe('game slice move replay', () => {
       });
       expect(first.events).toEqual([
         {
-          targets: [{ kind: 'session', sessionId: 'player:alpha' }],
-          event: 'room.left',
-          payload,
-        },
-        {
-          targets: [{ kind: 'session', sessionId: 'player:beta' }],
+          targets: [
+            { kind: 'session', sessionId: 'player:alpha' },
+            { kind: 'session', sessionId: 'player:beta' },
+          ],
           event: 'room.left',
           payload,
         },
@@ -664,6 +709,189 @@ describe('game slice move replay', () => {
     }
   });
 });
+
+async function startGame(resources: AsyncDisposableStack) {
+  const db = SqliteBackend.open({ filename: ':memory:' });
+  const startup = new ServerStartup({
+    logger: recordingLogger().logger,
+    onFailure: () => undefined,
+    options: {
+      createBackend: () => db,
+      extensions: [gameExtension()],
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    },
+  });
+  resources.defer(() => startup.resources.close(REQUEST_TIMEOUT_MS));
+  const { runtime } = await startup.run();
+  await initializeWorld(db);
+  let id = 0;
+  const call = (
+    method: string,
+    payload: unknown,
+    sessionId?: string,
+    connectionId = 'a',
+  ) =>
+    requestOutcome(runtime.dispatcher, {
+      method,
+      payload,
+      connectionId,
+      sessionId,
+      requestId: String(++id),
+      attemptId: id,
+    });
+  expect(await call('game.login', { name: 'alice' })).toMatchObject({
+    ok: true,
+    sessionChange: { type: 'bind', sessionId: 'player:alice' },
+  });
+  return { db, call, dispatcher: runtime.dispatcher };
+}
+
+test('replaying a committed logout with its old Session still returns a successful unbind', async () => {
+  await using resources = new AsyncDisposableStack();
+  const { db, dispatcher } = await startGame(resources);
+  const request = {
+    method: 'game.logout',
+    payload: undefined,
+    connectionId: 'a',
+    sessionId: 'player:alice',
+    requestId: 'logout',
+  };
+  const committed = await requestOutcome(dispatcher, {
+    ...request,
+    attemptId: 2,
+  });
+  expect(committed).toEqual({
+    ok: true,
+    result: { loggedOut: true },
+    sessionChange: { type: 'unbind' },
+  });
+  expect(
+    await db.transaction((tx) => findPlayerByName(tx, 'alice')),
+  ).toMatchObject({ session_id: null, holder_connection_id: null });
+  // The first result never reached Portal: replay with the original binding.
+  expect(
+    await requestOutcome(dispatcher, { ...request, attemptId: 3 }),
+  ).toEqual(committed);
+});
+
+test('logging in as another player leaves only the new identity online', async () => {
+  await using resources = new AsyncDisposableStack();
+  const { db, call } = await startGame(resources);
+  expect(
+    await call('game.login', { name: 'bob' }, 'player:alice'),
+  ).toMatchObject({
+    ok: true,
+    sessionChange: { type: 'bind', sessionId: 'player:bob' },
+    result: { room: { you: 'bob', players: [] } },
+  });
+  expect(
+    await db.transaction((tx) => findPlayerByName(tx, 'alice')),
+  ).toMatchObject({ session_id: null, holder_connection_id: null });
+  expect(await call('game.say', { text: 'alone' }, 'player:bob')).toEqual({
+    ok: true,
+    result: { said: true },
+  });
+});
+
+test('a late identity change or logout cannot clear a takeover', async () => {
+  await using resources = new AsyncDisposableStack();
+  const { db, call } = await startGame(resources);
+  expect(
+    await call('game.login', { name: 'alice' }, undefined, 'b'),
+  ).toMatchObject({ ok: true });
+  expect(await call('game.logout', undefined, 'player:alice')).toEqual({
+    ok: true,
+    result: { loggedOut: false, superseded: true },
+    sessionChange: { type: 'unbind' },
+  });
+  expect(
+    await call('game.login', { name: 'bob' }, 'player:alice'),
+  ).toMatchObject({ ok: true, result: { room: { players: ['alice'] } } });
+  expect(
+    await db.transaction((tx) => findPlayerByName(tx, 'alice')),
+  ).toMatchObject({ session_id: 'player:alice', holder_connection_id: 'b' });
+});
+
+for (const count of [1024, 1025]) {
+  test.each([
+    { action: 'items', leaving: count },
+    { action: 'move', leaving: count },
+    { action: 'move', leaving: 512 },
+  ])(
+    `broadcasts $action to all ${count} other players ($leaving in the starting room)`,
+    async ({ action, leaving }) => {
+      await using resources = new AsyncDisposableStack();
+      const { db, call } = await startGame(resources);
+      await db.transaction((tx) =>
+        tx.execute(
+          `WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < ?)
+           INSERT INTO players (name, room_id, session_id)
+           SELECT printf('p%04d', n), CASE WHEN n <= ? THEN 'square' ELSE 'market' END,
+             printf('player:p%04d', n) FROM ids`,
+          [count, leaving],
+        ),
+      );
+      const targets = Array.from({ length: count }, (_, i) => ({
+        kind: 'session' as const,
+        sessionId: `player:p${String(i + 1).padStart(4, '0')}`,
+      }));
+      if (action !== 'items') {
+        const moved = await call(
+          'game.move',
+          { direction: 'north' },
+          'player:alice',
+        );
+        expect(moved).toMatchObject({
+          ok: true,
+          result: { moved: true, room: { id: 'market' } },
+        });
+        if (!moved.ok) throw new Error(moved.error.code);
+        const payload = {
+          player: 'alice',
+          direction: 'north',
+          from: 'square',
+          to: 'market',
+        };
+        const expected = [
+          { event: 'room.left', targets: targets.slice(0, leaving), payload },
+        ];
+        if (leaving < count) {
+          expected.push({
+            event: 'room.entered',
+            targets: targets.slice(leaving),
+            payload,
+          });
+        }
+        expect(moved.events).toHaveLength(expected.length);
+        expect(moved.events).toEqual(expected);
+        expect(
+          await db.transaction((tx) => findPlayerByName(tx, 'alice')),
+        ).toMatchObject({ room_id: 'market' });
+        return;
+      }
+      const payload = {
+        player: 'alice',
+        room: 'square',
+        item: { id: 'sword', name: 'rusty sword' },
+      };
+      const taken = await call('game.take', { item: 'sword' }, 'player:alice');
+      expect(taken.ok).toBe(true);
+      if (!taken.ok) throw new Error(taken.error.code);
+      expect(taken.events).toHaveLength(1);
+      expect(taken.events).toEqual([{ event: 'item.taken', targets, payload }]);
+      const dropped = await call(
+        'game.drop',
+        { item: 'sword' },
+        'player:alice',
+      );
+      expect(dropped).toEqual({
+        ok: true,
+        result: { item: payload.item, alreadyHere: false },
+        events: [{ event: 'item.dropped', targets, payload }],
+      });
+    },
+  );
+}
 
 describe('holder guard', () => {
   test('a stale connection cannot clear the new holder session', async () => {

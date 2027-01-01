@@ -136,6 +136,7 @@ export interface CleanupOptions {
  */
 export async function cleanUp(options: CleanupOptions): Promise<string[]> {
   const problems: string[] = [];
+  let cleanExit = true;
   let exitsConfirmed =
     options.portal === undefined && options.process === undefined;
   if (options.portal === undefined && options.process !== undefined) {
@@ -165,6 +166,7 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       const exitCode =
         typeof result.exitCode === 'number' ? result.exitCode : undefined;
       exitsConfirmed = exitCode !== undefined && result.survivors.length === 0;
+      cleanExit = exitCode === 0 && !result.forced;
       const exit = exitCode === undefined ? 'no exit code' : `code ${exitCode}`;
       const pids =
         result.pids.length === 0 ? 'none seen' : result.pids.join(', ');
@@ -197,10 +199,9 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       );
     }
   }
-  if (!exitsConfirmed) {
-    problems.push(
-      `cleanup: exits unconfirmed; preserved ${options.dataDirectory}`,
-    );
+  if (!exitsConfirmed || !cleanExit) {
+    const reason = exitsConfirmed ? 'unclean shutdown' : 'exits unconfirmed';
+    problems.push(`cleanup: ${reason}; preserved ${options.dataDirectory}`);
     return problems;
   }
   try {

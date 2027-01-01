@@ -4,6 +4,7 @@ import { WsTransport } from '@fokink/mud-connector-ws';
 import { ConnectionLayer, IpcExecutor, spawnBunServer } from '@fokink/mud-core';
 import type { SpawnedServer } from '@fokink/mud-core';
 
+import { shutdownInOrder } from '../minimal/src/shutdown.ts';
 import type { VoteVersion } from './vote.ts';
 
 const SERVER_ENTRY = fileURLToPath(new URL('./server.ts', import.meta.url));
@@ -96,13 +97,19 @@ async function stop(signal: NodeJS.Signals): Promise<void> {
   stopping = true;
   process.stdout.write(`vote portal: shutting down (${signal})\n`);
   try {
-    await control.stop(true);
-  } finally {
-    try {
-      await layer.stop();
-    } finally {
-      lifetime.resolve();
+    const outcome = await shutdownInOrder([
+      ['control', () => control.stop(true)],
+      ['layer', () => layer.stop()],
+    ]);
+    for (const { target, error } of outcome.failures) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(
+        `vote portal: ${target} shutdown failed: ${message}\n`,
+      );
     }
+    process.exitCode = outcome.exitCode;
+  } finally {
+    lifetime.resolve();
   }
 }
 

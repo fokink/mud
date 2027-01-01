@@ -11,31 +11,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export type PortalLine =
   | { readonly kind: 'listening'; readonly url: string }
   | { readonly kind: 'control'; readonly url: string }
-  | { readonly kind: 'server-pid'; readonly pid: number };
+  | {
+      readonly kind: 'server-pid';
+      readonly pid: number;
+      readonly granted: boolean;
+    };
 
-/**
- * The pid of the Server a `server ready` / `replacement server ready` line
- * names. Those executor lines are the only place a process id appears.
- */
+/** Only the executor's post-grant lines identify the serving generation. */
 export function serverPidOf(line: string): number | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(parsed)) {
-    return undefined;
-  }
-  if (
-    parsed.msg !== 'server ready' &&
-    parsed.msg !== 'replacement server ready'
-  ) {
-    return undefined;
-  }
-  const pid = parsed.pid;
-  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0
-    ? pid
+  const parsed = parsePortalLine(line);
+  return parsed?.kind === 'server-pid' && parsed.granted
+    ? parsed.pid
     : undefined;
 }
 
@@ -48,6 +34,22 @@ export function parsePortalLine(line: string): PortalLine | undefined {
   if (control !== null) {
     return { kind: 'control', url: control[1] };
   }
-  const pid = serverPidOf(line);
-  return pid === undefined ? undefined : { kind: 'server-pid', pid };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) {
+    return undefined;
+  }
+  const granted =
+    parsed.msg === 'server ready' || parsed.msg === 'replacement server ready';
+  // The Server's own line may arrive before permission or even after the
+  // executor's line. It identifies a process to reap, not a change of route.
+  if (!granted && parsed.msg !== 'server process ready') return undefined;
+  const pid = parsed.pid;
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0
+    ? { kind: 'server-pid', pid, granted }
+    : undefined;
 }

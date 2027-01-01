@@ -130,6 +130,11 @@ export function command(
   commandId: string,
 ): Promise<CommandResult> {
   return state.queue.run(async () => {
+    // A loop can be queued behind a probe when the drill stops. Only a
+    // command with zero attempts may be dropped without judging its result.
+    if (run.stopping) {
+      return { ok: false, code: 'STOPPING', message: 'not sent', attempts: 0 };
+    }
     const first = await attempt(run, state, method, payload, commandId);
     if (first.ok) {
       noteSuccess(state.stats, method);
@@ -170,11 +175,14 @@ export async function sayCommand(
   commandId: string,
   marker: string | undefined,
 ): Promise<boolean> {
+  // Stop offering new load, not accounting for the last command in flight.
+  if (run.stopping) return false;
   if (marker !== undefined) {
     run.anchorSendTimes.set(marker, nowNs());
   }
   const said = await command(run, state, 'game.say', { text }, commandId);
-  if (run.stopping) {
+  if (said.attempts === 0) {
+    if (marker !== undefined) run.anchorSendTimes.delete(marker);
     return false;
   }
   if (!said.ok) {

@@ -52,9 +52,10 @@ Handler 注册、返回值、参数限制、业务错误与事件 payload 见 [`
 
 ## 持久化与接管
 
-- 登出不清空位置或背包。同名接管后，旧连接再发 `game.logout` 会因失去 Session 被拒绝（`AUTH_REQUIRED`）。已通过 Session 检查的登出只在数据库 holder 与请求的 Connection ID 匹配时清理在线标记，否则返回 `{loggedOut: false, superseded: true}`，保留新 holder 的标记。
+- 同一连接改名登录时，在同一事务中清理仍由它持有的旧身份并写入新身份。登出不清空位置或背包；若在线标记已清理但响应丢失，重放仍成功并通知 Portal 解绑。
+- 同名接管后，旧连接再发 `game.logout` 会因失去 Session 被拒绝（`AUTH_REQUIRED`）。已通过 Session 检查的登出若发现 holder 是另一连接，则返回 `{loggedOut: false, superseded: true}`，保留新 holder 的标记。
 - 登录使用 upsert；移动以 `requestId` 写入 `applied_moves` 幂等账本；重复 take / drop 返回 `alreadyOwned` / `alreadyHere`，不重复转移物品。
-- `game.say` 使用 `emitToSessions`，移动与物品事件使用 `emitToSession`；移动重放按当前成员重发，目标或发射顺序变化时不能仅凭 `eventId` 消除重复，通用投递语义见 [主动事件](../../docs/INTEGRATION.md#主动事件)。
+- 发言、移动与物品事件均用 `emitToSessions` 按事件广播，同次广播的接收者共享 `eventId`。移动重放按当前成员重发；若离开房间已无接收者，省略的 `room.left` 会改变 `room.entered` 的发射序号，不能仅凭 `eventId` 消除重复。通用投递语义见 [主动事件](../../docs/INTEGRATION.md#主动事件)。
 - 突然断线不清理数据库在线标记，快照可包含已离线玩家；`applied_moves` 不清理，示例没有在线态超时与账本保留任务。
 
 ## 热升级演练
@@ -68,6 +69,8 @@ bun run examples/game-slice/hot-switch.ts
 ```
 
 演练自行创建 Portal、客户端与临时数据，执行 v1 → v2 → v1；断线、超时、命令最终失败、延迟超限、状态丢失或清理失败均判失败，事件缺口只报告。
+
+演练以 Portal 授权后的就绪日志判定服务进程；Server 自报的 PID 只用于清理。正常收尾时，只有 Portal 以 0 退出、日志读到末尾、无需强制清理且没有残留 Server，才删除临时数据。信号终止或无法确认退出时保留现场。
 
 ## 验证
 
