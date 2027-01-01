@@ -55,6 +55,8 @@ export function reply(
   response: ResponseEnvelope,
   logger: Logger = host.logger,
   writer?: ConnectionWriter,
+  /** Called when a direct send settles, before its diagnostic wait continues. */
+  onSettled?: () => void,
 ): Promise<UnfinishedRefusal | undefined> | undefined {
   const { frame } = encodeReply(host, connection, response, logger);
   if (frame === undefined) return undefined;
@@ -74,11 +76,28 @@ export function reply(
       });
       return undefined;
     }
+    // Admission capacity follows the transport's raw settlement, not the
+    // additional settleWithin/observeReply diagnostic chain. Attach this to
+    // the one original `then` read that also feeds that chain, so a settled
+    // refusal releases its slot before its caller's next continuation runs.
+    const observed =
+      onSettled === undefined
+        ? pending
+        : pending.then(
+            (value) => {
+              onSettled();
+              return value;
+            },
+            (error: unknown) => {
+              onSettled();
+              throw error;
+            },
+          );
     return observeReply(
       host,
       connection,
       logger,
-      settleWithin(pending, host.sendTimeoutMs),
+      settleWithin(observed, host.sendTimeoutMs),
       pending,
     );
   } catch (error) {

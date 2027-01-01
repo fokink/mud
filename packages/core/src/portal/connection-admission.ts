@@ -418,19 +418,23 @@ async function writeRefusal(
     return;
   }
   writes.inFlight += 1;
-  const sending = reply(host, connection, response, logger);
-  const unfinished = sending === undefined ? undefined : await sending;
-  if (unfinished === undefined) {
-    writes.inFlight -= 1;
-    return;
-  }
-  // The caller is done, not the transport. Even a close request or disconnect
-  // report does not guarantee that this send cannot still write. Retain only
-  // the counter until either raw outcome, without holding up shutdown.
+  let released = false;
+  // Raw settlement is the admission event. The reply's diagnostic wait may
+  // need another promise turn (or the timeout), but it must not hold a slot.
   const release = (): void => {
+    if (released) return;
+    released = true;
     writes.inFlight -= 1;
   };
-  void unfinished.pending.then(release, release);
+  const sending = reply(host, connection, response, logger, undefined, release);
+  const unfinished = sending === undefined ? undefined : await sending;
+  // The caller is done, not the transport. Even a close request or disconnect
+  // report does not guarantee that this send cannot still write. The direct
+  // reply already registered `release` on the raw send, so retain the counter
+  // until that outcome without holding up shutdown.
+  if (unfinished === undefined) {
+    release();
+  }
 }
 
 /**

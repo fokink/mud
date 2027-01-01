@@ -682,7 +682,10 @@ describe('ConnectionLayer refusal writes', () => {
       const [success, failure] = pending;
       success.resolve();
       failure.reject(new Error('late failure'));
-      await nextTurn();
+      // The original transport promises settle before the reply diagnostic
+      // chain; both outcomes must release their slots at this boundary.
+      await success.promise;
+      await failure.promise.catch(() => undefined);
       expect(pending.size).toBe(62);
       await wave(3);
       expect(pending.size).toBe(64);
@@ -793,6 +796,69 @@ describe('ConnectionLayer refusal writes', () => {
       await Promise.all([refusal, running, queued]);
       await h.layer.stop();
     }
+  });
+
+  test('raw refusal settlement releases capacity before diagnostic completion', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    const connection = h.transport.connect('c1');
+    const send = connection.send.bind(connection);
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await h.executing;
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const sends: {
+      readonly raw: PromiseWithResolvers<void>;
+      settled: boolean;
+    }[] = [];
+    connection.send = () => {
+      const raw = Promise.withResolvers<void>();
+      const entry = { raw, settled: false };
+      sends.push(entry);
+      void raw.promise.then(
+        () => {
+          entry.settled = true;
+          return undefined;
+        },
+        () => {
+          entry.settled = true;
+          return undefined;
+        },
+      );
+      return raw.promise;
+    };
+    const refusals: Promise<void>[] = [];
+    for (let i = 0; i < MAX_REFUSALS_IN_FLIGHT; i += 1) {
+      refusals.push(
+        h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
+      );
+    }
+    try {
+      await Promise.resolve();
+      expect(sends).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+
+      // Await the transport's original promise, not the reply diagnostic chain.
+      sends[0].raw.resolve();
+      await sends[0].raw.promise;
+      expect(sends.filter(({ settled }) => !settled)).toHaveLength(
+        MAX_REFUSALS_IN_FLIGHT - 1,
+      );
+
+      // The newly available slot must be usable immediately; waiting for the
+      // refusal's diagnostic await would incorrectly close this connection.
+      void h.transport.receive('c1', '{"id":"next","method":"work"}');
+      await nextTurn();
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(sends).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+    } finally {
+      connection.send = send;
+      for (const { raw } of sends) raw.resolve();
+      h.controlled.release();
+      await Promise.allSettled([running, queued, ...refusals]);
+      await h.layer.stop();
+    }
+    expect(h.controlled.finished).toEqual(['hang', 'work']);
   });
 
   test('refusal writes that settle free their place under the bound', async () => {
