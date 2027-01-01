@@ -1,9 +1,11 @@
+import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 
 import { createJsonLogger, read } from '@fokink/mud-core';
 import {
   parseJsonLine,
   rejectionOf,
+  tempDatabase,
   throwingLogger,
 } from '@fokink/mud-test-support';
 
@@ -50,6 +52,80 @@ describe('SqliteBackend', () => {
       expect(open).toThrow(/journalMode/);
     },
   );
+
+  test.each([0, 2 ** 31 - 1])(
+    'accepts busyTimeoutMs %i',
+    async (busyTimeoutMs) => {
+      const backend = SqliteBackend.open({ busyTimeoutMs });
+      try {
+        expect(
+          await backend.transaction((tx) =>
+            tx.read(read('PRAGMA busy_timeout')),
+          ),
+        ).toEqual([{ timeout: busyTimeoutMs }]);
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
+  test('rejects out-of-range busy timeouts before creating a file or switching it to WAL', async () => {
+    const database = tempDatabase();
+    try {
+      const open = () =>
+        SqliteBackend.open({ filename: database.path, busyTimeoutMs: 2 ** 31 });
+      expect(open).toThrow(/busyTimeoutMs/);
+      expect(await Bun.file(database.path).exists()).toBe(false);
+      const original = new Database(database.path);
+      original.run('CREATE TABLE original (v INTEGER)');
+      original.close();
+      expect(open).toThrow(RangeError);
+      const reopened = new Database(database.path);
+      try {
+        expect(reopened.query('PRAGMA journal_mode').get()).toEqual({
+          journal_mode: 'delete',
+        });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      database.remove();
+    }
+  });
+
+  test('reads the logger option before opening a file', async () => {
+    const database = tempDatabase();
+    try {
+      expect(() =>
+        SqliteBackend.open({
+          filename: database.path,
+          get logger(): never {
+            throw new Error('logger unavailable');
+          },
+        }),
+      ).toThrow('logger unavailable');
+      expect(await Bun.file(database.path).exists()).toBe(false);
+    } finally {
+      database.remove();
+    }
+  });
+
+  test('a caller cannot change the backend declaration', async () => {
+    const backend = SqliteBackend.open();
+    try {
+      const declaration = backend.capabilities();
+      Reflect.set(declaration, 'concurrency', 'pooled');
+      Reflect.set(declaration, 'transactions', 'none');
+      Reflect.set(declaration, 'maxTransactionDurationMs', 1);
+      expect(backend.capabilities()).toMatchObject({
+        concurrency: 'single',
+        transactions: 'full',
+        maxTransactionDurationMs: Number.POSITIVE_INFINITY,
+      });
+    } finally {
+      await backend.close();
+    }
+  });
 
   test('accepts an explicit memory journalMode', async () => {
     const backend = SqliteBackend.open({ journalMode: 'memory' });
@@ -168,6 +244,147 @@ describe('SqliteBackend', () => {
       );
       expect(error).toBeInstanceOf(TypeError);
       expect(error.message).toMatch(/binding/);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  test.each(['read', 'query', 'write', 'execute'] as const)(
+    '%s requires exactly the supported bindings even on a warm statement',
+    async (operation) => {
+      const backend = SqliteBackend.open();
+      try {
+        await backend.transaction((tx) => tx.execute('CREATE TABLE t (a, b)'));
+        const run = (params?: readonly unknown[]) =>
+          backend.transaction(async (tx) => {
+            if (operation === 'read' || operation === 'query') {
+              await tx[operation](read('SELECT ?, ?'), params);
+            } else {
+              await tx[operation]('INSERT INTO t VALUES (?, ?)', params);
+            }
+          });
+        await run([1, 'kept']);
+        const sparse = [7];
+        sparse.length = 2;
+        for (const invalid of [
+          undefined,
+          [],
+          [7],
+          [7, 8, 9],
+          sparse,
+          [7, undefined],
+          [7, {}],
+        ]) {
+          expect(await rejectionOf(run(invalid))).toBeInstanceOf(TypeError);
+        }
+        await run([2, null]);
+        expect(
+          await backend.transaction((tx) =>
+            tx.read(read('SELECT * FROM t ORDER BY a')),
+          ),
+        ).toEqual(
+          operation === 'read' || operation === 'query'
+            ? []
+            : [
+                { a: 1, b: 'kept' },
+                { a: 2, b: null },
+              ],
+        );
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
+  const sparseBindings: unknown[] = [];
+  sparseBindings.length = 1;
+  test.each([
+    ['PRAGMA query_only = ON', [undefined], /unsupported SQLite binding/],
+    ['PRAGMA query_only = ON', sparseBindings, /missing SQLite binding/],
+    ['PRAGMA query_only = ON', [1], /bindings/],
+    [
+      '/* hint */ EXPLAIN QUERY /* plan */ PLAN pRaGmA main.query_only(ON);',
+      [1],
+      /bindings/,
+    ],
+  ] as const)(
+    'rejects %s with %p before preparing a PRAGMA',
+    async (sql, params, reason) => {
+      const backend = SqliteBackend.open();
+      try {
+        const error = await rejectionOf(
+          backend.transaction((tx) => tx.execute(sql, params)),
+        );
+        expect(error).toBeInstanceOf(TypeError);
+        // Preparing query_only would make even the next BEGIN IMMEDIATE fail.
+        await backend.transaction((tx) =>
+          tx.execute('CREATE TABLE t AS SELECT ? AS pragma', [1]),
+        );
+        expect(
+          await backend.transaction((tx) =>
+            tx.read(read('SELECT pragma FROM t')),
+          ),
+        ).toEqual([{ pragma: 1 }]);
+        expect(error.message).toMatch(reason);
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
+  test('accepts semicolons in SQLite quoted tokens, comments, parameters and trigger bodies', async () => {
+    const backend = SqliteBackend.open();
+    try {
+      await backend.transaction(async (tx) => {
+        await tx.execute('CREATE TABLE t (v TEXT)');
+        const trigger = `CREATE TEMP TRIGGER log AFTER INSERT ON t BEGIN
+          INSERT INTO t VALUES ('first;''row');
+          INSERT INTO t VALUES (CASE WHEN NEW.v = 'input' THEN 'second' END);
+        END; -- trailing ;`;
+        await rejectionOf(
+          Promise.resolve().then(() => tx.execute(`${trigger}\nSELECT 2`)),
+        );
+        await tx.execute(trigger);
+        await tx.execute(
+          'INSERT INTO t VALUES ($name::value(with;semicolon)); /* ; */',
+          ['input'],
+        );
+        expect(
+          await tx.query(
+            read(
+              'SELECT v AS [a;b], v AS "c;d", v AS `e;f` FROM t ORDER BY rowid;',
+            ),
+          ),
+        ).toEqual(
+          ['input', "first;'row", 'second'].map((v) => ({
+            'a;b': v,
+            'c;d': v,
+            'e;f': v,
+          })),
+        );
+      });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  test('rejects extra statements before even prepare-time PRAGMA side effects', async () => {
+    const backend = SqliteBackend.open({ busyTimeoutMs: 123 });
+    try {
+      for (const sql of [
+        '/* ; */ ; PRAGMA busy_timeout = 0',
+        'PRAGMA busy_timeout = 0; /* ; */ ;',
+        'PRAGMA busy_timeout = 0; invalid',
+        'PRAGMA busy_timeout = 0; /* ; */ SELECT 1',
+        'PRAGMA busy_timeout = 0\0; SELECT 1',
+      ]) {
+        await rejectionOf(backend.transaction((tx) => tx.execute(sql)));
+        expect(
+          await backend.transaction((tx) =>
+            tx.read(read('PRAGMA busy_timeout')),
+          ),
+        ).toEqual([{ timeout: 123 }]);
+      }
     } finally {
       await backend.close();
     }
@@ -330,6 +547,71 @@ describe('SqliteBackend', () => {
       expected: 'wal',
       actual: 'memory',
     });
+  });
+
+  test.each(['execute', 'write'] as const)(
+    '%s preserves automatic rollback errors and keeps queued and new transactions usable',
+    async (operation) => {
+      const { logger, entries } = captureLogger();
+      const backend = SqliteBackend.open({ logger });
+      try {
+        await backend.transaction((tx) =>
+          tx.execute('CREATE TABLE t (v TEXT UNIQUE ON CONFLICT ROLLBACK)'),
+        );
+        const rows = () =>
+          backend.transaction((tx) => tx.read(read('SELECT v FROM t')));
+        for (const caught of [false, true]) {
+          let original: unknown;
+          const conflict = backend.transaction(async (tx) => {
+            await tx.execute("INSERT INTO t VALUES ('first')");
+            try {
+              await tx[operation]("INSERT INTO t VALUES ('first')");
+            } catch (error) {
+              original = error;
+              if (!caught) throw error;
+            }
+            await rejectionOf(
+              Promise.resolve().then(() =>
+                tx.execute("INSERT INTO t VALUES ('late')"),
+              ),
+            );
+            return 'false success';
+          });
+          const [error, queued] = await Promise.all([
+            rejectionOf(conflict),
+            rows(),
+          ]);
+          expect(original).toBe(error);
+          expect(errorCode(error)).toBe('SQLITE_CONSTRAINT_UNIQUE');
+          expect(queued).toEqual([]);
+          expect(await rows()).toEqual([]);
+        }
+        expect(entries()).toEqual([]);
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
+  test('a deferred foreign key failure at COMMIT still rolls back the open transaction', async () => {
+    const backend = SqliteBackend.open();
+    try {
+      await backend.transaction(async (tx) => {
+        await tx.execute('CREATE TABLE parent (id INTEGER PRIMARY KEY)');
+        await tx.execute(
+          'CREATE TABLE child (id REFERENCES parent DEFERRABLE INITIALLY DEFERRED)',
+        );
+      });
+      const failure = await rejectionOf(
+        backend.transaction((tx) => tx.execute('INSERT INTO child VALUES (1)')),
+      );
+      expect(errorCode(failure)).toBe('SQLITE_CONSTRAINT_FOREIGNKEY');
+      expect(
+        await backend.transaction((tx) => tx.read(read('SELECT * FROM child'))),
+      ).toEqual([]);
+    } finally {
+      await backend.close();
+    }
   });
 
   test('logs a failed ROLLBACK and the reason the backend went unusable', async () => {

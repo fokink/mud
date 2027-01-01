@@ -1,3 +1,4 @@
+import { isPromise } from 'node:util/types';
 import { SQL } from 'bun';
 
 import { safeLogger } from '@fokink/mud-core';
@@ -7,6 +8,8 @@ import type {
   StorageCapabilities,
   StorageTransaction,
 } from '@fokink/mud-core';
+
+import { assertNoEmptyStatements } from './single-statement.ts';
 
 export interface PostgresBackendOptions {
   url?: string;
@@ -22,6 +25,7 @@ export interface PostgresBackendOptions {
 
 interface TransactionScope {
   active: boolean;
+  completion?: Promise<unknown>;
 }
 
 export interface PostgresConnectOptions extends PostgresBackendOptions {
@@ -62,20 +66,23 @@ export class PostgresBackend implements StorageBackend {
         'closeTimeoutSeconds must be finite and in [0, 2^31)',
       );
     }
-    return new PostgresBackend(
-      new SQL({
-        adapter: 'postgres',
-        url: options.url,
-        hostname: options.host,
-        port: options.port,
-        database: options.database,
-        username: options.username,
-        password: options.password,
-        max: options.max,
-      }),
-      options.logger,
-      closeTimeoutSeconds,
-    );
+    const sql = new SQL({
+      adapter: 'postgres',
+      url: options.url,
+      hostname: options.host,
+      port: options.port,
+      database: options.database,
+      username: options.username,
+      password: options.password,
+      max: options.max,
+    });
+    // The pool is still lazy. Validate Bun's resolved value so explicit options,
+    // URL parameters and defaults have exactly the driver's precedence.
+    const { max } = sql.options;
+    if (max === undefined || !Number.isSafeInteger(max) || max < 1) {
+      throw new RangeError('max must be a positive safe integer');
+    }
+    return new PostgresBackend(sql, options.logger, closeTimeoutSeconds);
   }
 
   /**
@@ -129,23 +136,34 @@ export class PostgresBackend implements StorageBackend {
             params: readonly unknown[] = [],
           ): Promise<Row[]> => {
             this.assertInTransaction(scope);
-            return tx.unsafe<Row[]>(statement, [...params]);
+            assertNoEmptyStatements(statement);
+            // Standalone unsafe() uses the simple protocol without bindings.
+            // Nest the verbatim fragment so PostgreSQL parses exactly one command
+            // under the extended protocol, even with prepared caching disabled.
+            const fragment = tx.unsafe(statement, [...params]);
+            const records = await tx<Row[]>`${fragment}`;
+            if (records.command === null) {
+              throw new SyntaxError('Expected a SQL statement');
+            }
+            return records;
           };
-          return {
-            value: await fn({
-              read: rows,
-              query: rows,
-              write: rows,
-              execute: async (statement, params) => {
-                await rows(statement, params);
-              },
-            }),
-          };
+          const completion = fn({
+            read: rows,
+            query: rows,
+            write: rows,
+            execute: async (statement, params) => {
+              await rows(statement, params);
+            },
+          });
+          if (isPromise(completion)) scope.completion = completion;
+          else scope.active = false;
+          return { value: await completion };
         } catch (error) {
           callbackFailure = { error };
           throw error;
         } finally {
           scope.active = false;
+          scope.completion = undefined;
           callbackFinished.resolve();
         }
       });
@@ -190,8 +208,11 @@ export class PostgresBackend implements StorageBackend {
 
   private assertInTransaction(scope: TransactionScope): void {
     this.assertOpen();
-    // Scope validity is a framework contract, independent of driver versions.
-    if (!scope.active) {
+    // A reaction registered by the callback can run before our await resumes.
+    if (
+      !scope.active ||
+      (scope.completion && Bun.peek.status(scope.completion) !== 'pending')
+    ) {
       throw new Error('storage transaction is no longer active');
     }
   }

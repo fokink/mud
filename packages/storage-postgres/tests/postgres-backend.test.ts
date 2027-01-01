@@ -252,6 +252,42 @@ describe('PostgresBackend without a database', () => {
     }
   });
 
+  test('requires a positive integer pool size after resolving the URL and explicit max', async () => {
+    for (const max of [
+      0,
+      -1,
+      1.5,
+      2.1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 31 + 1,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      for (const options of [
+        { url: `${url}?max=2`, max },
+        { url: `${url}?max=${max}` },
+      ]) {
+        let backend: PostgresBackend | undefined;
+        try {
+          expect(() => {
+            backend = PostgresBackend.open(options);
+          }).toThrow(/max/);
+        } finally {
+          await backend?.close();
+        }
+      }
+    }
+    for (const max of [1, 2 ** 31]) {
+      for (const options of [
+        { url: `${url}?max=1.5`, max },
+        { url: `${url}?max=${max}` },
+      ]) {
+        const backend = PostgresBackend.open(options);
+        await backend.close();
+      }
+    }
+  });
+
   test('rejects unsupported close timeouts before opening a pool', async () => {
     for (const closeTimeoutSeconds of [
       -1,
@@ -383,6 +419,64 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
         closeTimeoutMs: 1000,
       },
     );
+
+    test('rejects empty statements around PostgreSQL tokens before executing a write', async () => {
+      await withTable(async (backend, table) => {
+        const insert = `INSERT INTO ${table} VALUES (1, $q$;;--$q$) RETURNING id AS x$tag$`;
+        await backend.transaction(async (tx) => {
+          for (const sql of [
+            `/* outer /* ; */ ; */ ; ${insert}`,
+            `${insert}; /* outer /* ; */ ; */ ; -- ;`,
+            `${insert}; -- ;\r;`,
+          ]) {
+            expect(await rejectionOf(tx.execute(sql))).toBeInstanceOf(
+              SyntaxError,
+            );
+          }
+          expect(await tx.read(read(`SELECT * FROM ${table}`))).toEqual([]);
+        });
+      });
+    });
+
+    test('leaves dollar-quoted SQL and comments to the server parser, even without prepared statement caching', async () => {
+      const url = new URL(postgresUrl!);
+      url.searchParams.set('prepare', 'false');
+      const backend = PostgresBackend.open({ url: url.toString() });
+      try {
+        await backend.transaction(async (tx) => {
+          await tx.execute('DO $$ BEGIN PERFORM 1; PERFORM 2; END $$;');
+          await tx.execute(`CREATE FUNCTION pg_temp.sql_body() RETURNS int
+            LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END;`);
+          expect(
+            await tx.query(
+              read(String.raw`SELECT pg_temp.sql_body() AS n, E'one' -- ;;
+                '\';;--' AS part;`),
+            ),
+          ).toEqual([{ n: 2, part: "one';;--" }]);
+          expect(
+            await tx.query(
+              read(
+                String.raw`/* outer /* ;; */ ; */ SELECT E'a\';;--' AS "x"";;--", 'a'';;--' AS name; -- ;;`,
+              ),
+            ),
+          ).toEqual([{ 'x";;--': "a';;--", name: "a';;--" }]);
+          expect(
+            await tx.query(
+              read(
+                'SELECT $2::int AS second, $1::int AS first, $txt$;--;$1$txt$ AS name /* outer /* ; */ ; */;',
+              ),
+              [1, 2],
+            ),
+          ).toEqual([{ second: 2, first: 1, name: ';--;$1' }]);
+        });
+        const error = await rejectionOf(
+          backend.transaction((tx) => tx.execute('SELECT 1; SELECT 2')),
+        );
+        expect(error).toMatchObject({ errno: '42601' });
+      } finally {
+        await backend.close();
+      }
+    });
 
     test('connect waits for a connection, and a later abort leaves the backend usable', async () => {
       const controller = new AbortController();

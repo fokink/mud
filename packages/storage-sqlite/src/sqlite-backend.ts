@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import type { SQLQueryBindings, Statement } from 'bun:sqlite';
+import { isPromise } from 'node:util/types';
 
 import { safeLogger } from '@fokink/mud-core';
 import type {
@@ -8,6 +9,8 @@ import type {
   StorageCapabilities,
   StorageTransaction,
 } from '@fokink/mud-core';
+
+import { assertSingleStatement } from './single-statement.ts';
 
 export interface SqliteBackendOptions {
   /** Path to the database file; `':memory:'` (the default) stays in process. */
@@ -39,6 +42,8 @@ interface PragmaCheck {
 
 interface TransactionScope {
   active: boolean;
+  completion?: Promise<unknown>;
+  rolledBack?: { error: unknown };
 }
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
@@ -106,43 +111,49 @@ export class SqliteBackend implements StorageBackend {
     const maxTransactionDurationMs =
       options.maxTransactionDurationMs ?? Number.POSITIVE_INFINITY;
 
-    assertNonNegativeInteger(busyTimeoutMs, 'busyTimeoutMs');
+    const { journalMode: requested, logger } = options;
+    if (
+      !Number.isInteger(busyTimeoutMs) ||
+      busyTimeoutMs < 0 ||
+      busyTimeoutMs >= 2 ** 31
+    ) {
+      throw new RangeError('busyTimeoutMs must be an integer in [0, 2^31)');
+    }
     assertPositiveDuration(
       maxTransactionDurationMs,
       'maxTransactionDurationMs',
     );
-    assertJournalMode(options.journalMode);
+    assertJournalMode(requested);
 
     const isMemory = filename === ':memory:' || filename === '';
-    const journalMode = options.journalMode ?? (isMemory ? 'memory' : 'wal');
+    const journalMode = requested ?? (isMemory ? 'memory' : 'wal');
 
     const db = new Database(filename);
-    const backend = new SqliteBackend(
-      db,
-      {
-        transactions: 'full',
-        concurrency: 'single',
-        snapshotRead: true,
-        uniqueConstraint: true,
-        maxTransactionDurationMs,
-      },
-      journalMode,
-      busyTimeoutMs,
-      options.logger,
-    );
-
     try {
+      const backend = new SqliteBackend(
+        db,
+        {
+          transactions: 'full',
+          concurrency: 'single',
+          snapshotRead: true,
+          uniqueConstraint: true,
+          maxTransactionDurationMs,
+        },
+        journalMode,
+        busyTimeoutMs,
+        logger,
+      );
       backend.configurePragmas();
+      return backend;
     } catch (error) {
       db.close();
       throw error;
     }
-    return backend;
   }
 
   capabilities(): StorageCapabilities {
     this.assertOpen();
-    return this.declared;
+    return { ...this.declared };
   }
 
   transaction<T>(fn: (tx: StorageTransaction) => Promise<T>): Promise<T> {
@@ -181,56 +192,75 @@ export class SqliteBackend implements StorageBackend {
     this.db.run('BEGIN IMMEDIATE');
     const scope: TransactionScope = { active: true };
     try {
-      const result = await fn(this.facade(scope));
+      const completion = fn(this.facade(scope));
+      if (isPromise(completion)) scope.completion = completion;
+      else scope.active = false;
+      const result = await completion;
+      // Even if the caller caught the conflict, there is nothing left to commit.
+      if (scope.rolledBack) throw scope.rolledBack.error;
       this.db.run('COMMIT');
       return result;
     } catch (error) {
-      this.rollbackOrInvalidate();
+      if (!scope.rolledBack) this.rollbackOrInvalidate();
       throw error;
     } finally {
       scope.active = false;
+      scope.completion = undefined;
     }
   }
 
   private facade(scope: TransactionScope): StorageTransaction {
-    // A write can return rows too. Exhaust the cursor without guessing from SQL.
-    const rows = <T>(
+    const run = (
       sql: string,
       params: readonly unknown[] = [],
-    ): Promise<T[]> => {
+      discard = false,
+    ): never[] => {
       this.assertInTransaction(scope);
-      const statement = this.statementFor(sql);
-      // Bun reuses the previous call's bindings when `.all()` runs without
-      // arguments. Require an exact count even when the driver would silently
-      // bind NULL or keep values from an earlier invocation.
-      if (params.length !== statement.paramsCount) {
+      if (!Array.isArray(params))
+        throw new TypeError('SQLite bindings must be an array');
+      // Preparing a PRAGMA can change the connection even across ROLLBACK.
+      const bindings = toBindings(params);
+      const statement = this.statementFor(sql, bindings.length > 0);
+      // Without arguments Bun can reuse previous bindings or insert NULL.
+      if (bindings.length !== statement.paramsCount) {
         throw new TypeError(
           `SQL takes ${statement.paramsCount} bindings but ` +
-            `${params.length} were provided`,
+            `${bindings.length} were provided`,
         );
       }
-      return Promise.resolve(statement.all(...toBindings(params)));
+      try {
+        if (!discard) return statement.all(...bindings);
+        statement.run(...bindings);
+        return [];
+      } catch (error) {
+        // ON CONFLICT ROLLBACK ends the transaction inside the failing step.
+        // Check here, not on arbitrary callback errors after a manual COMMIT.
+        if (!this.db.inTransaction) scope.rolledBack = { error };
+        throw error;
+      }
     };
+    const rows = (sql: string, params?: readonly unknown[]) =>
+      Promise.resolve(run(sql, params));
     return {
       read: rows,
       query: rows,
       write: rows,
-      execute: (
-        sql: string,
-        params: readonly unknown[] = [],
-      ): Promise<void> => {
-        this.assertInTransaction(scope);
-        this.db.run(sql, toBindings(params));
+      execute: (sql, params) => {
+        run(sql, params, true);
         return Promise.resolve();
       },
     };
   }
 
-  private statementFor(sql: string): Statement<never, SQLQueryBindings[]> {
+  private statementFor(
+    sql: string,
+    hasBindings: boolean,
+  ): Statement<never, SQLQueryBindings[]> {
     const cached = this.statements.get(sql);
     if (cached !== undefined) {
       return cached;
     }
+    assertSingleStatement(sql, hasBindings);
     if (this.statements.size >= STATEMENT_CACHE_LIMIT) {
       // size >= STATEMENT_CACHE_LIMIT >= 1, so the first entry always exists.
       const [oldestSql, oldestStatement] = this.statements
@@ -355,14 +385,26 @@ export class SqliteBackend implements StorageBackend {
    */
   private assertInTransaction(scope: TransactionScope): void {
     this.assertNotUnusable();
-    if (!scope.active || !this.db.inTransaction) {
+    // A reaction registered by the callback can run before our await resumes.
+    if (
+      !scope.active ||
+      (scope.completion && Bun.peek.status(scope.completion) !== 'pending') ||
+      !this.db.inTransaction
+    ) {
       throw new Error('storage transaction is no longer active');
     }
   }
 }
 
 function toBindings(params: readonly unknown[]): SQLQueryBindings[] {
-  return params.map(toBinding);
+  const bindings: SQLQueryBindings[] = [];
+  for (let index = 0; index < params.length; index++) {
+    if (!Object.hasOwn(params, index)) {
+      throw new TypeError('missing SQLite binding');
+    }
+    bindings.push(toBinding(params[index]));
+  }
+  return bindings;
 }
 
 function toBinding(value: unknown): SQLQueryBindings {
@@ -384,12 +426,6 @@ function toBinding(value: unknown): SQLQueryBindings {
 function assertJournalMode(value: unknown): void {
   if (value !== undefined && value !== 'wal' && value !== 'memory') {
     throw new RangeError('journalMode must be wal or memory');
-  }
-}
-
-function assertNonNegativeInteger(value: number, name: string): void {
-  if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${name} must be a non-negative integer`);
   }
 }
 

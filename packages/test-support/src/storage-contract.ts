@@ -36,6 +36,7 @@ export interface StorageContractOptions {
     | { kind: 'concurrent-writer' }
     | ExclusiveWriterVerification;
   isUniqueViolation: (error: unknown) => boolean;
+  /** Total deadline for acquiring a fixture and exercising one contract case. */
   operationTimeoutMs?: number;
   closeTimeoutMs?: number;
 }
@@ -43,6 +44,37 @@ export interface StorageContractOptions {
 export type StorageContractFactory = (
   tables: readonly string[],
 ) => StorageContractFixture | Promise<StorageContractFixture>;
+
+type Cleanup = () => void | Promise<void>;
+
+async function finish(steps: Cleanup[], errors: unknown[]): Promise<void> {
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(errors, 'contract: case and teardown failures');
+  }
+}
+
+// A deadline alone cannot unwind an awaited callback. Release every gate
+// owned by the contract before asking close() to drain or interrupt the driver.
+function gate(signal: AbortSignal) {
+  const release = deferred<void>();
+  signal.addEventListener('abort', () => release.resolve(), { once: true });
+  return {
+    resolve: release.resolve,
+    async wait() {
+      signal.throwIfAborted();
+      await release.promise;
+      signal.throwIfAborted();
+    },
+  };
+}
 
 interface Row {
   id: number;
@@ -54,6 +86,21 @@ const select = (table: string): ReadStatement =>
 
 const createTable = (table: string): string =>
   `CREATE TABLE ${table} (id INTEGER PRIMARY KEY, name TEXT UNIQUE)`;
+
+async function rejected(
+  operation: () => unknown,
+  contract: string,
+): Promise<unknown> {
+  const [outcome] = await Promise.allSettled([
+    Promise.resolve().then(operation),
+  ]);
+  expect(outcome.status, `contract: ${contract}`).toBe('rejected');
+  if (outcome.status !== 'rejected') {
+    throw new Error(`contract: ${contract}`);
+  }
+  const reason: unknown = outcome.reason;
+  return reason;
+}
 
 export function storageBackendContract(
   name: string,
@@ -67,22 +114,6 @@ export function storageBackendContract(
   const bounded = <T>(promise: Promise<T>, contract: string): Promise<T> =>
     withDeadline(promise, operationTimeoutMs, `contract: ${contract}`);
 
-  const rejected = async (
-    operation: () => unknown,
-    contract: string,
-  ): Promise<unknown> => {
-    const [outcome] = await bounded(
-      Promise.allSettled([Promise.resolve().then(operation)]),
-      contract,
-    );
-    expect(outcome.status, `contract: ${contract}`).toBe('rejected');
-    if (outcome.status !== 'rejected') {
-      throw new Error(`contract: ${contract}`);
-    }
-    const reason: unknown = outcome.reason;
-    return reason;
-  };
-
   const close = (backend: StorageBackend): Promise<void> =>
     withDeadline(
       Promise.resolve().then(() => backend.close()),
@@ -90,45 +121,98 @@ export function storageBackendContract(
       'contract: close() must settle within its declared test budget',
     );
 
-  const withBackend = async (
-    run: (
-      backend: StorageBackend,
-      table: string,
-      other: string,
-    ) => Promise<void>,
+  const runCase = async <Fixture extends { cleanup?: Cleanup }>(
+    acquire: () => Fixture | Promise<Fixture>,
+    run: (fixture: Fixture, signal: AbortSignal) => Promise<void>,
+    backends: (fixture: Fixture) => StorageBackend[],
   ): Promise<void> => {
-    const table = `mud_contract_${crypto.randomUUID().replaceAll('-', '')}`;
-    const other = `${table}_other`;
-    const fixture = await create([table, other]);
-    try {
-      await run(fixture.backend, table, other);
-    } finally {
-      try {
-        await close(fixture.backend);
-      } finally {
-        if (fixture.cleanup !== undefined) {
-          await bounded(fixture.cleanup(), 'fixture cleanup must settle');
-        }
+    const stop = new AbortController();
+    const errors: unknown[] = [];
+    let acquired: Fixture | undefined;
+    const teardown = (fixture: Fixture, pending?: Promise<void>): Cleanup[] => {
+      // A driver may need close() to interrupt a pending operation. Give it a
+      // bounded chance to unwind before removing the fixture's tables or file.
+      const steps: Cleanup[] = backends(fixture).map(
+        (backend) => () => close(backend),
+      );
+      if (pending && Bun.peek.status(pending) === 'pending') {
+        steps.push(async () => {
+          await withDeadline(
+            Promise.allSettled([pending]),
+            closeTimeoutMs,
+            'contract: interrupted work must settle before fixture cleanup',
+          );
+        });
       }
+      if (fixture.cleanup) {
+        steps.push(() =>
+          bounded(
+            Promise.resolve().then(() => fixture.cleanup?.()),
+            'fixture cleanup must settle',
+          ),
+        );
+      }
+      return steps;
+    };
+    const description = 'fixture creation and contract case must settle';
+    const deadline = performance.now() + operationTimeoutMs;
+    // Synchronous drivers can exhaust the budget without yielding to a timer.
+    const checkDeadline = () => {
+      if (performance.now() >= deadline) {
+        throw new Error(
+          `contract: ${description} within ${operationTimeoutMs}ms`,
+        );
+      }
+    };
+    const exercise = async (): Promise<void> => {
+      const fixture = await acquire();
+      // A slow factory can still produce a live resource after the test failed.
+      if (stop.signal.aborted) {
+        await finish(teardown(fixture), []);
+        return;
+      }
+      acquired = fixture;
+      checkDeadline();
+      await run(fixture, stop.signal);
+      checkDeadline();
+    };
+    // Race the case, not individual transactions: a nested timeout would lose
+    // the driver's pending promise before teardown could wait for it.
+    const work = Promise.resolve().then(exercise);
+    try {
+      await bounded(work, description);
+    } catch (error) {
+      errors.push(error);
     }
+    stop.abort();
+    await finish(acquired ? teardown(acquired, work) : [], errors);
   };
 
-  const withTable = (
-    run: (
-      backend: StorageBackend,
-      table: string,
-      other: string,
-    ) => Promise<void>,
-  ): Promise<void> =>
-    withBackend(async (backend, table, other) => {
-      await bounded(
-        backend.transaction(async (tx) => {
-          await tx.execute(createTable(table));
-          await tx.execute(createTable(other));
-        }),
-        'execute must create tables',
-      );
-      await run(backend, table, other);
+  type BackendCase = (
+    backend: StorageBackend,
+    table: string,
+    other: string,
+    signal: AbortSignal,
+  ) => Promise<void>;
+
+  const withBackend = (run: BackendCase): Promise<void> => {
+    const table = `mud_contract_${crypto.randomUUID().replaceAll('-', '')}`;
+    const other = `${table}_other`;
+    return runCase(
+      () => create([table, other]),
+      ({ backend }, signal) => run(backend, table, other, signal),
+      ({ backend }) => [backend],
+    );
+  };
+
+  const withTable = (run: BackendCase): Promise<void> =>
+    withBackend(async (backend, table, other, signal) => {
+      await backend.transaction(async (tx) => {
+        await tx.execute(createTable(table));
+        await tx.execute(createTable(other));
+      });
+      signal.throwIfAborted();
+      await run(backend, table, other, signal);
     });
 
   const insert = (table: string): string =>
@@ -216,6 +300,65 @@ export function storageBackendContract(
           }
         });
       }));
+
+    test.each(['read', 'query', 'write', 'execute'] as const)(
+      'contract: %s must accept exactly one SQL statement per call',
+      (operation) =>
+        withTable(async (backend, table) => {
+          const reading = operation === 'read' || operation === 'query';
+          const batch = (bound: boolean) =>
+            reading
+              ? `SELECT ${bound ? bind(1) : '1'} AS a; SELECT 2 AS a`
+              : `INSERT INTO ${table} VALUES (${bound ? bind(1) : '1'}, 'one'); INSERT INTO ${table} VALUES (2, 'two')`;
+          const single = reading
+            ? 'SELECT 1'
+            : `INSERT INTO ${table} VALUES (1, 'one')`;
+          for (const [sql, params] of [
+            [batch(false), []],
+            [batch(true), [1]],
+            ['', []],
+            ['/* empty */', []],
+            ['; /* empty */', []],
+            ['; SELECT 1', []],
+            [';; SELECT 1', []],
+            ['SELECT 1;;', []],
+            ['SELECT 1; ;', []],
+            [`/* ; */ ; ${single}`, []],
+            [`${single}; /* ; */ ; -- ;`, []],
+            [`${single}\0; SELECT 2`, []],
+          ] as const) {
+            // Catch at the statement boundary: a later rollback must not hide a
+            // silently accepted batch, nor do we require a failed COMMIT to succeed.
+            let refused = false;
+            await Promise.allSettled([
+              backend.transaction(async (tx) => {
+                try {
+                  if (reading) await tx[operation](readStatement(sql), params);
+                  else await tx[operation](sql, params);
+                } catch {
+                  refused = true;
+                }
+              }),
+            ]);
+            expect(
+              refused,
+              `contract: ${operation} must reject a batch, empty statement or NUL: ${JSON.stringify(sql)}`,
+            ).toBe(true);
+            expect(
+              await backend.transaction((tx) => tx.read(select(table))),
+            ).toEqual([]);
+          }
+          await backend.transaction(async (tx) => {
+            const sql = "/* ; */ SELECT 'a;''b' AS name; -- ;";
+            const result = reading
+              ? await tx[operation](readStatement(sql))
+              : await tx[operation](sql);
+            expect(result).toEqual(
+              operation === 'execute' ? undefined : [{ name: "a;'b" }],
+            );
+          });
+        }),
+    );
 
     test('contract: write must return rows from RETURNING and an empty array otherwise', () =>
       withTable(async (backend, table) => {
@@ -311,10 +454,53 @@ export function storageBackendContract(
             error,
             'contract: the original callback rejection must pass through unchanged',
           ).toBe(failure);
-          await bounded(
-            backend.transaction(async () => undefined),
-            'callback failure must not disable a healthy backend',
+          // Callback failure must not disable a healthy backend.
+          await backend.transaction(async () => undefined);
+        }),
+    );
+
+    test.each(['fulfilled', 'rejected'] as const)(
+      'contract: a %s callback must expire its handle before earlier promise reactions',
+      (outcome) =>
+        withTable(async (backend, table) => {
+          const failure = new Error('callback rejected');
+          const attempts = deferred<PromiseSettledResult<unknown>[]>();
+          const transaction = backend.transaction((tx) => {
+            const completion =
+              outcome === 'fulfilled'
+                ? Promise.resolve(1)
+                : Promise.reject(failure);
+            const attempt = (): void => {
+              // Invoke all four synchronously in this reaction, before the backend
+              // resumes its await, even if the driver throws instead of rejecting.
+              void Promise.allSettled([
+                (async () => tx.read(select(table)))(),
+                (async () => tx.query(select(table)))(),
+                (async () => tx.write(insert(table), [1, 'late write']))(),
+                (async () => tx.execute(insert(table), [2, 'late execute']))(),
+              ]).then(attempts.resolve);
+            };
+            void completion.then(attempt, attempt);
+            return completion;
+          });
+          if (outcome === 'fulfilled') expect(await transaction).toBe(1);
+          else
+            expect(
+              await rejected(() => transaction, 'the callback must reject'),
+            ).toBe(failure);
+          const results = await bounded(
+            attempts.promise,
+            'the earlier reaction must settle',
           );
+          expect(results.map((result) => result.status)).toEqual([
+            'rejected',
+            'rejected',
+            'rejected',
+            'rejected',
+          ]);
+          expect(
+            await backend.transaction((tx) => tx.read(select(table))),
+          ).toEqual([]);
         }),
     );
 
@@ -417,8 +603,8 @@ export function storageBackendContract(
     );
 
     test(`contract: ${capabilities.concurrency} concurrency must match its declaration`, () =>
-      withTable(async (backend, table) => {
-        const release = deferred<void>();
+      withTable(async (backend, table, _other, signal) => {
+        const release = gate(signal);
         const started = [deferred<void>(), deferred<void>()];
         const events: string[] = [];
         let active = 0;
@@ -430,7 +616,7 @@ export function storageBackendContract(
             events.push(`${index}:start`);
             entered.resolve();
             try {
-              await release.promise;
+              await release.wait();
               await tx.execute(insert(table), [index, `concurrent ${index}`]);
               events.push(`${index}:end`);
             } finally {
@@ -460,10 +646,7 @@ export function storageBackendContract(
             );
           }
           release.resolve();
-          await bounded(
-            Promise.all(running),
-            'concurrent transactions must finish',
-          );
+          await Promise.all(running);
           if (capabilities.concurrency === 'single') {
             expect(
               maximum,
@@ -483,10 +666,7 @@ export function storageBackendContract(
           ]);
         } finally {
           release.resolve();
-          await bounded(
-            settled,
-            'concurrent callbacks must settle during cleanup',
-          );
+          await settled;
         }
       }));
 
@@ -502,14 +682,15 @@ export function storageBackendContract(
           const succeeding = backend.transaction((tx) =>
             tx.execute(insert(table), [2, 'committed']),
           );
-          const outcomes = await bounded(
-            Promise.allSettled([failing, succeeding]),
-            'concurrently admitted transactions must settle',
-          );
+          const outcomes = await Promise.allSettled([failing, succeeding]);
           expect(
             outcomes.map((outcome) => outcome.status),
             'contract: one rollback must not reject the other transaction',
           ).toEqual(['rejected', 'fulfilled']);
+          expect(
+            outcomes[0].status === 'rejected' ? outcomes[0].reason : undefined,
+            'contract: the first write must succeed before the intended rollback',
+          ).toBe(failure);
           expect(
             await backend.transaction((tx) => tx.read<Row>(select(table))),
             'contract: rollback must not erase another transaction write',
@@ -523,60 +704,76 @@ export function storageBackendContract(
         expect(capabilities.snapshotRead).toBe(true);
         // Register cleanup as each resource opens, so even a failed second open
         // closes the first connection before removing the shared database.
-        await using resources = new AsyncDisposableStack();
-        const fixture = verification.create();
-        resources.defer(() => fixture.cleanup());
-        const reader = resources.adopt(fixture.open(), close);
-        const writer = resources.adopt(fixture.open(), close);
-        const table = 'snapshot_rows';
-        const rows = (tx: StorageTransaction) => tx.query<Row>(select(table));
-        const write = () =>
-          writer.transaction((tx) =>
-            tx.execute(`UPDATE ${table} SET name = ${bind(1)}`, ['after']),
-          );
-        await writer.transaction(async (tx) => {
-          await tx.execute(createTable(table));
-          await tx.execute(insert(table), [1, 'before']);
-        });
-        await reader.transaction(async (tx) => {
-          const first = await rows(tx);
-          expect(first).toEqual([{ id: 1, name: 'before' }]);
-          const conflict = await rejected(
-            write,
-            'a competing write must be refused',
-          );
-          expect(await rows(tx)).toEqual(first);
-          expect(
-            verification.isWriteConflict(conflict),
-            'contract: the writer must report a lock conflict',
-          ).toBe(true);
-        });
-        await bounded(
-          write(),
-          'the writer must commit once the reader releases its lock',
+        const opened: StorageBackend[] = [];
+        await runCase(
+          () => verification.create(),
+          async (fixture) => {
+            const reader = fixture.open();
+            opened.push(reader);
+            const writer = fixture.open();
+            opened.push(writer);
+            const table = 'snapshot_rows';
+            const rows = (tx: StorageTransaction) =>
+              tx.query<Row>(select(table));
+            const write = () =>
+              writer.transaction((tx) =>
+                tx.execute(`UPDATE ${table} SET name = ${bind(1)}`, ['after']),
+              );
+            await writer.transaction(async (tx) => {
+              await tx.execute(createTable(table));
+              await tx.execute(insert(table), [1, 'before']);
+            });
+            await reader.transaction(async (tx) => {
+              const first = await rows(tx);
+              expect(first).toEqual([{ id: 1, name: 'before' }]);
+              const conflict = await rejected(
+                write,
+                'a competing write must be refused',
+              );
+              expect(await rows(tx)).toEqual(first);
+              expect(
+                verification.isWriteConflict(conflict),
+                'contract: the writer must report a lock conflict',
+              ).toBe(true);
+            });
+            // The writer must commit once the reader releases its lock.
+            await write();
+            expect(await reader.transaction(rows)).toEqual([
+              { id: 1, name: 'after' },
+            ]);
+          },
+          () => opened.toReversed(),
         );
-        expect(await reader.transaction(rows)).toEqual([
-          { id: 1, name: 'after' },
-        ]);
       });
     } else {
       test(`contract: repeated reads must ${capabilities.snapshotRead ? 'retain a consistent snapshot' : 'remain usable without assuming a snapshot'}`, () =>
-        withTable(async (backend, table) => {
+        withTable(async (backend, table, _other, signal) => {
           await backend.transaction((tx) =>
             tx.execute(insert(table), [1, 'before']),
           );
+          const before = [{ id: 1, name: 'before' }];
+          const after = [{ id: 1, name: 'after' }];
           const read = deferred<void>();
-          const resume = deferred<void>();
+          const resume = gate(signal);
           const reader = backend.transaction(async (tx) => {
             const first = await tx.read<Row>(select(table));
             read.resolve();
-            await resume.promise;
+            expect(
+              first,
+              'contract: the initial read must see the committed row',
+            ).toEqual(before);
+            await resume.wait();
             const second = await tx.read<Row>(select(table));
             if (capabilities.snapshotRead) {
               expect(
                 second,
                 'contract: snapshotRead true must preserve repeated reads',
-              ).toEqual(first);
+              ).toEqual(before);
+            } else {
+              expect(
+                [before, after],
+                'contract: the second read must see a valid version of the row',
+              ).toContainEqual(second);
             }
           });
           const readerSettled = Promise.allSettled([reader]);
@@ -593,28 +790,19 @@ export function storageBackendContract(
               capabilities.snapshotRead ||
               capabilities.concurrency === 'pooled'
             ) {
-              await bounded(
-                writer,
-                'a writer must commit between repeated reads',
-              );
+              await writer;
             } else {
               await tick();
             }
             resume.resolve();
-            await bounded(
-              Promise.all([reader, writer]),
-              'repeated reads and the writer must finish',
-            );
+            await Promise.all([reader, writer]);
             expect(
               await backend.transaction((tx) => tx.read<Row>(select(table))),
               'contract: the intervening writer must eventually commit',
-            ).toEqual([{ id: 1, name: 'after' }]);
+            ).toEqual(after);
           } finally {
             resume.resolve();
-            await bounded(
-              Promise.allSettled([readerSettled, writer]),
-              'snapshot callbacks must settle during cleanup',
-            );
+            await Promise.allSettled([readerSettled, writer]);
           }
         }));
     }
@@ -650,12 +838,14 @@ export function storageBackendContract(
       }));
 
     test(`contract: closing must reject new work and ${options.closing}`, () =>
-      withTable(async (backend, table) => {
+      withTable(async (backend, table, _other, signal) => {
         const entered = deferred<StorageTransaction>();
-        const release = deferred<void>();
+        const release = gate(signal);
+        const queuedEntered = deferred<void>();
+        const releaseQueued = gate(signal);
         const running = backend.transaction(async (tx) => {
           entered.resolve(tx);
-          await release.promise;
+          await release.wait();
         });
         const settled = Promise.allSettled([running]);
         let admitted: Promise<Row[]> | undefined;
@@ -665,13 +855,22 @@ export function storageBackendContract(
             entered.promise,
             'a transaction must start before closing',
           );
+          const events: string[] = [];
+          const record = (event: string) => () => {
+            events.push(event);
+          };
           if (options.closing === 'drain-admitted') {
+            void running.then(record('running'), record('running failed'));
             admitted = backend.transaction(async (queued) => {
+              queuedEntered.resolve();
+              await releaseQueued.wait();
               await queued.execute(insert(table), [3, 'admitted']);
               return queued.read<Row>(select(table));
             });
+            void admitted.then(record('admitted'), record('admitted failed'));
           }
           closing = backend.close();
+          void closing.then(record('closed'), record('close failed'));
           const expectEntrancesRejected = async (): Promise<void> => {
             await rejected(
               () => backend.capabilities(),
@@ -692,19 +891,16 @@ export function storageBackendContract(
             ).toBe(false);
           };
           await expectEntrancesRejected();
-          const attempts = await bounded(
-            Promise.allSettled([
-              Promise.resolve().then(() =>
-                tx.execute(insert(table), [1, 'active']),
-              ),
-              Promise.resolve().then(() => tx.query<Row>(select(table))),
-              Promise.resolve().then(() => tx.read<Row>(select(table))),
-              Promise.resolve().then(() =>
-                tx.write(insert(table), [2, 'active write']),
-              ),
-            ]),
-            'acquired handles must settle during close',
-          );
+          const attempts = await Promise.allSettled([
+            Promise.resolve().then(() =>
+              tx.execute(insert(table), [1, 'active']),
+            ),
+            Promise.resolve().then(() => tx.query<Row>(select(table))),
+            Promise.resolve().then(() => tx.read<Row>(select(table))),
+            Promise.resolve().then(() =>
+              tx.write(insert(table), [2, 'active write']),
+            ),
+          ]);
           const status =
             options.closing === 'drain-admitted' ? 'fulfilled' : 'rejected';
           expect(
@@ -718,19 +914,36 @@ export function storageBackendContract(
                 'contract: admitted reads must observe executed writes during close',
               ).toEqual([{ id: 1, name: 'active' }]);
             }
-            let closed = false;
-            const noteClosed = (): void => {
-              closed = true;
-            };
-            void closing.then(noteClosed, noteClosed);
             await tick();
             expect(
-              closed,
+              events,
               'contract: draining close must wait for admitted callbacks',
-            ).toBe(false);
+            ).toEqual([]);
           }
           release.resolve();
-          await close(backend);
+          if (admitted) {
+            await bounded(
+              Promise.all([running, queuedEntered.promise]),
+              'the active transaction must commit and the queue must start',
+            );
+            await tick();
+            expect(
+              events,
+              'contract: close must still wait for the queued callback',
+            ).toEqual(['running']);
+            releaseQueued.resolve();
+          }
+          await withDeadline(
+            closing,
+            closeTimeoutMs,
+            'contract: the original close must settle',
+          );
+          if (admitted) {
+            expect(
+              events,
+              'contract: close must follow both successful transactions',
+            ).toEqual(['running', 'admitted', 'closed']);
+          }
           await expectEntrancesRejected();
           await rejected(
             () => tx.execute(insert(table), [4, 'after close']),
@@ -741,14 +954,11 @@ export function storageBackendContract(
             'closed transaction handles must reject reads',
           );
           if (options.closing === 'drain-admitted') {
+            if (!admitted) {
+              throw new Error('contract: an admitted transaction must exist');
+            }
             expect(
-              await bounded(
-                admitted ??
-                  Promise.reject(
-                    new Error('contract: an admitted transaction must exist'),
-                  ),
-                'admitted transactions must finish before close',
-              ),
+              await admitted,
               'contract: close must drain admitted writes without admitting new writes',
             ).toEqual([
               { id: 1, name: 'active' },
@@ -758,10 +968,8 @@ export function storageBackendContract(
           }
         } finally {
           release.resolve();
-          await bounded(
-            Promise.allSettled([settled, admitted, closing]),
-            'closing callbacks must settle during cleanup',
-          );
+          releaseQueued.resolve();
+          await Promise.allSettled([settled, admitted, closing]);
         }
       }));
   });
