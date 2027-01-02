@@ -419,15 +419,15 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
             await waitForCopyState(monitor, table, 'active');
             expectActiveCopy(table, await copyActivity(monitor, table));
             const events: string[] = [];
-            // Bun SQL uses a native clock. Bracket close with real timers in
-            // the same turn so a late wake-up cannot shift the second check.
-            const beforeDeadline = sleep(49);
+            // Bun SQL uses a native clock. Start close first so a 49ms settlement
+            // beats the matching check, and arm both checks before yielding.
             const closing = Promise.allSettled([backend.close()]).then(
               (outcomes) => {
                 events.push('close settled');
                 return outcomes;
               },
             );
+            const beforeDeadline = sleep(49);
             const deadline = sleep(50);
             expect(close).toHaveBeenCalledTimes(1);
             expect(close).toHaveBeenCalledWith({ timeout: 0.05 });

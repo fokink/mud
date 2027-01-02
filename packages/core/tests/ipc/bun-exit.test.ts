@@ -49,12 +49,14 @@ describe('Bun exit observation', () => {
       expect(exit).toEqual({ code: 0, signal: null, observed: true });
       expect(events).toEqual([...replies, 'close']);
     } finally {
-      if (!server.lastExit()) {
+      if (!server.lastExit()?.observed) {
         server.kill();
+        // A failed waitpid settles this one-shot promise too. Bound the wait
+        // without treating settlement as proof of exit or masking the assertion.
         await withDeadline(
           server.exited,
           2000,
-          'child did not exit after kill',
+          'child exit observation did not settle after kill',
         );
       }
     }
