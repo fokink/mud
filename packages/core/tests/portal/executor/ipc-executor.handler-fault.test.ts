@@ -34,6 +34,7 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
       const received: number[][] = [];
       let kills = 0;
       const firstExit = createServerExit();
+      const exits: (typeof firstExit)[] = [];
       const executor = new IpcExecutor({
         timeoutMs: 2000,
         startTimeoutMs: 1000,
@@ -44,6 +45,7 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
           const generation = servers.length;
           const [portal, server] = createInMemoryChannelPair({ logger });
           const exit = generation === 0 ? firstExit : createServerExit();
+          exits.push(exit);
           const finish = (status: ServerExitStatus): void => {
             if (exit.record(status)) exit.finish();
           };
@@ -154,8 +156,11 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
           logs.filter((line) => line.msg === 'server process lost'),
         ).toHaveLength(1);
       } finally {
-        if (firstExit.record({ code: 1, signal: null, observed: true }))
-          firstExit.finish();
+        // An early restart must not leave close() waiting on a fake exit.
+        for (const exit of exits) {
+          if (exit.record({ code: 1, signal: null, observed: true }))
+            exit.finish();
+        }
         await executor.close();
       }
     },
