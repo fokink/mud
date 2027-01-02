@@ -41,10 +41,10 @@ describe('RequestRunner', () => {
     gate.resolve();
     await tick();
 
-    // The write after the cancel is rejected, which only happens when
-    // `dispatcher.cancel` invalidated the transaction; the handler still
-    // returns, and its outcome is neither answered nor committed.
+    // Even a normal return after cancellation cannot commit the first write
+    // or produce a reply.
     expect(lateWriteError).toMatch(/expired/);
+    expect(harness.backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
     expect(harness.sent).toEqual([]);
     const applied = harness
       .logs()

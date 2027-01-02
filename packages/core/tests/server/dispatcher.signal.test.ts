@@ -6,22 +6,6 @@ import { FrameworkTimeoutError } from '../../src/shared/wire-codes.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { deferred, quietDispatcher } from '../support/dispatcher.ts';
 
-function inspectingSignal() {
-  const backend = new MemoryStorageBackend();
-  const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-  const seen: { signal?: AbortSignal; abortedInside?: boolean } = {};
-  dispatcher.register(
-    'inspect',
-    async (ctx) => {
-      seen.signal = ctx.signal;
-      seen.abortedInside = ctx.signal.aborted;
-      return null;
-    },
-    { access: 'public' },
-  );
-  return { dispatcher, seen };
-}
-
 function heldSignal(timeoutMs: number) {
   const backend = new MemoryStorageBackend();
   const { dispatcher } = quietDispatcher({ backend, timeoutMs });
@@ -45,13 +29,25 @@ function heldSignal(timeoutMs: number) {
 }
 
 describe('Dispatcher.abortSignal', () => {
-  test('hands the handler an unaborted AbortSignal', async () => {
-    const { dispatcher, seen } = inspectingSignal();
+  test('provides an AbortSignal that stays unaborted through success', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    const seen: { signal?: AbortSignal; abortedInside?: boolean } = {};
+    dispatcher.register(
+      'inspect',
+      async (ctx) => {
+        seen.signal = ctx.signal;
+        seen.abortedInside = ctx.signal.aborted;
+        return null;
+      },
+      { access: 'public' },
+    );
 
     await dispatcher.dispatch('inspect', null, { attemptId: 1 });
 
     expect(seen.signal).toBeInstanceOf(AbortSignal);
     expect(seen.abortedInside).toBe(false);
+    expect(seen.signal?.aborted).toBe(false);
   });
 
   test('aborts with a timeout reason when the request times out', async () => {
@@ -129,14 +125,5 @@ describe('Dispatcher.abortSignal', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  test('leaves the signal unaborted when the request completes', async () => {
-    const { dispatcher, seen } = inspectingSignal();
-
-    await dispatcher.dispatch('inspect', null, { attemptId: 1 });
-
-    expect(seen.abortedInside).toBe(false);
-    expect(seen.signal?.aborted).toBe(false);
   });
 });

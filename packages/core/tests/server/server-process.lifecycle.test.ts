@@ -9,7 +9,6 @@ import {
 } from '@fokink/mud-test-support';
 
 import { createProcessChannel } from '../../src/ipc/bun-child.ts';
-import type { IpcChannel } from '../../src/ipc/channel.ts';
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { ServerChannelClosedError } from '../../src/server/server-process.ts';
 import { BusinessError } from '../../src/shared/wire-codes.ts';
@@ -30,6 +29,7 @@ import {
   startServer,
   startStuckServer,
 } from '../support/server-process.ts';
+import { refusingClose } from './server-process.channel.support.ts';
 
 describe('createProcessChannel singleton', () => {
   test('refuses a second channel in the same process', () => {
@@ -57,23 +57,13 @@ function serverWithRefusingClose(readParentPid?: () => number) {
     answerHandshake(portal, raw);
   });
   const lines: string[] = [];
-  let closes = 0;
-  const channel: IpcChannel = {
-    send: (message) => serverChannel.send(message),
-    onMessage: (handler) => serverChannel.onMessage(handler),
-    onClose: (handler) => serverChannel.onClose(handler),
-    close: (reason) => {
-      closes += 1;
-      serverChannel.close(reason);
-      throw new Error('the portal link refused to close');
-    },
-  };
+  const link = refusingClose();
   const done = runServerProcessWithTestOptions({
     createBackend: () => new MemoryStorageBackend(),
     extensions: [{ name: 'echo', register: echoRegistration }],
     timeoutMs: 1000,
     logger: createJsonLogger({ sink: (line) => lines.push(line) }),
-    channel,
+    channel: link.wrap(serverChannel),
     parentCheckIntervalMs: readParentPid === undefined ? 0 : 5,
     readParentPid,
   });
@@ -82,7 +72,7 @@ function serverWithRefusingClose(readParentPid?: () => number) {
     portal,
     done,
     logs: () => lines.map(parseLine),
-    closes: () => closes,
+    closes: link.calls,
   };
 }
 

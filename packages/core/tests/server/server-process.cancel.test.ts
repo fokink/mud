@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, vi, test } from 'bun:test';
 import { nextTurn, silentLogger } from '@fokink/mud-test-support';
 
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
-import { heldHandler } from '../support/dispatcher.ts';
 import {
+  expectServerTimeout,
   publicMethod,
   requestMessage,
   results,
@@ -16,6 +16,15 @@ import {
 
 function startServer(options: Omit<HarnessOptions, 'logger'>) {
   return startRequestServer(options, 'debug');
+}
+
+function cancelMessage(code: string, attemptId = 1) {
+  return { type: 'cancel', requestId: 'req-1', attemptId, code } as const;
+}
+
+function expectSkipped(calls: number, messages: readonly unknown[]) {
+  expect(calls).toBe(0);
+  expect(results(messages)).toEqual([]);
 }
 
 describe('runServerProcess cancel', () => {
@@ -98,20 +107,15 @@ describe('runServerProcess cancel', () => {
         }),
       ],
     });
-    await harness.ready;
-
-    harness.portal.send(requestMessage());
-    harness.portal.send({
-      type: 'cancel',
-      requestId: 'req-1',
-      attemptId: 1,
-      code: 'FRAMEWORK_TIMEOUT',
-    });
-    await harness.logged('msg', 'cancelled request skipped');
-
-    expect(calls).toBe(0);
-    expect(results(harness.messages)).toEqual([]);
-    await harness.stop();
+    try {
+      await harness.ready;
+      harness.portal.send(requestMessage());
+      harness.portal.send(cancelMessage('FRAMEWORK_TIMEOUT'));
+      await harness.logged('msg', 'cancelled request skipped');
+      expectSkipped(calls, harness.messages);
+    } finally {
+      await harness.stop();
+    }
   });
 
   test.each(['logger.child', 'backend.capabilities'])(
@@ -135,23 +139,17 @@ describe('runServerProcess cancel', () => {
         logger,
         extensions: [publicMethod('echo', async () => ++calls)],
       });
-      await harness.ready;
       try {
+        await harness.ready;
         cancel = () => {
           cancel = undefined;
-          harness.portal.send({
-            type: 'cancel',
-            requestId: 'req-1',
-            attemptId: 1,
-            code: 'TRANSPORT_CLOSED',
-          });
+          harness.portal.send(cancelMessage('TRANSPORT_CLOSED'));
         };
         harness.portal.send(requestMessage());
         await nextTurn();
         expect(cancel).toBeUndefined();
-        expect(calls).toBe(0);
+        expectSkipped(calls, harness.messages);
         expect(backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
-        expect(results(harness.messages)).toEqual([]);
 
         harness.portal.send(requestMessage({ attemptId: 2 }));
         await nextTurn();
@@ -182,12 +180,7 @@ describe('runServerProcess cancel', () => {
 
     harness.portal.send(requestMessage({ method: 'slow' }));
     await entered.promise;
-    harness.portal.send({
-      type: 'cancel',
-      requestId: 'req-1',
-      attemptId: 1,
-      code: 'FRAMEWORK_TIMEOUT',
-    });
+    harness.portal.send(cancelMessage('FRAMEWORK_TIMEOUT'));
     await harness.logged('msg', 'cancel applied to a running handler');
     gate.resolve();
     await harness.transactionsSettled();
@@ -227,12 +220,7 @@ describe('runServerProcess cancel', () => {
 
     harness.portal.send(requestMessage({ method: 'slow', attemptId: 42 }));
     await entered.promise;
-    const cancel = {
-      type: 'cancel',
-      requestId: 'req-1',
-      code: 'FRAMEWORK_TIMEOUT',
-    } as const;
-    harness.portal.send({ ...cancel, attemptId: 41 });
+    harness.portal.send(cancelMessage('FRAMEWORK_TIMEOUT', 41));
     await harness.logged('msg', 'cancel ignored');
     expect(
       harness.logs().find((line) => line.msg === 'cancel ignored'),
@@ -243,7 +231,7 @@ describe('runServerProcess cancel', () => {
       extension: 'slow',
       reason: 'attempt id mismatch',
     });
-    harness.portal.send({ ...cancel, attemptId: 42 });
+    harness.portal.send(cancelMessage('FRAMEWORK_TIMEOUT', 42));
     await harness.logged('msg', 'cancel applied to a running handler');
     gate.resolve();
     await harness.transactionsSettled();
@@ -306,26 +294,11 @@ describe('runServerProcess cancel', () => {
   });
 
   test('a request timeoutMs larger than the configuration does not extend it', async () => {
-    const held = heldHandler('late');
-    const harness = startServer({
-      timeoutMs: 10,
-      extensions: [publicMethod('slow', held.handler)],
-    });
-    await harness.ready;
-
     // 5000ms on the wire, 10ms configured: the Server's own ceiling wins.
-    harness.portal.send(requestMessage({ method: 'slow', timeoutMs: 5000 }));
-    await held.entered;
-    vi.advanceTimersByTime(10);
-    await harness.received();
-
-    const [outcome] = results(harness.messages);
-    expect(outcome).toMatchObject({
-      ok: false,
-      error: { code: 'FRAMEWORK_TIMEOUT' },
-    });
-    held.release();
-    await harness.transactionsSettled();
-    await harness.stop();
+    const stats = await expectServerTimeout(
+      requestMessage({ method: 'slow', timeoutMs: 5000 }),
+      'debug',
+    );
+    expect(stats).toEqual({ committed: 0, rolledBack: 1 });
   });
 });

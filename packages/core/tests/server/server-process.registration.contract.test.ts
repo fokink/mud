@@ -19,31 +19,44 @@ function replaceEcho(registrar: ExtensionRegistrar): void {
   });
 }
 
+const conflict = /echo.*original.*replacement/;
+
+async function expectConflict(harness: ReturnType<typeof startRequestServer>) {
+  const failure = await startupFailure(harness.done);
+  expect(failure.reason).toMatch(conflict);
+  expect(messageTypes(harness.messages)).toEqual(['prepared']);
+  expect(
+    harness.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
+  ).toMatchObject([{ reason: failure.reason }]);
+}
+
 describe('runServerProcess registration', () => {
   test.each([true, false])(
     'a duplicate method names both owners and refuses startup (caught: %p)',
     async (caught) => {
+      let immediate: unknown;
+      function captureConflict(registrar: ExtensionRegistrar) {
+        try {
+          replaceEcho(registrar);
+        } catch (error) {
+          immediate = error;
+        }
+      }
       const harness = startRequestServer({
         extensions: [
           { name: 'original', register: echoRegistration },
           {
             name: 'replacement',
-            register(registrar) {
-              if (caught)
-                expect(() => replaceEcho(registrar)).toThrow(
-                  /echo.*original.*replacement/,
-                );
-              else replaceEcho(registrar);
-            },
+            register: caught ? captureConflict : replaceEcho,
           },
         ],
       });
-      const failure = await startupFailure(harness.done);
-      expect(failure.reason).toMatch(/echo.*original.*replacement/);
-      expect(messageTypes(harness.messages)).toEqual(['prepared']);
-      expect(
-        harness.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
-      ).toMatchObject([{ reason: failure.reason }]);
+      await expectConflict(harness);
+      // seal() rethrows the recorded conflict, masking failures inside the hook.
+      if (caught)
+        expect(immediate).toMatchObject({
+          message: expect.stringMatching(conflict),
+        });
     },
   );
 
@@ -74,12 +87,7 @@ describe('runServerProcess registration', () => {
           },
         ],
       });
-      const failure = await startupFailure(harness.done);
-      expect(failure.reason).toMatch(/echo.*original.*replacement/);
-      expect(messageTypes(harness.messages)).toEqual(['prepared']);
-      expect(
-        harness.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
-      ).toMatchObject([{ reason: failure.reason }]);
+      await expectConflict(harness);
     },
   );
 

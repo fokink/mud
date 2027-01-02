@@ -15,6 +15,7 @@ import {
 } from '@fokink/mud-test-support';
 
 import { parseIpcMessage } from '../../src/ipc/protocol.ts';
+import type { Extension } from '../../src/server/extension.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { flushMicrotasks, flushUntil } from '../support/ipc-messages.ts';
@@ -28,6 +29,7 @@ import {
 import {
   echoRegistration,
   isGranted,
+  messageTypes,
   numberField,
   publicMethod,
   received,
@@ -37,27 +39,33 @@ import {
   startStuckServer,
 } from '../support/server-process.ts';
 
+function observeShutdown(extension: Extension) {
+  const events: string[] = [];
+  const inner = new MemoryStorageBackend();
+  const backend: StorageBackend = {
+    capabilities: () => inner.capabilities(),
+    transaction: (fn) => inner.transaction(fn),
+    async close() {
+      events.push('backend.close');
+      await inner.close();
+    },
+  };
+  const harness = startServer({
+    backend,
+    extensions: [extension],
+    onPortalMessage: (raw) => {
+      const parsed = parseIpcMessage(raw);
+      if (parsed.ok) events.push(`message.${parsed.message.type}`);
+    },
+  });
+  return { harness, events };
+}
+
 describe('runServerProcess shutdown', () => {
   test('stops accepting, closes the backend, then sends closed', async () => {
-    const events: string[] = [];
-    const inner = new MemoryStorageBackend();
-    const backend: StorageBackend = {
-      capabilities: () => inner.capabilities(),
-      transaction: (fn) => inner.transaction(fn),
-      async close(): Promise<void> {
-        events.push('backend.close');
-        await inner.close();
-      },
-    };
-    const harness = startServer({
-      backend,
-      extensions: [{ name: 'echo', register: echoRegistration }],
-      onPortalMessage: (raw) => {
-        const parsed = parseIpcMessage(raw);
-        if (parsed.ok) {
-          events.push(`message.${parsed.message.type}`);
-        }
-      },
+    const { harness, events } = observeShutdown({
+      name: 'echo',
+      register: echoRegistration,
     });
     await harness.ready;
 
@@ -220,148 +228,118 @@ describe('runServerProcess shutdown', () => {
 
   test('waits for an in-flight request before closing', async () => {
     const gate = Promise.withResolvers<void>();
-    const events: string[] = [];
-    const harness = startServer({
-      extensions: [
-        publicMethod('slow', async () => {
-          await gate.promise;
-          return 'done';
-        }),
-      ],
-      onPortalMessage: (raw) => {
-        const parsed = parseIpcMessage(raw);
-        if (parsed.ok) {
-          events.push(`message.${parsed.message.type}`);
-        }
-      },
-    });
-    await harness.ready;
+    const { harness, events } = observeShutdown(
+      publicMethod('slow', async () => {
+        await gate.promise;
+        return 'done';
+      }),
+    );
+    try {
+      await harness.ready;
+      harness.portal.send(requestMessage({ method: 'slow' }));
+      await tick();
+      harness.portal.send({ type: 'shutdown', timeoutMs: 2000 });
+      await tick();
 
-    harness.portal.send(requestMessage({ method: 'slow' }));
-    await tick();
-    harness.portal.send({ type: 'shutdown', timeoutMs: 2000 });
-    await tick();
-
-    // Still draining: the backend must not close under a running handler.
-    expect(events).not.toContain('message.closed');
-
-    gate.resolve();
-    await harness.done;
-
-    expect(events).toEqual([
-      'message.prepared',
-      'message.ready',
-      'message.granted',
-      'message.result',
-      'message.closed',
-    ]);
+      // The backend must not close under a running handler, even if `closed` waits.
+      expect(events).not.toContain('backend.close');
+      expect(events).not.toContain('message.closed');
+      gate.resolve();
+      await harness.done;
+      expect(events).toEqual([
+        'message.prepared',
+        'message.ready',
+        'message.granted',
+        'message.result',
+        'backend.close',
+        'message.closed',
+      ]);
+    } finally {
+      gate.resolve();
+      await harness.stop();
+    }
   });
 });
+
+function closeTimeouts(h: ReturnType<typeof startServer>) {
+  return h.logs().filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
+}
 
 describe('runServerProcess shutdown deadlines', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  test('bounds the shutdown close when the backend waits on a stuck handler', async () => {
-    // A backend whose `close` awaits its queue (SQLite does) makes
-    // storage shutdown wait for the handler as well, so an unbounded close
-    // would keep `closed` from ever being sent when a handler never returns.
-    const { harness, release, isStorageClosed } = startStuckServer({
-      timeoutMs: 10,
-    });
-    await flushUntil(() => isGranted(received(harness.messages).at(-1)));
+  test.each([
+    [10, 20],
+    [5000, 80],
+  ] as const)(
+    'a stuck handler (Server limit %dms) shares one deadline of %dms with backend close',
+    async (timeoutMs, budgetMs) => {
+      // A backend that waits on its queue can still be blocked after a request
+      // times out: the callback and its rollback have not finished.
+      const { harness, release, isStorageClosed } = startStuckServer({
+        timeoutMs,
+      });
+      try {
+        await flushUntil(() => isGranted(received(harness.messages).at(-1)));
+        harness.portal.send(requestMessage({ method: 'stuck' }));
+        await flushMicrotasks();
+        const startedAt = performance.now();
+        harness.portal.send({ type: 'shutdown', timeoutMs: budgetMs });
+        if (timeoutMs < budgetMs) {
+          await advanceTimersByTime(timeoutMs);
+          expect(results(harness.messages)).toMatchObject([
+            { ok: false, error: { code: 'FRAMEWORK_TIMEOUT' } },
+          ]);
+          expect(Bun.peek.status(harness.done)).toBe('pending');
+          await advanceTimersByTime(budgetMs - timeoutMs - 1);
+        } else {
+          await advanceTimersByTime(budgetMs - 1);
+        }
+        expect(Bun.peek.status(harness.done)).toBe('pending');
+        expect(messageTypes(harness.messages)).not.toContain('closed');
+        await advanceTimersByTime(1);
+        if (timeoutMs >= budgetMs) {
+          expect(results(harness.messages)).toEqual([]);
+        }
+        await harness.done;
+        expect(performance.now() - startedAt).toBe(budgetMs);
+        expect(received(harness.messages).at(-1)).toEqual({
+          type: 'closed',
+          reason: 'shutdown',
+        });
 
-    harness.portal.send(requestMessage({ method: 'stuck' }));
-    await flushMicrotasks();
-    harness.portal.send({ type: 'shutdown', timeoutMs: 20 });
-    await advanceTimersByTime(10);
-    await advanceTimersByTime(10);
-    // The declared budget bounds the close, so `closed` must arrive while the
-    // handler is still holding the backend.
-    await harness.done;
-
-    expect(received(harness.messages).at(-1)).toEqual({
-      type: 'closed',
-      reason: 'shutdown',
-    });
-    const closeTimeouts = harness
-      .logs()
-      .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
-    expect(closeTimeouts).toHaveLength(1);
-    // A timeout settles the request, not the callback or rollback.
-    expect(closeTimeouts[0]).toMatchObject({
-      timeoutMs: 0,
-      pendingRequests: 1,
-      requestIds: ['req-1'],
-      pendingWork: 0,
-      workIds: [],
-    });
-    expect(
-      harness.logs().filter((line) => line.code === 'SHUTDOWN_DRAIN_TIMEOUT'),
-    ).toMatchObject([
-      {
-        timeoutMs: 20,
-        pendingRequests: 1,
-        requestIds: ['req-1'],
-        pendingWork: 0,
-        workIds: [],
-      },
-    ]);
-    // The code alone says the close overran; a pending creation has its own.
-    expect(closeTimeouts[0]).not.toHaveProperty('stage');
-    expect(isStorageClosed()).toBe(false);
-    release.resolve();
-    await flushMicrotasks();
-    expect(isStorageClosed()).toBe(true);
-    expect(
-      harness.logs().filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT'),
-    ).toEqual(closeTimeouts);
-    expect(
-      received(harness.messages).filter((message) => message.type === 'closed'),
-    ).toHaveLength(1);
-  });
-
-  test('shares one deadline between the drain and the backend close', async () => {
-    // The defect this covers: drain and close each got the full budget, so a
-    // Server that spent its whole declared budget draining then got a second,
-    // fresh budget for the close — exactly the overrun that made the Portal kill
-    // a Server closing correctly. Here the drain consumes the whole budget, so
-    // the close must see only the remainder.
-    const { harness, release } = startStuckServer({
-      // The request ceiling is far above the declared budget, so the drain
-      // cannot settle by the dispatcher's timeout and runs out the budget.
-      timeoutMs: 5000,
-    });
-    await flushUntil(() => isGranted(received(harness.messages).at(-1)));
-
-    harness.portal.send(requestMessage({ method: 'stuck' }));
-    await flushMicrotasks();
-    const startedAt = performance.now();
-    harness.portal.send({ type: 'shutdown', timeoutMs: 80 });
-    await advanceTimersByTime(80);
-    await harness.done;
-    const elapsedMs = performance.now() - startedAt;
-
-    // A per-step budget would spend 80ms twice (160ms). One shared deadline ends
-    // near 80ms, which is what the Portal is actually waiting for.
-    expect(elapsedMs).toBe(80);
-    const drainTimeouts = harness
-      .logs()
-      .filter((line) => line.code === 'SHUTDOWN_DRAIN_TIMEOUT');
-    expect(drainTimeouts).toHaveLength(1);
-    const closeTimeouts = harness
-      .logs()
-      .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
-    expect(closeTimeouts).toHaveLength(1);
-    // The drain consumed the entire budget. Even 1ms would be a new allowance.
-    expect(closeTimeouts[0]).toMatchObject({
-      timeoutMs: 0,
-      pendingRequests: 1,
-      requestIds: ['req-1'],
-    });
-    release.resolve();
-    await flushMicrotasks();
-  });
+        const pending = {
+          pendingRequests: 1,
+          requestIds: ['req-1'],
+          pendingWork: 0,
+          workIds: [],
+        };
+        const drain = harness
+          .logs()
+          .filter((line) => line.code === 'SHUTDOWN_DRAIN_TIMEOUT');
+        expect(drain).toMatchObject([{ timeoutMs: budgetMs, ...pending }]);
+        // Drain consumed the entire budget. Even 1ms would be a new allowance.
+        const timeouts = closeTimeouts(harness);
+        expect(timeouts).toHaveLength(1);
+        expect(timeouts[0]).toMatchObject({ timeoutMs: 0, ...pending });
+        expect(timeouts[0]).not.toHaveProperty('stage');
+        expect(isStorageClosed()).toBe(false);
+        release.resolve();
+        await flushMicrotasks();
+        expect(isStorageClosed()).toBe(true);
+        expect(closeTimeouts(harness)).toEqual(timeouts);
+        expect(
+          received(harness.messages).filter(
+            (message) => message.type === 'closed',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        release.resolve();
+        await harness.stop();
+      }
+    },
+  );
 });
 
 async function runningServer(onClose?: () => void) {
@@ -382,7 +360,26 @@ async function runningServer(onClose?: () => void) {
   await flushUntil(() => isGranted(received(h.messages).at(-1)));
   h.portal.send(requestMessage());
   await flushMicrotasks();
-  return { ...h, request, closing, closes: () => closes };
+  return {
+    ...h,
+    request,
+    closing,
+    closes: () => closes,
+    errors: () => h.logs().filter((line) => line.level === 'error'),
+    drainToClose() {
+      request.resolve();
+      return flushUntil(() => closes === 1);
+    },
+  };
+}
+
+// The monotonic deadline and Bun's integer timer queue can advance separately.
+function shutdownClock(origin = 0) {
+  const clock = spyOn(performance, 'now').mockReturnValue(origin);
+  return (now: number, timers?: { advanceBy: number }) => {
+    clock.mockReturnValue(now);
+    if (timers) vi.advanceTimersByTime(timers.advanceBy);
+  };
 }
 
 describe('runServerProcess storage close deadline', () => {
@@ -399,18 +396,15 @@ describe('runServerProcess storage close deadline', () => {
     '%s after %dms of draining starts the close but waits for no further timer',
     async (trigger, elapsed) => {
       const h = await runningServer();
-      const clock = spyOn(performance, 'now').mockReturnValue(0);
+      const setNow = shutdownClock();
       const done = trigger === 'abort' ? rejectionOf(h.done) : h.done;
       if (trigger === 'abort') h.portal.close('portal gone');
       else h.portal.send({ type: 'shutdown', timeoutMs: 20 });
 
-      clock.mockReturnValue(elapsed);
-      vi.advanceTimersByTime(20);
+      setNow(elapsed, { advanceBy: 20 });
       await flushUntil(() => h.closes() === 1);
       await flushMicrotasks();
-      expect(
-        h.logs().filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT'),
-      ).toMatchObject([
+      expect(closeTimeouts(h)).toMatchObject([
         { timeoutMs: 0, pendingRequests: 1, requestIds: ['req-1'] },
       ]);
       if (trigger === 'abort') {
@@ -434,20 +428,19 @@ describe('runServerProcess storage close deadline', () => {
 
   test('a fractional deadline at a nonzero origin leaves no timer or residual budget', async () => {
     const h = await runningServer();
-    const clock = spyOn(performance, 'now').mockReturnValue(1000);
+    const setNow = shutdownClock(1000);
     h.portal.send({ type: 'shutdown', timeoutMs: 0.3 });
     // The absolute deadline has arrived, even though subtracting the origin
     // from this reading gives slightly less than 0.3.
-    clock.mockReturnValue(1000.3);
+    setNow(1000.3);
     const timer = spyOn(globalThis, 'setTimeout');
-    h.request.resolve();
-    await flushUntil(() => h.closes() === 1);
+    await h.drainToClose();
     await flushMicrotasks();
 
     expect(timer.mock.calls).toHaveLength(0);
-    expect(
-      h.logs().filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT'),
-    ).toMatchObject([{ timeoutMs: 0, pendingRequests: 0, requestIds: [] }]);
+    expect(closeTimeouts(h)).toMatchObject([
+      { timeoutMs: 0, pendingRequests: 0, requestIds: [] },
+    ]);
     expect(received(h.messages).at(-1)?.type).toBe('closed');
     await h.done;
     h.closing.resolve();
@@ -455,65 +448,60 @@ describe('runServerProcess storage close deadline', () => {
 
   test('a close settling at the fractional deadline cannot beat a delayed timer', async () => {
     const h = await runningServer();
-    const clock = spyOn(performance, 'now').mockReturnValue(1000);
+    const setNow = shutdownClock(1000);
     h.portal.send({ type: 'shutdown', timeoutMs: 0.3 });
-    h.request.resolve();
-    await flushUntil(() => h.closes() === 1);
+    await h.drainToClose();
 
-    clock.mockReturnValue(1000.3);
+    setNow(1000.3);
     h.closing.resolve();
     await h.done;
-    expect(
-      h.logs().filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT'),
-    ).toMatchObject([{ timeoutMs: 0.3, pendingRequests: 0, requestIds: [] }]);
+    expect(closeTimeouts(h)).toMatchObject([
+      { timeoutMs: 0.3, pendingRequests: 0, requestIds: [] },
+    ]);
   });
 
   test('accepts a close that finishes within a positive sub-millisecond budget', async () => {
     const h = await runningServer();
-    const clock = spyOn(performance, 'now').mockReturnValue(0);
+    const setNow = shutdownClock();
     h.portal.send({ type: 'shutdown', timeoutMs: 0.5 });
-    h.request.resolve();
-    await flushUntil(() => h.closes() === 1);
-    clock.mockReturnValue(0.25);
+    await h.drainToClose();
+    setNow(0.25);
     h.closing.resolve();
     await h.done;
     expect(received(h.messages).at(-1)?.type).toBe('closed');
-    expect(h.logs().filter((line) => line.level === 'error')).toEqual([]);
+    expect(h.errors()).toEqual([]);
   });
 
   test.each(['succeeds', 'fails', 'hangs'] as const)(
     'an early timer keeps waiting within the 20ms deadline when close %s',
     async (outcome) => {
       const h = await runningServer();
-      const clock = spyOn(performance, 'now').mockReturnValue(0);
+      const setNow = shutdownClock();
       h.portal.send({ type: 'shutdown', timeoutMs: 20 });
       const timer = spyOn(globalThis, 'setTimeout');
-      clock.mockReturnValue(0.02);
-      h.request.resolve();
-      await flushUntil(() => h.closes() === 1);
+      setNow(0.02);
+      await h.drainToClose();
       expect(timer.mock.calls[0]?.[1]).toBe(19.98);
 
       // Bun can truncate the 19.98ms delay to 19ms. The monotonic clock,
       // not the firing of that timer, decides whether the deadline passed.
-      clock.mockReturnValue(19.25);
-      vi.advanceTimersByTime(19);
+      setNow(19.25, { advanceBy: 19 });
       await flushMicrotasks();
       expect(received(h.messages).at(-1)?.type).toBe('result');
-      expect(h.logs().filter((line) => line.level === 'error')).toEqual([]);
+      expect(h.errors()).toEqual([]);
       expect(timer.mock.calls[1]?.[1]).toBe(0.75);
 
       if (outcome === 'hangs') {
-        clock.mockReturnValue(20);
-        vi.advanceTimersByTime(1);
+        setNow(20, { advanceBy: 1 });
       } else {
-        clock.mockReturnValue(19.75);
+        setNow(19.75);
         if (outcome === 'fails') h.closing.reject(new Error('close failed'));
         else h.closing.resolve();
       }
       await flushUntil(() => received(h.messages).at(-1)?.type === 'closed');
       await h.done;
       expect(h.closes()).toBe(1);
-      const errors = h.logs().filter((line) => line.level === 'error');
+      const errors = h.errors();
       if (outcome === 'hangs') {
         expect(errors).toMatchObject([
           {
@@ -541,28 +529,25 @@ describe('runServerProcess storage close deadline', () => {
   ])(
     'a %dms shutdown minus %dms draining and %dms starting close leaves %dms to wait',
     async (timeoutMs, drainedMs, startingMs, remainingMs) => {
-      const clock = spyOn(performance, 'now').mockReturnValue(0);
+      const setNow = shutdownClock();
       const h = await runningServer(() => {
-        clock.mockReturnValue(drainedMs + startingMs);
+        setNow(drainedMs + startingMs);
       });
       h.portal.send({ type: 'shutdown', timeoutMs });
-      clock.mockReturnValue(drainedMs);
+      setNow(drainedMs);
       const timer = spyOn(globalThis, 'setTimeout');
-      h.request.resolve();
-      await flushUntil(() => h.closes() === 1);
+      await h.drainToClose();
       await flushMicrotasks();
       expect(received(h.messages).at(-1)?.type).toBe('result');
       expect(timer.mock.calls).toHaveLength(1);
       expect(timer.mock.calls[0]?.[1]).toBeCloseTo(remainingMs, 10);
 
       // The close beats its timer callback, but not the original deadline.
-      clock.mockReturnValue(timeoutMs);
+      setNow(timeoutMs);
       h.closing.resolve();
       await h.done;
       expect(received(h.messages).at(-1)?.type).toBe('closed');
-      const timeouts = h
-        .logs()
-        .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
+      const timeouts = closeTimeouts(h);
       expect(timeouts).toMatchObject([{ pendingRequests: 0, requestIds: [] }]);
       expect(numberField(timeouts[0], 'timeoutMs')).toBeCloseTo(
         remainingMs,

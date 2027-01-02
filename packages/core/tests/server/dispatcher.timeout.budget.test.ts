@@ -7,6 +7,7 @@ import {
   withFakeTimers,
 } from '@fokink/mud-test-support';
 
+import type { DispatchMeta } from '../../src/server/dispatcher-context.ts';
 import { Dispatcher } from '../../src/server/dispatcher.ts';
 import { MAX_TIMER_DELAY_MS } from '../../src/shared/validation.ts';
 import { FrameworkTimeoutError } from '../../src/shared/wire-codes.ts';
@@ -23,13 +24,22 @@ import {
   withDeadlineClock,
 } from './dispatcher.timeout.clock.ts';
 
-function registerSlowHandler(dispatcher: Dispatcher): {
-  entered: Promise<void>;
-  release: () => void;
-} {
+async function timeOutSlowRequest(
+  dispatcher: Dispatcher,
+  meta: DispatchMeta,
+  elapsedMs: number,
+): Promise<Error> {
   const held = heldHandler('late');
   dispatcher.register('slow', held.handler, { access: 'public' });
-  return held;
+  const pending = dispatcher.dispatch('slow', null, meta);
+  try {
+    await held.entered;
+    vi.advanceTimersByTime(elapsedMs);
+    return await rejectionOf(pending);
+  } finally {
+    held.release();
+    await nextTurn();
+  }
 }
 
 describe('Dispatcher.timeout', () => {
@@ -168,14 +178,7 @@ describe('Dispatcher.timeout', () => {
         timeoutMs: 10_000,
         logger: silentLogger(),
       });
-      const { entered, release } = registerSlowHandler(dispatcher);
-
-      const pending = dispatcher.dispatch('slow', null, { attemptId: 1 });
-      await entered;
-      vi.advanceTimersByTime(5);
-      const error = await rejectionOf(pending);
-      release();
-      await nextTurn();
+      const error = await timeOutSlowRequest(dispatcher, { attemptId: 1 }, 5);
 
       expect(error).toBeInstanceOf(FrameworkTimeoutError);
       if (error instanceof FrameworkTimeoutError) {
@@ -233,22 +236,15 @@ describe('Dispatcher.timeout', () => {
       const backend = new MemoryStorageBackend({
         capabilities: { maxTransactionDurationMs: 5 },
       });
-      const lines: string[] = [];
-      const { dispatcher } = quietDispatcher(
-        { backend, timeoutMs: 10_000 },
-        lines,
-      );
-      const { entered, release } = registerSlowHandler(dispatcher);
-
-      const pending = dispatcher.dispatch('slow', null, {
-        attemptId: 1,
-        requestId: 'r1',
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: 10_000,
       });
-      await entered;
-      vi.advanceTimersByTime(5);
-      await rejectionOf(pending);
-      release();
-      await nextTurn();
+      await timeOutSlowRequest(
+        dispatcher,
+        { attemptId: 1, requestId: 'r1' },
+        5,
+      );
 
       const timedOut = parseLines(lines).filter(
         (entry) => entry.msg === 'request timed out',
@@ -267,17 +263,11 @@ describe('Dispatcher.timeout', () => {
     await withFakeTimers(async () => {
       const backend = new MemoryStorageBackend();
       const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-      const { entered, release } = registerSlowHandler(dispatcher);
-
-      const pending = dispatcher.dispatch('slow', null, {
-        attemptId: 1,
-        requestId: 'given-id',
-      });
-      await entered;
-      vi.advanceTimersByTime(10);
-      const error = await rejectionOf(pending);
-      release();
-      await nextTurn();
+      const error = await timeOutSlowRequest(
+        dispatcher,
+        { attemptId: 1, requestId: 'given-id' },
+        10,
+      );
 
       expect(error).toBeInstanceOf(FrameworkTimeoutError);
       if (error instanceof FrameworkTimeoutError) {
@@ -286,77 +276,34 @@ describe('Dispatcher.timeout', () => {
     });
   });
 
-  test('meta.timeoutMs tightens the effective timeout', async () => {
-    await withFakeTimers(async () => {
-      const backend = new MemoryStorageBackend();
-      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10_000 });
-      const { entered, release } = registerSlowHandler(dispatcher);
+  test.each([
+    ['tightens the effective timeout', 10_000, undefined, 10, 10],
+    ['cannot relax the configured ceiling', 15, 10_000, 10_000, 15],
+    ['is also bounded by the backend ceiling', 10_000, 5, 500, 5],
+  ] as const)(
+    'meta.timeoutMs %s',
+    async (_name, configured, ceiling, override, expected) => {
+      await withFakeTimers(async () => {
+        const backend = new MemoryStorageBackend(
+          ceiling === undefined
+            ? undefined
+            : { capabilities: { maxTransactionDurationMs: ceiling } },
+        );
+        const { dispatcher } = quietDispatcher({
+          backend,
+          timeoutMs: configured,
+        });
+        const error = await timeOutSlowRequest(
+          dispatcher,
+          { attemptId: 1, timeoutMs: override },
+          expected,
+        );
 
-      const pending = dispatcher.dispatch('slow', null, {
-        attemptId: 1,
-        timeoutMs: 10,
+        expect(error).toBeInstanceOf(FrameworkTimeoutError);
+        if (error instanceof FrameworkTimeoutError) {
+          expect(error.timeoutMs).toBe(expected);
+        }
       });
-      await entered;
-      vi.advanceTimersByTime(10);
-      const error = await rejectionOf(pending);
-      release();
-      await nextTurn();
-
-      expect(error).toBeInstanceOf(FrameworkTimeoutError);
-      if (error instanceof FrameworkTimeoutError) {
-        expect(error.timeoutMs).toBe(10);
-      }
-    });
-  });
-
-  test('meta.timeoutMs can never relax the configured ceiling', async () => {
-    await withFakeTimers(async () => {
-      const backend = new MemoryStorageBackend({
-        capabilities: { maxTransactionDurationMs: 10_000 },
-      });
-      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 15 });
-      const { entered, release } = registerSlowHandler(dispatcher);
-
-      // The override is far above the configured ceiling; the smaller value wins.
-      const pending = dispatcher.dispatch('slow', null, {
-        attemptId: 1,
-        timeoutMs: 10_000,
-      });
-      await entered;
-      vi.advanceTimersByTime(15);
-      const error = await rejectionOf(pending);
-      release();
-      await nextTurn();
-
-      expect(error).toBeInstanceOf(FrameworkTimeoutError);
-      if (error instanceof FrameworkTimeoutError) {
-        expect(error.timeoutMs).toBe(15);
-      }
-    });
-  });
-
-  test('meta.timeoutMs is also bounded by the backend ceiling', async () => {
-    await withFakeTimers(async () => {
-      const backend = new MemoryStorageBackend({
-        capabilities: { maxTransactionDurationMs: 5 },
-      });
-      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10_000 });
-      const { entered, release } = registerSlowHandler(dispatcher);
-
-      const pending = dispatcher.dispatch('slow', null, {
-        attemptId: 1,
-        timeoutMs: 500,
-      });
-      await entered;
-      vi.advanceTimersByTime(5);
-      const error = await rejectionOf(pending);
-      release();
-      await nextTurn();
-
-      expect(error).toBeInstanceOf(FrameworkTimeoutError);
-      if (error instanceof FrameworkTimeoutError) {
-        expect(error.timeoutMs).toBe(5);
-      }
-    });
-  });
+    },
+  );
 });

@@ -159,12 +159,20 @@ describe('ServerStartup', () => {
     const test1 = harness([echoExtension()]);
     const { runtime } = await new ServerStartup(test1.deps()).run();
 
-    test1.portal.send(requestMessage());
-    await Promise.resolve();
+    try {
+      const request = requestMessage();
+      test1.portal.send(request);
+      await Promise.resolve();
+      expect(received(test1.messages)).toEqual([]);
 
-    expect(received(test1.messages)).toEqual([]);
-
-    await runtime.resources.close(1000);
+      // A handler that silently consumed the request would also send nothing.
+      const replayed: unknown[] = [];
+      test1.channel.onMessage((message) => replayed.push(message));
+      expect(replayed).toEqual([request]);
+    } finally {
+      test1.portal.close();
+      await runtime.resources.close(1000);
+    }
   });
 
   test('throws ServerStartupError, sends no ready and closes the backend when the self-check fails', async () => {

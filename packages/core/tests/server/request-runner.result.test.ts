@@ -2,11 +2,18 @@ import { describe, expect, test } from 'bun:test';
 
 import { tick } from '@fokink/mud-test-support';
 
+import type { RequestMessage } from '../../src/ipc/protocol.ts';
 import { startRunner } from '../support/request-runner.ts';
 import { requestMessage } from '../support/server-process.ts';
 
+function refuseDuringShutdown(request: RequestMessage) {
+  const harness = startRunner(1000, () => false);
+  harness.runner.accept(request);
+  return harness.sent;
+}
+
 describe('RequestRunner', () => {
-  test('accept runs the handler and answers with its result', async () => {
+  test('sends the handler result and logs completion without an extension', async () => {
     const harness = startRunner();
     harness.register('echo', (_ctx, payload) => Promise.resolve(payload), {
       access: 'public',
@@ -29,9 +36,10 @@ describe('RequestRunner', () => {
       .filter((line) => line.msg === 'request completed');
     expect(completed).toHaveLength(1);
     expect(completed[0]).toMatchObject({ requestId: 'req-1' });
+    expect(completed[0]).not.toHaveProperty('extension');
   });
 
-  test('echoes the entry session id on a success result', async () => {
+  test('echoes the entry session on success and logs it without a sessionChange', async () => {
     const harness = startRunner();
     harness.register('echo', (_ctx, payload) => Promise.resolve(payload), {
       access: 'public',
@@ -50,6 +58,15 @@ describe('RequestRunner', () => {
         result: 'hi',
       },
     ]);
+    const completed = harness
+      .logs()
+      .filter((line) => line.msg === 'request completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({
+      requestId: 'req-1',
+      sessionId: 'entry-1',
+    });
+    expect(completed[0]).not.toHaveProperty('sessionChange');
   });
 
   test('echoes the entry session id on a failure result', async () => {
@@ -204,27 +221,7 @@ describe('RequestRunner', () => {
     });
   });
 
-  test('logs the entry session without a sessionChange when nothing changed', async () => {
-    const harness = startRunner();
-    harness.register('echo', (_ctx, payload) => Promise.resolve(payload), {
-      access: 'public',
-    });
-
-    harness.runner.accept(requestMessage({ sessionId: 'entry-1' }));
-    await tick();
-
-    const completed = harness
-      .logs()
-      .filter((line) => line.msg === 'request completed');
-    expect(completed).toHaveLength(1);
-    expect(completed[0]).toMatchObject({
-      requestId: 'req-1',
-      sessionId: 'entry-1',
-    });
-    expect(completed[0]).not.toHaveProperty('sessionChange');
-  });
-
-  test('omits requestSessionId when the request entered without a session', async () => {
+  test('omits requestSessionId from both success and failure without an entry session', async () => {
     const harness = startRunner();
     harness.register('echo', (_ctx, payload) => Promise.resolve(payload), {
       access: 'public',
@@ -240,17 +237,25 @@ describe('RequestRunner', () => {
     await tick();
 
     expect(harness.sent).toHaveLength(2);
+    expect(harness.sent).toContainEqual(
+      expect.objectContaining({ type: 'result', requestId: 'req-1', ok: true }),
+    );
+    expect(harness.sent).toContainEqual(
+      expect.objectContaining({
+        type: 'result',
+        requestId: 'req-2',
+        ok: false,
+      }),
+    );
     for (const message of harness.sent) {
       expect(message).not.toHaveProperty('requestSessionId');
     }
   });
 
   test('echoes the entry session id when refusing during shutdown', () => {
-    const harness = startRunner(1000, () => false);
+    const sent = refuseDuringShutdown(requestMessage({ sessionId: 'entry-1' }));
 
-    harness.runner.accept(requestMessage({ sessionId: 'entry-1' }));
-
-    expect(harness.sent).toEqual([
+    expect(sent).toEqual([
       {
         type: 'result',
         requestId: 'req-1',
@@ -266,16 +271,14 @@ describe('RequestRunner', () => {
   });
 
   test('omits requestSessionId when refusing a request without a session', () => {
-    const harness = startRunner(1000, () => false);
+    const sent = refuseDuringShutdown(requestMessage());
 
-    harness.runner.accept(requestMessage());
-
-    expect(harness.sent).toHaveLength(1);
-    expect(harness.sent[0]).toMatchObject({
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
       ok: false,
       error: { code: 'FRAMEWORK_SHUTDOWN' },
     });
-    expect(harness.sent[0]).not.toHaveProperty('requestSessionId');
+    expect(sent[0]).not.toHaveProperty('requestSessionId');
   });
 
   test('request completed names the Extension that registered the handler', async () => {
@@ -317,22 +320,5 @@ describe('RequestRunner', () => {
       code: 'INTERNAL_ERROR',
       extension: 'banking',
     });
-  });
-
-  test('a handler no Extension registered logs no extension key', async () => {
-    const harness = startRunner();
-    harness.register('echo', (_ctx, payload) => Promise.resolve(payload), {
-      access: 'public',
-    });
-
-    harness.runner.accept(requestMessage({ payload: 'ping' }));
-    await tick();
-
-    const completed = harness
-      .logs()
-      .filter((line) => line.msg === 'request completed');
-    expect(completed).toHaveLength(1);
-    // An absent field, not `extension: undefined`.
-    expect(completed[0]).not.toHaveProperty('extension');
   });
 });

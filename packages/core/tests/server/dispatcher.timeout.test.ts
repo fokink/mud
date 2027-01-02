@@ -25,6 +25,7 @@ import {
   noOpTransaction,
   parseLines,
   quietDispatcher,
+  registerLateWrite,
 } from '../support/dispatcher.ts';
 import {
   DEADLINE_START_MS,
@@ -110,35 +111,17 @@ describe('Dispatcher.timeout', () => {
     await withFakeTimers(async () => {
       const backend = new MemoryStorageBackend();
       const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-      const entered = deferred<void>();
-      const release = deferred<void>();
-      const handlerDone = deferred<void>();
-      let lateWriteError = '';
-
-      dispatcher.register(
-        'slow',
-        async (ctx) => {
-          entered.resolve();
-          await release.promise;
-          try {
-            await ctx.storage.execute('INSERT 1');
-            lateWriteError = 'write was accepted';
-          } catch (error) {
-            lateWriteError =
-              error instanceof Error ? error.message : String(error);
-          }
-          handlerDone.resolve();
-          return 'late result';
-        },
-        { access: 'public' },
-      );
-
+      const held = registerLateWrite(dispatcher);
       const pending = dispatcher.dispatch('slow', null, { attemptId: 1 });
-      await entered.promise;
-      vi.advanceTimersByTime(10);
-      const error = await rejectionOf(pending);
-      release.resolve();
-      await handlerDone.promise;
+      let error: Error;
+      try {
+        await held.entered;
+        vi.advanceTimersByTime(10);
+        error = await rejectionOf(pending);
+      } finally {
+        held.release();
+      }
+      const lateWriteError = await held.writeResult;
       await nextTurn();
 
       expect(error).toBeInstanceOf(FrameworkTimeoutError);
@@ -421,8 +404,15 @@ describe('Dispatcher.timeout', () => {
     });
 
     test('a COMMIT failing exactly at the deadline is a timeout', async () => {
-      const { result, error, stats, lostCommits, timeouts, aborted } =
-        await dispatchAt(1_000, new Error('commit failed'));
+      const {
+        result,
+        error,
+        stats,
+        lostCommits,
+        timeouts,
+        aborted,
+        discarded,
+      } = await dispatchAt(1_000, new Error('commit failed'));
 
       // The same `>=` as a commit: a failure first seen at the deadline belongs
       // to a request that already timed out.
@@ -432,26 +422,17 @@ describe('Dispatcher.timeout', () => {
       expect(lostCommits).toBe(0);
       expect(timeouts).toBe(1);
       expect(aborted).toBe(true);
-    });
-
-    test('logs at debug the COMMIT failure a timeout replaced', async () => {
-      const replaced = await dispatchAt(1_000, new Error('commit failed'));
-      const kept = await dispatchAt(999, new Error('commit failed'));
-
-      // The timeout carries no trace of why the COMMIT failed, so the failure
-      // itself is logged; one that stays the outcome is reported with it.
-      expect(replaced.error).toBeInstanceOf(FrameworkTimeoutError);
-      expect(replaced.discarded).toHaveLength(1);
-      expect(replaced.discarded[0]).toMatchObject({
+      // The timeout carries no trace of why the COMMIT failed.
+      expect(discarded).toHaveLength(1);
+      expect(discarded[0]).toMatchObject({
         level: 'debug',
         reason: 'commit failed',
       });
-      expect(kept.discarded).toEqual([]);
     });
 
     test('a COMMIT failing one millisecond before the deadline keeps its error', async () => {
       const failure = new Error('commit failed');
-      const { result, error, timeouts, aborted } = await dispatchAt(
+      const { result, error, timeouts, aborted, discarded } = await dispatchAt(
         999,
         failure,
       );
@@ -460,6 +441,7 @@ describe('Dispatcher.timeout', () => {
       expect(error).toBe(failure);
       expect(timeouts).toBe(0);
       expect(aborted).toBe(false);
+      expect(discarded).toEqual([]);
     });
   });
 

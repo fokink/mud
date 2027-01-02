@@ -4,7 +4,6 @@ import { withDeadline, rejectionOf, tick } from '@fokink/mud-test-support';
 
 import type { IpcChannel } from '../../src/ipc/channel.ts';
 import { ServerChannelClosedError } from '../../src/server/server-process.ts';
-import { ServerStartupError } from '../../src/server/server-startup.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import {
   activate,
@@ -17,6 +16,7 @@ import {
   refusingExtension,
   startupFailure,
 } from '../support/server-process.ts';
+import { refusingClose } from './server-process.channel.support.ts';
 
 /** Delivers `ready` and only then throws, so Portal acts on a failed barrier. */
 function deliverReadyThenThrow(channel: IpcChannel): IpcChannel {
@@ -31,21 +31,13 @@ function deliverReadyThenThrow(channel: IpcChannel): IpcChannel {
   };
 }
 
-/** A link whose close always throws, as an injected channel may; counts the calls. */
-function refusingClose() {
-  let calls = 0;
-  return {
-    wrap: (channel: IpcChannel): IpcChannel => ({
-      ...channel,
-      close: (reason) => {
-        calls += 1;
-        channel.close(reason);
-        throw new Error('the portal link refused to close');
-      },
-    }),
-    calls: () => calls,
-  };
-}
+const PORTAL_STOPS = [
+  [
+    'shutdown',
+    (portal: IpcChannel) => portal.send({ type: 'shutdown', timeoutMs: 1000 }),
+  ],
+  ['disconnect', (portal: IpcChannel) => portal.close('portal gone')],
+] as const;
 
 /**
  * Stops the start one microtask after it logs its failure. `run()` writes that
@@ -112,7 +104,6 @@ describe('runServerProcess two-phase activation', () => {
     activate(h);
 
     const error = await startupFailure(h.done);
-    expect(error).toBeInstanceOf(ServerStartupError);
     expect(error.message).toContain('disk unavailable');
     // The Portal saw the Server was prepared, but never ready.
     expect(types(h)).toEqual(['prepared']);
@@ -144,7 +135,6 @@ describe('runServerProcess two-phase activation', () => {
       1000,
       'runServerProcess did not fail after the ready send threw',
     );
-    expect(error).toBeInstanceOf(ServerStartupError);
     expect(error.reason).toContain('ready could not be sent');
     expect(error.reason).toContain('wire refused ready');
     // Never active: Portal saw the barrier it was waiting for fail, so no
@@ -166,59 +156,37 @@ describe('runServerProcess two-phase activation', () => {
     expect(() => h.portal.send({ type: 'hello' })).toThrow(/closed/);
   });
 
-  test('fails the start when the ready send throws after Portal answered it with shutdown', async () => {
-    // The shutdown runs while the `ready` send is still on the stack, so it
-    // must not settle the activation that the send's failure rejects.
-    const backend = new MemoryStorageBackend();
-    const h = activationHarness({
-      createBackend: () => Promise.resolve(backend),
-      wrapChannel: deliverReadyThenThrow,
-      respond: (message, portal) => {
-        if (message.type === 'ready') {
-          portal.send({ type: 'shutdown', timeoutMs: 1000 });
-        }
-      },
-    });
+  test.each(PORTAL_STOPS)(
+    'fails the start when the ready send throws after Portal responds with %s',
+    async (response, stop) => {
+      // Portal acts inside the `ready` send, before its failure rejects activation.
+      const backend = new MemoryStorageBackend();
+      const h = activationHarness({
+        createBackend: () => Promise.resolve(backend),
+        wrapChannel: deliverReadyThenThrow,
+        respond(message, portal) {
+          if (message.type === 'ready') stop(portal);
+        },
+      });
 
-    hello(h);
-    activate(h);
+      hello(h);
+      activate(h);
 
-    const error = await withDeadline(
-      startupFailure(h.done),
-      1000,
-      'runServerProcess did not settle after the ready send threw',
-    );
-    expect(error.reason).toContain('ready could not be sent');
-    expect(types(h).slice(0, 2)).toEqual(['prepared', 'ready']);
-    expect(
-      h.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
-    ).toHaveLength(1);
-    expect(() => backend.capabilities()).toThrow('storage backend is closed');
-  });
-
-  test('fails the start when the ready send throws after Portal closed the link', async () => {
-    const backend = new MemoryStorageBackend();
-    const h = activationHarness({
-      createBackend: () => Promise.resolve(backend),
-      wrapChannel: deliverReadyThenThrow,
-      respond: (message, portal) => {
-        if (message.type === 'ready') {
-          portal.close('portal gone');
-        }
-      },
-    });
-
-    hello(h);
-    activate(h);
-
-    const error = await withDeadline(
-      startupFailure(h.done),
-      1000,
-      'runServerProcess did not settle after the ready send threw',
-    );
-    expect(error.reason).toContain('ready could not be sent');
-    expect(() => backend.capabilities()).toThrow('storage backend is closed');
-  });
+      const error = await withDeadline(
+        startupFailure(h.done),
+        1000,
+        'runServerProcess did not settle after the ready send threw',
+      );
+      expect(error.reason).toContain('ready could not be sent');
+      if (response === 'shutdown') {
+        expect(types(h).slice(0, 2)).toEqual(['prepared', 'ready']);
+        expect(
+          h.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
+        ).toHaveLength(1);
+      }
+      expect(() => backend.capabilities()).toThrow('storage backend is closed');
+    },
+  );
 
   test('fails the startup when the prepared barrier cannot be sent', async () => {
     const h = activationHarness({
@@ -240,7 +208,6 @@ describe('runServerProcess two-phase activation', () => {
       1000,
       'runServerProcess did not fail after the prepared send threw',
     );
-    expect(error).toBeInstanceOf(ServerStartupError);
     expect(error.reason).toContain('prepared could not be sent');
     // Prepare never opened storage, so there is nothing to close and
     // nothing was created.
@@ -366,46 +333,29 @@ describe('runServerProcess two-phase activation', () => {
     expect(() => hello(h)).toThrow(/closed/);
   });
 
-  test('keeps the startup failure when a shutdown lands as the start fails', async () => {
-    const failing = stopAsTheStartFails((portal) => {
-      portal.send({ type: 'shutdown', timeoutMs: 1000 });
-    });
-    hello(failing.h);
-    activate(failing.h);
+  test.each(PORTAL_STOPS)(
+    'keeps the startup failure when Portal triggers %s just after the failure log',
+    async (response, stop) => {
+      const { h, backend } = stopAsTheStartFails(stop);
+      hello(h);
+      activate(h);
 
-    const error = await withDeadline(
-      startupFailure(failing.h.done),
-      1000,
-      'runServerProcess did not settle after the start failed',
-    );
-    expect(error.reason).toContain('extension refused');
-    expect(
-      failing.h.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
-    ).toHaveLength(1);
-    // The failed start's own cleanup closes; the shutdown adds no second flow.
-    expect(types(failing.h)).toEqual(['prepared']);
-    expect(() => failing.backend.capabilities()).toThrow(
-      'storage backend is closed',
-    );
-  });
-
-  test('keeps the startup failure when the link closes as the start fails', async () => {
-    const failing = stopAsTheStartFails((portal) => {
-      portal.close('portal gone');
-    });
-    hello(failing.h);
-    activate(failing.h);
-
-    const error = await withDeadline(
-      startupFailure(failing.h.done),
-      1000,
-      'runServerProcess did not settle after the start failed',
-    );
-    expect(error.reason).toContain('extension refused');
-    expect(() => failing.backend.capabilities()).toThrow(
-      'storage backend is closed',
-    );
-  });
+      const error = await withDeadline(
+        startupFailure(h.done),
+        1000,
+        'runServerProcess did not settle after the start failed',
+      );
+      expect(error.reason).toContain('extension refused');
+      if (response === 'shutdown') {
+        expect(
+          h.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
+        ).toHaveLength(1);
+        // The failed start's cleanup closes; shutdown adds no second flow.
+        expect(types(h)).toEqual(['prepared']);
+      }
+      expect(() => backend.capabilities()).toThrow('storage backend is closed');
+    },
+  );
 
   test('does not close a link Portal closed as the start failed', async () => {
     const link = refusingClose();

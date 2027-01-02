@@ -1,3 +1,5 @@
+import { expect, vi } from 'bun:test';
+
 import {
   isRecord,
   parseFrame,
@@ -29,6 +31,7 @@ import type {
 } from '../../src/storage/types.ts';
 import { createInMemoryChannelPair } from '../fixtures/in-memory-channel.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
+import { heldHandler } from './dispatcher.ts';
 import { runServerProcessWithTestOptions } from './run-server-process.ts';
 
 export function requestMessage(
@@ -306,6 +309,39 @@ export function startRequestServer(
     },
     transactionsSettled: () => Promise.all(transactions),
   };
+}
+
+/** The caller owns the fake clock and chooses the wire budget independently. */
+export async function expectServerTimeout(
+  request: RequestMessage,
+  level?: LogLevel,
+) {
+  const backend = new MemoryStorageBackend();
+  const held = heldHandler('late');
+  const harness = startRequestServer(
+    {
+      backend,
+      timeoutMs: 10,
+      extensions: [publicMethod(request.method, held.handler)],
+    },
+    level,
+  );
+  try {
+    await harness.ready;
+    harness.portal.send(request);
+    await held.entered;
+    vi.advanceTimersByTime(10);
+    await harness.received();
+    expect(results(harness.messages)).toMatchObject([
+      { ok: false, error: { code: 'FRAMEWORK_TIMEOUT' } },
+    ]);
+  } finally {
+    // A timeout settles the request, not the handler or its transaction.
+    held.release();
+    await harness.transactionsSettled();
+    await harness.stop();
+  }
+  return backend.stats();
 }
 
 export function parseLine(line: string): Record<string, unknown> {

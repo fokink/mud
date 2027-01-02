@@ -288,25 +288,40 @@ describe('Server notice permission', () => {
     }
   });
 
+  // Either event fits on its own; the second has the longer name.
+  const singleEventBytes = Buffer.byteLength(
+    JSON.stringify([
+      {
+        targets: [{ kind: 'session', sessionId: 's' }],
+        event: 'second',
+        payload: null,
+      },
+    ]),
+  );
   test.each([
-    'maxEventsPerWork',
-    'maxEventTargetsPerWork',
-    'maxEventBytesPerWork',
+    ['maxEventsPerWork', 1, 1],
+    ['maxEventTargetsPerWork', 1, 1],
+    ['maxEventBytesPerWork', 1, 0],
+    ['maxEventBytesPerWork', singleEventBytes + 1, 1],
   ] as const)(
-    'rejects and records %s without a partial publication',
-    async (dimension) => {
-      const h = await running({ [dimension]: 1 });
+    'rejects and records %s = %d without a partial publication (buffered: %d)',
+    async (dimension, limit, buffered) => {
+      const h = await running({ [dimension]: limit });
       try {
+        let accepted = 0;
         const outcome = await h.run((ctx) => {
           ctx.emitToSession('s', 'first', null);
+          accepted += 1;
           ctx.emitToSession('s', 'second', null);
+          accepted += 1;
         });
+        expect(accepted).toBe(buffered);
         expect(outcome).toMatchObject({ ok: false, code: 'WORK_FAILED' });
         expect(types(h)).toEqual(['prepared', 'ready', 'granted']);
         expect(
           h.logs().filter((line) => line.code === 'WORK_EVENT_LIMIT'),
         ).toMatchObject([
-          { level: 'warn', dimension, limit: 1, workId: outcome.workId },
+          { level: 'warn', dimension, limit, workId: outcome.workId },
         ]);
       } finally {
         await h.stop();
