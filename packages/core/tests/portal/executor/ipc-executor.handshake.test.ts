@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { rejectionOf } from '@fokink/mud-test-support';
 
+import type { ExecutorRequest } from '../../../src/shared/executor.ts';
 import {
   expectHandshake,
   expectOnlyHello,
@@ -18,6 +19,22 @@ import {
   started,
   successMessage,
 } from '../../support/ipc-executor.ts';
+
+async function fullBufferRefusalLogs(input: ExecutorRequest) {
+  const h = harness({ timeoutMs: 5000, maxPending: 2 });
+  // Started but never ready, so nothing is delivered and the buffer fills.
+  void h.executor.start(h.receive).catch(() => undefined);
+  try {
+    await flushMicrotasks();
+    void h.executor.execute(request({ requestId: 'req-1' }));
+    void h.executor.execute(request({ requestId: 'req-2' }));
+    const refused = await h.executor.execute(input);
+    expect(failureOf(refused).code).toBe('FRAMEWORK_QUEUE_FULL');
+    return h.logs();
+  } finally {
+    await h.executor.close();
+  }
+}
 
 describe('IpcExecutor handshake', () => {
   test('sends hello, then activate once the server is prepared, and holds requests until granted', async () => {
@@ -255,55 +272,30 @@ describe('IpcExecutor handshake', () => {
   });
 
   test('refuses a request once the pending buffer is full', async () => {
-    const h = harness({ timeoutMs: 5000, maxPending: 2 });
-    // Started but never ready, so nothing is delivered and the buffer fills.
-    void h.executor.start(h.receive).catch(() => undefined);
-    await flushMicrotasks();
-
-    void h.executor.execute(request({ requestId: 'req-1' }));
-    void h.executor.execute(request({ requestId: 'req-2' }));
-    const refused = await h.executor.execute(
+    const logs = await fullBufferRefusalLogs(
       request({ requestId: 'req-3', sessionId: 's-3' }),
     );
-
-    expect(failureOf(refused).code).toBe('FRAMEWORK_QUEUE_FULL');
-    const logged = h
-      .logs()
-      .find((line) => line.code === 'FRAMEWORK_QUEUE_FULL');
+    const logged = logs.find((line) => line.code === 'FRAMEWORK_QUEUE_FULL');
     expect(logged).toMatchObject({
       level: 'warn',
       pending: 2,
       limit: 2,
       sessionId: 's-3',
     });
-    await h.executor.close();
   });
 
   test('reports a full buffer ahead of a duplicate requestId', async () => {
-    const h = harness({ timeoutMs: 5000, maxPending: 2 });
-    // Started but never ready, so nothing is delivered and the buffer fills.
-    void h.executor.start(h.receive).catch(() => undefined);
-    await flushMicrotasks();
-
-    void h.executor.execute(request({ requestId: 'req-1' }));
-    void h.executor.execute(request({ requestId: 'req-2' }));
-    // Both conditions hold at once: the buffer is full and `req-1` is already
-    // in flight. The cap is what refused this request, so the code must be the
-    // cap's, not the duplicate's (the pre-extraction order).
-    const refused = await h.executor.execute(request({ requestId: 'req-1' }));
-
-    expect(failureOf(refused).code).toBe('FRAMEWORK_QUEUE_FULL');
+    // Both conditions hold at once: capacity must take precedence over the
+    // duplicate `req-1` already in flight.
+    const logs = await fullBufferRefusalLogs(request({ requestId: 'req-1' }));
     expect(
-      h
-        .logs()
-        .some(
-          (line) =>
-            line.msg === 'request refused: pending buffer is full' &&
-            line.code === 'FRAMEWORK_QUEUE_FULL' &&
-            line.pending === 2 &&
-            line.limit === 2,
-        ),
+      logs.some(
+        (line) =>
+          line.msg === 'request refused: pending buffer is full' &&
+          line.code === 'FRAMEWORK_QUEUE_FULL' &&
+          line.pending === 2 &&
+          line.limit === 2,
+      ),
     ).toBe(true);
-    await h.executor.close();
   });
 });

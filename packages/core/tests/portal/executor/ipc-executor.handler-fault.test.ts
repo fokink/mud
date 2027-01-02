@@ -127,6 +127,10 @@ describe('IpcExecutor handler fault recovery with in-memory channels', () => {
         expect(() => servers[0]?.channel.send({ type: 'hello' })).toThrow(
           IpcChannelClosedError,
         );
+        // Give an immediate restart timer a chance to fire while the old
+        // writer's exit is still unconfirmed. A kill alone cannot release it.
+        await advanceTimersByTime(1);
+        expect(servers).toHaveLength(1);
         if (firstExit.record({ code: 1, signal: null, observed: true }))
           firstExit.finish();
 
