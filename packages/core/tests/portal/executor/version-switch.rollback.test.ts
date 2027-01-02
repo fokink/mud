@@ -282,6 +282,7 @@ describe('IpcExecutor switchTo', () => {
     const old = await started(h);
 
     const inFlight = h.executor.execute(request({ requestId: 'buffered' }));
+    expect(requestIds(old)).toEqual(['buffered']);
     const failure = rejectionOf(switchWithout(h, 'prepared'));
     await flushUntil(() => h.timeline.includes('new:recv:hello'));
     await advanceTimersByTime(40);
