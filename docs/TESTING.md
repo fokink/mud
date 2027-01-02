@@ -94,8 +94,73 @@ test('close waits until its deadline without a close event', async () => {
 
 并发用例要 `await` 或返回所有异步断言。脱离测试 Promise 的拒绝可能只记为全局 `error`。成组并发时 JUnit 的逐例断言数也可能为 `0`，要同时核对控制台输出、退出码和失败项。
 
+## 按需诊断
+
+以下命令在仓库根目录运行，只用于本地调试。这些按需入口不改变权威门禁：`bun run test`、`tsc`、oxfmt、oxlint 和 `sh scripts/ci.sh` 保持不变；`bun run test` 和 CI 默认都不开启 profile，也不生成 JUnit 报告。不要用清单或报告代替全量测试。
+
+### 按文件复跑
+
+给[清单脚本](../scripts/test-files.ts)至少一个已跟踪的 `*.test.ts` 仓库相对路径，可以带 `./`。例如只复跑两个文件，成功或失败都清理清单：
+
+```sh
+(
+  set -e
+  lists=$(bun scripts/test-files.ts \
+    packages/core/tests/shared/validation.test.ts \
+    packages/core/tests/shared/event-list.test.ts)
+  trap 'rm -rf -- "$lists"' EXIT
+  bun test --parallel --files-from "$lists/selected.lst"
+)
+```
+
+脚本每次从 `git ls-files -- '*.test.ts'` 重新划分测试。标准输出是仓库外的新私有临时目录，标准错误列出清单路径和文件数。`selected.lst` 和 `complement.lst` 各自排序、去重，互不重叠，合起来恰好覆盖所有已跟踪的 `*.test.ts`。选中全部时补集为空，不要把空清单传给 Bun。要复跑其余文件，在上面子 shell 的 `)` 前加上：
+
+```sh
+if [ -s "$lists/complement.lst" ]; then
+  bun test --parallel --files-from "$lists/complement.lst"
+fi
+```
+
+- 新增的测试先 `git add` 或移出仓库；已跟踪但缺失的文件先恢复，或确认删除后暂存删除。否则即使没选中这些文件，脚本也会报错。
+- 清单只供本次使用，不入库、不提交。新增、删除或重命名后要重新生成。已跟踪的新路径默认进入补集；要选它就传新路径，旧路径会报错。空选择、仓库外路径、非测试文件和无法按行表示的路径也会报错。
+- `*.typecheck.ts` 不进入任何清单，仍由完整的 `bun run typecheck`（tsc）检查。
+
+### 定位慢文件和采样
+
+每次采样或生成下节的 XML 前，在独立 shell 中创建私有临时目录。profile 和堆快照可能包含源码、路径和对象内容，XML 也可能包含失败现场。只在本机短时保存，不提交、不上传、不贴到公开日志、PR 或 issue。查看完用 `rm -rf -- "$out"` 删除整个目录。
+
+```sh
+umask 077
+out=$(mktemp -d) || exit 1
+```
+
+先按文件查看耗时（毫秒），再选耗时长的文件采样。下面用一个目录和其中两个文件示范：
+
+```sh
+bun test --parallel --timings "$out/timings.json" --update-timings ./packages/core/tests/shared
+jq '.files | to_entries | sort_by(.value) | reverse | .[:5]' "$out/timings.json"
+
+bun test --parallel=2 --parallel-delay=0 --cpu-prof --heap-prof \
+  --cpu-prof-dir "$out" --heap-prof-dir "$out" \
+  ./packages/core/tests/shared/validation.test.ts ./packages/core/tests/shared/event-list.test.ts
+```
+
+Bun 1.5.0 实测两个 worker 各生成一对 JSON，按文件名中的 PID 配对：`CPU.<日期>.<时间>.<PID>.0.001.cpuprofile` 有 `nodes`、`samples` 和 `timeDeltas`，`Heap.<日期>.<时间>.<PID>.0.002.heapprofile` 有 `snapshot`、`nodes` 和 `edges`。短测试的 CPU 样本可能很少，堆文件的 `samples` 也可能为空，不能据此判断内存泄漏。要定位单个长文件，改用 `--parallel=1` 并只传该路径。
+
+### 另存 JUnit 报告
+
+先按[上节](#定位慢文件和采样)创建新的私有目录。用 `--reporter-junit-suites=nested`（默认）让每个 `describe` 对应嵌套的 `<testsuite>`；若读取工具只认文件一级的套件，改为 `--reporter-junit-suites=flat`，块名会加到用例名前。
+
+```sh
+bun test --parallel --reporter=junit --reporter-outfile "$out/results.xml" \
+  --reporter-junit-suites=nested \
+  ./packages/core/tests/shared/validation.test.ts ./packages/core/tests/shared/event-list.test.ts
+```
+
+**以 `bun test` 的原始退出码为准**。即使生成了 XML 也可能失败，脚本中要在解析或清理前保存退出码并原样返回。Bun 1.5.0 实测断言失败写入 `<failure>`，文件加载时抛错则在名为 `(unhandled error)` 的 `<testcase>` 下写入 `<failure>`，两者都退出 1。仅为核对标记而试验一次重试时，第二次通过会写入 `<flakyFailure>` 并退出 0；仍失败则写入 `<failure>` 和 `<rerunFailure>` 并退出 1。不要为提高通过率开启自动重试。
+
 ## 提交前验证
 
 在仓库根目录先跑改动的文件，例如 `bun test ./examples/game-slice/tests/client-lib.test.ts --parallel`。全量用 `bun run test` 按文件并行；裸 `bun test` 默认串行执行文件。
 
-提交前运行 `sh scripts/ci.sh --skip-install`。环境准备、门禁和提交约定见[贡献指南](CONTRIBUTING.md)。
+提交前运行 `sh scripts/ci.sh --skip-install`。`sh scripts/ci.sh` 默认先按锁文件安装依赖；CI 单独安装依赖后也用 `--skip-install`。门禁依次执行 oxfmt、oxlint、tsc 和完整的 `bun run test`。环境准备、门禁和提交约定见[贡献指南](CONTRIBUTING.md)。
