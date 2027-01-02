@@ -90,11 +90,13 @@ test('keeps both the run and unclaimed cleanup failures', () => {
   const cleanupFailure = new Error(
     'cleanup failed for data dir fixture-data: permission denied; kept data dir fixture-data',
   );
+  const cleanupMessage = cleanupFailure.message;
   const combined = combineCleanupFailures(runFailure, [cleanupFailure]);
   expect(combined).toBeInstanceOf(AggregateError);
   if (!(combined instanceof AggregateError)) return;
   expect(combined.message).toContain(runFailure.message);
-  expect(combined.message).toContain(cleanupFailure.message);
+  expect(combined.message).toContain(cleanupMessage);
+  expect(cleanupFailure.message).toBe(cleanupMessage);
   expect(combined.errors).toEqual([runFailure, cleanupFailure]);
   expect(combineCleanupFailures(undefined, [cleanupFailure])).toBe(
     cleanupFailure,
