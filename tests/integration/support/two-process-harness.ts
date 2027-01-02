@@ -63,7 +63,7 @@ export interface Portal {
   readonly transport: WsTransport;
   readonly layer: ConnectionLayer;
   readonly logs: LogCapture;
-  /** How many times the executor called `spawn`, so a restart loop is visible. */
+  /** Calls to the initial spawn factory, not the candidate supplied to switchTo. */
   spawns: () => number;
 }
 
@@ -306,6 +306,19 @@ export function realProcessTestTimeout(budget: {
     budget.cleanupMs +
     REAL_PROCESS_TEST_MARGIN_MS
   );
+}
+
+/** The extension-trial login payload, without sharing a socket or Session. */
+export function createPlayerRequest(
+  id: string,
+  name: string,
+  options?: { fail: boolean },
+) {
+  return {
+    id,
+    method: 'player.create',
+    payload: { name, sessionId: `session-${name}`, ...options },
+  };
 }
 
 /** One request on an already-open socket, which survives a Server restart. */

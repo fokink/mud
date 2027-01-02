@@ -83,20 +83,28 @@ function probeRun(): Run {
   return createRun('probe-test', 'unused', portal);
 }
 
-async function unhandledDuring(task: () => Promise<void>): Promise<unknown[]> {
-  const errors = spyOn(support, 'writeError').mockReturnValue(undefined);
+async function expectProbeFailure(
+  message: string,
+  task: (run: Run, watcher: DrillClient) => Promise<void>,
+): Promise<void> {
+  const run = probeRun();
+  const watcher = drillClient('watcher', { nextEvent: eventWaitTimesOut });
+  using errors = spyOn(support, 'writeError').mockReturnValue(undefined);
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown): void => {
     unhandled.push(reason);
   };
   process.on('unhandledRejection', onUnhandled);
   try {
-    await task();
+    await task(run, watcher);
   } finally {
-    errors.mockRestore();
     process.off('unhandledRejection', onUnhandled);
   }
-  return unhandled;
+  expect(unhandled).toEqual([]);
+  expect(run.failures.join('\n')).toContain(message);
+  expect(errors.mock.calls).toEqual(
+    run.failures.map((failure) => [`FAIL ${failure}`]),
+  );
 }
 
 describe('hot-switch probes', () => {
@@ -124,7 +132,6 @@ describe('hot-switch probes', () => {
   });
 
   test('a version probe whose event wait times out before its say does leaves no unhandled rejection', async () => {
-    const run = probeRun();
     const saying = Promise.withResolvers<void>();
     const retrying = Promise.withResolvers<void>();
     let calls = 0;
@@ -139,59 +146,53 @@ describe('hot-switch probes', () => {
         return outcome;
       },
     });
-    const watcher = drillClient('watcher', { nextEvent: eventWaitTimesOut });
-    let text: string | undefined;
 
-    const unhandled = await unhandledDuring(async () => {
-      const probing = probeVersion(run, anchor, watcher, 'v1', 'version probe');
-      await saying.promise;
-      vi.advanceTimersByTime(SAY_TIMEOUT_MS);
-      await retrying.promise;
-      vi.advanceTimersByTime(SAY_TIMEOUT_MS);
-      text = await probing;
-    });
-
-    expect(unhandled).toEqual([]);
-    expect(text).toBe('');
-    expect(run.failures.join('\n')).toContain('say "hs-version-0" failed');
+    await expectProbeFailure(
+      'say "hs-version-0" failed',
+      async (run, watcher) => {
+        const probing = probeVersion(
+          run,
+          anchor,
+          watcher,
+          'v1',
+          'version probe',
+        );
+        await saying.promise;
+        vi.advanceTimersByTime(SAY_TIMEOUT_MS);
+        await retrying.promise;
+        vi.advanceTimersByTime(SAY_TIMEOUT_MS);
+        expect(await probing).toBe('');
+      },
+    );
   });
 
   test('a cross probe whose event wait times out during the switch records the miss', async () => {
-    const run = probeRun();
     const anchor = drillClient('anchor', {
       call: () => Promise.resolve({ said: true }),
     });
-    const watcher = drillClient('watcher', { nextEvent: eventWaitTimesOut });
 
-    const unhandled = await unhandledDuring(async () => {
-      const cross = startCrossSwitchProbe(run, anchor, watcher);
-      vi.advanceTimersByTime(SWITCH_MS);
-      await settleCrossProbe(run, cross, 'switch 1', 0, Infinity, 'v2');
-    });
-
-    expect(unhandled).toEqual([]);
-    expect(run.failures.join('\n')).toContain(
+    await expectProbeFailure(
       'switch 1: no room.say for the cross-switch probe',
+      async (run, watcher) => {
+        const cross = startCrossSwitchProbe(run, anchor, watcher);
+        vi.advanceTimersByTime(SWITCH_MS);
+        await settleCrossProbe(run, cross, 'switch 1', 0, Infinity, 'v2');
+      },
     );
   });
 
   test('a cross probe whose say throws during the switch records the failure', async () => {
-    const run = probeRun();
     // A broken queue makes the say itself reject instead of resolving false.
     const queue = {
       run: () => Promise.reject(new Error('say machinery failed')),
       idle: () => Promise.resolve(),
     } as unknown as support.SerialQueue;
     const anchor = drillClient('anchor', {}, queue);
-    const watcher = drillClient('watcher', { nextEvent: eventWaitTimesOut });
 
-    const unhandled = await unhandledDuring(async () => {
+    await expectProbeFailure('say machinery failed', async (run, watcher) => {
       const cross = startCrossSwitchProbe(run, anchor, watcher);
       vi.advanceTimersByTime(SWITCH_MS);
       await drainCrossProbe(cross);
     });
-
-    expect(unhandled).toEqual([]);
-    expect(run.failures.join('\n')).toContain('say machinery failed');
   });
 });

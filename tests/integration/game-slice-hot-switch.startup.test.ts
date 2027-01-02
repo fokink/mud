@@ -29,6 +29,21 @@ import {
 } from './support/game-slice-hot-switch.lifecycle.ts';
 import { realProcessTestTimeout } from './support/two-process-harness.ts';
 
+function startupSignals() {
+  const sent: number[] = [];
+  const send = (pid: number): void => {
+    sent.push(pid);
+  };
+  return {
+    sent,
+    send,
+    expectUnowned(previous: number[]) {
+      expect(withOwnedStartupPid('42', [], send)).toBe(false);
+      expect(sent).toEqual(previous);
+    },
+  };
+}
+
 describe('hot-switch drill lifecycle', () => {
   test.each([
     '',
@@ -58,11 +73,7 @@ describe('hot-switch drill lifecycle', () => {
   });
 
   test('startup gate never signals a PID outside the current test tag', () => {
-    const sent: number[] = [];
-    const accepted = withOwnedStartupPid('42', [], (pid) => {
-      sent.push(pid);
-    });
-    expect({ accepted, sent }).toEqual({ accepted: false, sent: [] });
+    startupSignals().expectUnowned([]);
   });
 
   test(
@@ -113,13 +124,10 @@ describe('hot-switch drill lifecycle', () => {
   );
 
   test('startup gate rechecks ownership before every signal', () => {
-    const sent: number[] = [];
-    const send = (pid: number): void => {
-      sent.push(pid);
-    };
-    expect(withOwnedStartupPid('42', [42], send)).toBe(true);
-    expect(withOwnedStartupPid('42', [], send)).toBe(false);
-    expect(sent).toEqual([42]);
+    const signals = startupSignals();
+    expect(withOwnedStartupPid('42', [42], signals.send)).toBe(true);
+    expect(signals.sent).toEqual([42]);
+    signals.expectUnowned([42]);
   });
 
   test.each(['complete', 'fail while stopped'] as const)(
@@ -179,6 +187,9 @@ describe('hot-switch drill lifecycle', () => {
         if (process.argv[5] === 'fail while stopped') {
           throw new Error('injected failure while Server is stopped');
         }
+        // After release the Server can recreate the directory, but not its contents.
+        const marker = nodePath.join(dataDirectory, 'original-data');
+        fs.writeFileSync(marker, '');
         const pidsBefore = [...handle.logPids];
         handle.killNow();
         await withDeadline(handle.child.exited, 5000, 'starting Portal exit');
@@ -196,9 +207,7 @@ describe('hot-switch drill lifecycle', () => {
         await fsPromises.writeFile(releaseGate, 'release');
         const completedWithinBudget = await allExited;
         await withDeadline(handle.pump, 5000, 'unannounced Server stdout');
-        const recreated = removedBeforeServerExit
-          ? fs.readdirSync(sandbox).filter(name => name.startsWith('game-slice-hot-switch-'))
-          : [];
+        const originalDataPreserved = fs.existsSync(marker);
         await cleanUp({
           run: undefined,
           portal: undefined,
@@ -209,7 +218,7 @@ describe('hot-switch drill lifecycle', () => {
           pidsBefore,
           completedWithinBudget,
           removedBeforeServerExit,
-          recreated,
+          originalDataPreserved,
           preserved: problems.some(problem => problem.includes('exits unconfirmed')),
           remaining: fs.readdirSync(sandbox).filter(name => name.startsWith('game-slice-hot-switch-')),
         }));
@@ -287,7 +296,7 @@ describe('hot-switch drill lifecycle', () => {
                 pidsBefore: [],
                 completedWithinBudget: true,
                 removedBeforeServerExit: false,
-                recreated: [],
+                originalDataPreserved: true,
                 preserved: true,
                 remaining: [],
               }

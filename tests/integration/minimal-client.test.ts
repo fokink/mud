@@ -216,23 +216,16 @@ test('minimal client rejects an empty normalized player name before login', asyn
   }
 });
 
-test('minimal login ignores a legacy row whose Session id collides with the new name', async () => {
-  await using resources = new AsyncDisposableStack();
+async function startMinimalServer(
+  resources: AsyncDisposableStack,
+  createBackend = () => openPlayersBackend(':memory:'),
+): Promise<FakeTransport> {
   const { logger } = recordingLogger();
   const startup = new ServerStartup({
     logger,
     onFailure: () => undefined,
     options: {
-      createBackend: async () => {
-        const backend = await openPlayersBackend(':memory:');
-        await backend.transaction((tx) =>
-          tx.execute(
-            'INSERT INTO players (name, session_id, logged_in_at) VALUES (?, ?, ?)',
-            ['legacy', 'player:alice:uuid', new Date().toISOString()],
-          ),
-        );
-        return backend;
-      },
+      createBackend,
       extensions: [playersExtension()],
       timeoutMs: 5000,
     },
@@ -247,6 +240,21 @@ test('minimal login ignores a legacy row whose Session id collides with the new 
   });
   await layer.start();
   resources.defer(() => layer.stop());
+  return transport;
+}
+
+test('minimal login ignores a legacy row whose Session id collides with the new name', async () => {
+  await using resources = new AsyncDisposableStack();
+  const transport = await startMinimalServer(resources, async () => {
+    const backend = await openPlayersBackend(':memory:');
+    await backend.transaction((tx) =>
+      tx.execute(
+        'INSERT INTO players (name, session_id, logged_in_at) VALUES (?, ?, ?)',
+        ['legacy', 'player:alice:uuid', new Date().toISOString()],
+      ),
+    );
+    return backend;
+  });
   transport.connect('new');
   const loginId = 'new:login';
   await transport.receive(
@@ -276,26 +284,7 @@ test('minimal login ignores a legacy row whose Session id collides with the new 
 
 test('same-name minimal login takes over the route instead of leaving a null player', async () => {
   await using resources = new AsyncDisposableStack();
-  const { logger } = recordingLogger();
-  const startup = new ServerStartup({
-    logger,
-    onFailure: () => undefined,
-    options: {
-      createBackend: () => openPlayersBackend(':memory:'),
-      extensions: [playersExtension()],
-      timeoutMs: 5000,
-    },
-  });
-  resources.defer(() => startup.resources.close(5000));
-  const { runtime } = await startup.run();
-  const transport = new FakeTransport();
-  const layer = new ConnectionLayer({
-    logger,
-    transport,
-    executor: localExecutor(runtime.dispatcher),
-  });
-  await layer.start();
-  resources.defer(() => layer.stop());
+  const transport = await startMinimalServer(resources);
   const call = async (connection: string, method: string) => {
     const id = `${connection}:${method}`;
     await transport.receive(

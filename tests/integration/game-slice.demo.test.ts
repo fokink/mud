@@ -38,17 +38,17 @@ describe('game slice demo against a real Portal', () => {
         });
         for (const run of [1, 2]) {
           await withDemo(portal.url, async (demo) => {
+            const label = `demo run ${run}`;
             const exitCode = await withDeadline(
               demo.exited,
               DEMO_EXIT_TIMEOUT_MS,
-              `demo run ${run} exit`,
+              `${label} exit`,
             );
-            expect({ run, exitCode, stderr: await demo.stderr }).toEqual({
-              run,
+            expect({ exitCode, stderr: await demo.stderr }, label).toEqual({
               exitCode: 0,
               stderr: '',
             });
-            expect(await demo.stdout).toContain(
+            expect(await demo.stdout, label).toContain(
               'demo: all assertions passed\n',
             );
           });
@@ -321,9 +321,7 @@ describe('game slice demo cleanup', () => {
             failAt === 'second-connect'
               ? `could not connect to ws://127.0.0.1:${server.port}/`
               : `refused ${failAt}`;
-          const diagnostics = await demo.stderr;
-          expect(diagnostics).toContain(`demo failed: ${primaryError}\n`);
-          expect(diagnostics).toBe(`demo failed: ${primaryError}\n`);
+          expect(await demo.stderr).toBe(`demo failed: ${primaryError}\n`);
         });
       } finally {
         await server.stop(true);

@@ -8,35 +8,42 @@ import {
   readProcessOutput,
 } from './support/game-slice-hot-switch.lifecycle.ts';
 
+function pendingRead(timeoutMs: number, signal?: AbortSignal) {
+  let cancelled = false;
+  let source: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      source = controller;
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const reading = readProcessOutput(stream, timeoutMs, { signal });
+  return {
+    reading,
+    expectReleased() {
+      expect(cancelled).toBe(true);
+      expect(stream.locked).toBe(false);
+    },
+    async [Symbol.asyncDispose]() {
+      if (!cancelled) source?.close();
+      await reading.catch(() => undefined);
+    },
+  };
+}
+
 describe('hot-switch drill lifecycle', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
   test('output pump bounds and cancels a read with no next chunk', async () => {
-    let cancelled = false;
-    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const stream = new ReadableStream<Uint8Array>({
-      start: (value) => {
-        controller = value;
-      },
-      cancel: () => {
-        cancelled = true;
-      },
-    });
-    const reading = readProcessOutput(stream, 30);
-    try {
-      const failure = rejectionOf(reading);
-      vi.advanceTimersByTime(30);
-      const error = await failure;
-      expect(error.message).toContain('process output read');
-      expect(cancelled).toBe(true);
-      expect(stream.locked).toBe(false);
-    } finally {
-      if (!cancelled) {
-        controller?.close();
-      }
-      await reading.catch(() => undefined);
-    }
+    await using pending = pendingRead(30);
+    const failure = rejectionOf(pending.reading);
+    vi.advanceTimersByTime(30);
+    const error = await failure;
+    expect(error.message).toContain('process output read');
+    pending.expectReleased();
   });
 
   test('output pump does not renew an exhausted budget for an immediately readable chunk', async () => {
@@ -60,28 +67,10 @@ describe('hot-switch drill lifecycle', () => {
 
   test('output pump cancels a pending read on abort before its read deadline', async () => {
     const output = new AbortController();
-    let cancelled = false;
-    let source: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        source = controller;
-      },
-      cancel: () => {
-        cancelled = true;
-      },
-    });
-    const reading = readProcessOutput(stream, 1000, { signal: output.signal });
-    try {
-      output.abort();
-      expect(await reading).toBe('');
-      expect(cancelled).toBe(true);
-      expect(stream.locked).toBe(false);
-    } finally {
-      if (!cancelled) {
-        source?.close();
-      }
-      await reading.catch(() => undefined);
-    }
+    await using pending = pendingRead(1000, output.signal);
+    output.abort();
+    expect(await pending.reading).toBe('');
+    pending.expectReleased();
   });
 
   test('output pump bounds cancel itself without losing the read failure', async () => {

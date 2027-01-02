@@ -34,19 +34,32 @@ test('process readiness identifies a cleanup target, not the granted Server', ()
   }
 });
 
+// Keep Bun.spawn and process.kill overrides isolated in the probe process.
+function portalProbeCommand(mode: string, scenario: string): string[] {
+  const code = `
+    const { spawnPortal, awaitPortalReady } = await import(process.argv[1]);
+    const mode = process.argv[2];
+    let source;
+    const stdout = new ReadableStream({ start(controller) { source = controller; } });
+    ${scenario}
+  `;
+  return [
+    process.execPath,
+    '-e',
+    code,
+    join(import.meta.dir, '../../hot-switch/portal.ts'),
+    mode,
+  ];
+}
+
 test.each(['clean', 'signal', 'late pid'])(
   'Portal stop drains final logs and releases its timer (%s)',
   async (mode) => {
     const child = Bun.spawn({
-      cmd: [
-        process.execPath,
-        '-e',
+      cmd: portalProbeCommand(
+        mode,
         `
-        const { spawnPortal, awaitPortalReady } = await import(process.argv[1]);
-        const mode = process.argv[2];
         const signal = mode === 'signal';
-        let source;
-        const stdout = new ReadableStream({ start(controller) { source = controller; } });
         const line = (msg, pid) => JSON.stringify({ msg, pid });
         const write = text => source.enqueue(new TextEncoder().encode(text));
         const killed = [];
@@ -81,9 +94,7 @@ test.each(['clean', 'signal', 'late pid'])(
         const result = await portal.stop();
         console.log(JSON.stringify({ initialPid: portal.initialPid, result, killed }));
       `,
-        join(import.meta.dir, '../../hot-switch/portal.ts'),
-        mode,
-      ],
+      ),
       stdout: 'pipe',
       stderr: 'pipe',
       timeout: 1500,
@@ -112,37 +123,28 @@ test.each(['clean', 'signal', 'late pid'])(
 test.each(['read error', 'pending read'] as const)(
   'Portal exit with a %s is not an inherited stdout EOF',
   async (outcome) => {
-    const code = `
-      const { spawnPortal } = await import(process.argv[1]);
-      let source;
-      const stdout = new ReadableStream({
-        start(controller) { source = controller; },
-      });
-      const original = Bun.spawn;
-      Bun.spawn = () => ({ stdout, exited: Promise.resolve(0) });
-      try {
-        const handle = spawnPortal('unused');
-        void handle.ready.catch(() => undefined);
-        if (process.argv[2] === 'read error') {
-          source.error(new Error('injected output read failure'));
-          await handle.pump;
-        }
-        const exited = await handle.waitExited(20);
-        if (process.argv[2] === 'pending read') source.close();
-        const after = await handle.waitExited(100);
-        console.log(JSON.stringify({ exited, after }));
-      } finally {
-        Bun.spawn = original;
-      }
-    `;
     const child = Bun.spawn({
-      cmd: [
-        process.execPath,
-        '-e',
-        code,
-        join(import.meta.dir, '../../hot-switch/portal.ts'),
+      cmd: portalProbeCommand(
         outcome,
-      ],
+        `
+        const original = Bun.spawn;
+        Bun.spawn = () => ({ stdout, exited: Promise.resolve(0) });
+        try {
+          const handle = spawnPortal('unused');
+          void handle.ready.catch(() => undefined);
+          if (mode === 'read error') {
+            source.error(new Error('injected output read failure'));
+            await handle.pump;
+          }
+          const exited = await handle.waitExited(20);
+          if (mode === 'pending read') source.close();
+          const after = await handle.waitExited(100);
+          console.log(JSON.stringify({ exited, after }));
+        } finally {
+          Bun.spawn = original;
+        }
+      `,
+      ),
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',

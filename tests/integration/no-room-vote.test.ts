@@ -240,19 +240,17 @@ describe('vote Portal cleanup', () => {
   });
 
   test.each([
-    ["process.kill(process.pid, 'SIGTERM')", 143, undefined],
-    [
-      "process.kill(process.pid, 'SIGTERM')",
-      143,
-      { expectedSignal: 'SIGKILL' },
-    ],
-    ["process.kill(process.pid, 'SIGKILL')", 137, undefined],
-    ['process.exit(0)', 0, { expectedSignal: 'SIGKILL' }],
-    ['process.exit(1)', 1, undefined],
-    ['process.exit(137)', 137, { expectedSignal: 'SIGKILL' }],
+    ["process.kill(process.pid, 'SIGTERM')", 143, 'none'],
+    ["process.kill(process.pid, 'SIGTERM')", 143, 'SIGKILL'],
+    ["process.kill(process.pid, 'SIGKILL')", 137, 'none'],
+    ['process.exit(0)', 0, 'SIGKILL'],
+    ['process.exit(1)', 1, 'none'],
+    ['process.exit(137)', 137, 'SIGKILL'],
   ] as const)(
-    '%s before stop keeps the database and both failures',
-    async (exit, code, options) => {
+    '%s before stop (code %i, expected signal: %s) keeps the database and both failures',
+    async (exit, code, expectedSignal) => {
+      const options =
+        expectedSignal === 'none' ? undefined : { expectedSignal };
       const database = tempDatabase();
       try {
         const portal = await startVotePortal(database, {

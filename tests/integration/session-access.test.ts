@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
 
 import { openClient } from '@fokink/mud-test-support';
 
@@ -12,15 +13,17 @@ import {
 } from './support/extension-trial.ts';
 import {
   callOnSocket,
+  createPlayerRequest,
   stopQuietly,
   urlOf,
 } from './support/two-process-harness.ts';
 
-/**
- * Rows written by `player.probe`. The table itself only exists once the handler
- * has run, so zero also covers "the access gate refused before the handler".
- */
-async function probeExecutions(databasePath: string): Promise<number> {
+/** Committed schema and rows cannot tell us whether a transaction began and rolled back. */
+async function probeTableSize(
+  databasePath: string,
+): Promise<number | 'absent'> {
+  // SqliteBackend.open would otherwise create a fresh file for a missing database.
+  expect(existsSync(databasePath)).toBe(true);
   const reader = SqliteBackend.open({ filename: databasePath });
   try {
     const [table] = await reader.transaction((tx) =>
@@ -30,13 +33,11 @@ async function probeExecutions(databasePath: string): Promise<number> {
         ),
       ),
     );
-    if (table === undefined || table.total === 0) {
-      return 0;
-    }
+    if (table.total === 0) return 'absent';
     const [rows] = await reader.transaction((tx) =>
       tx.query<{ total: number }>(read('SELECT COUNT(*) AS total FROM probes')),
     );
-    return rows?.total ?? 0;
+    return rows.total;
   } finally {
     await reader.close();
   }
@@ -90,9 +91,8 @@ describe('session access over a real WebSocket and IPC', () => {
 
         await stopQuietly(portal);
 
-        // `player.probe` writes when it runs. No table means the gate refused
-        // both requests before their transactions and handlers existed.
-        expect(await probeExecutions(portal.databasePath)).toBe(0);
+        // The refusal must leave neither a committed probe row nor an empty table.
+        expect(await probeTableSize(portal.databasePath)).toBe('absent');
       }),
     extensionTrialTimeout(3),
   );
@@ -107,11 +107,7 @@ describe('session access over a real WebSocket and IPC', () => {
         try {
           const created = await callOnSocket(
             socket,
-            {
-              id: 'login',
-              method: 'player.create',
-              payload: { name: 'alice', sessionId: 'session-alice' },
-            },
+            createPlayerRequest('login', 'alice'),
             REQUEST_TIMEOUT_MS,
           );
           expect(created).toEqual({
@@ -154,7 +150,7 @@ describe('session access over a real WebSocket and IPC', () => {
         }
 
         await stopQuietly(portal);
-        expect(await probeExecutions(portal.databasePath)).toBe(1);
+        expect(await probeTableSize(portal.databasePath)).toBe(1);
       }),
     extensionTrialTimeout(4),
   );
@@ -169,15 +165,7 @@ describe('session access over a real WebSocket and IPC', () => {
         try {
           const created = await callOnSocket(
             socket,
-            {
-              id: 'login-fail',
-              method: 'player.create',
-              payload: {
-                name: 'bob',
-                sessionId: 'session-bob',
-                fail: true,
-              },
-            },
+            createPlayerRequest('login-fail', 'bob', { fail: true }),
             REQUEST_TIMEOUT_MS,
           );
           expect(created).toMatchObject({
@@ -223,11 +211,7 @@ describe('session access over a real WebSocket and IPC', () => {
         try {
           const created = await callOnSocket(
             socket,
-            {
-              id: 'login',
-              method: 'player.create',
-              payload: { name: 'carol', sessionId: 'session-carol' },
-            },
+            createPlayerRequest('login', 'carol'),
             REQUEST_TIMEOUT_MS,
           );
           expect(created).toMatchObject({ id: 'login', ok: true });
@@ -290,11 +274,7 @@ describe('session access over a real WebSocket and IPC', () => {
         try {
           const created = await callOnSocket(
             socket,
-            {
-              id: 'login',
-              method: 'player.create',
-              payload: { name: 'dave', sessionId: 'session-dave' },
-            },
+            createPlayerRequest('login', 'dave'),
             REQUEST_TIMEOUT_MS,
           );
           expect(created).toMatchObject({ id: 'login', ok: true });
@@ -317,9 +297,7 @@ describe('session access over a real WebSocket and IPC', () => {
         }
 
         await stopQuietly(portal);
-        // The handler writes a probe when it runs. The policy runs before the
-        // transaction, so a FORBIDDEN answer leaves no row and no table.
-        expect(await probeExecutions(portal.databasePath)).toBe(0);
+        expect(await probeTableSize(portal.databasePath)).toBe('absent');
       }),
     extensionTrialTimeout(3),
   );

@@ -1,5 +1,4 @@
 import { describe, expect, test, vi } from 'bun:test';
-import { readFileSync } from 'node:fs';
 
 import {
   isProcessAlive,
@@ -13,10 +12,6 @@ import { isServerSwitchError } from '../../packages/core/src/index.ts';
 import { waitForProcessExits } from './support/process-exit.ts';
 import {
   call,
-  callOnSocket,
-  holdHandshake,
-  observeNextRequest,
-  probeExecutions,
   pidsInLogs,
   realProcessTestTimeout,
   serverPids,
@@ -46,7 +41,9 @@ import {
   WAIT_MS,
   gone,
   portalFor,
+  startSwitchWithQueuedProbe,
   switchFailureOf,
+  waitForActivation,
 } from './version-switch.failure.helpers.ts';
 
 describe('version switch failure paths with real processes', () => {
@@ -67,64 +64,21 @@ describe('version switch failure paths with real processes', () => {
         });
         const oldPid = lastPid(portal.logs, 'server ready');
 
-        const replacement = holdHandshake(
-          spawnFor(database.path, 'required-extension-fail', {
+        const probe = await startSwitchWithQueuedProbe(portal, socket, {
+          oldPid,
+          spawn: spawnFor(database.path, 'required-extension-fail', {
             stderrTailLines: 5,
           }),
-        );
-        const switching = portal.executor.switchTo({
-          spawn: replacement.spawn,
+          helloTimeoutMs: WAIT_MS,
+          observeTimeoutMs: WAIT_MS,
+          openTimeoutMs: OPEN_TIMEOUT_MS,
+          requestTimeoutMs: REQUEST_TIMEOUT_MS,
         });
-        void switching.catch(() => undefined);
-        const releaseHello = await withDeadline(
-          replacement.release,
-          WAIT_MS,
-          'replacement hello to be held',
-        );
-        const observed = observeNextRequest(portal.executor, 'during');
-        const during = callOnSocket(
-          socket,
-          { id: 'during', method: 'execution.probe', payload: 'during' },
-          REQUEST_TIMEOUT_MS,
-        );
-        void during.catch(() => undefined);
-        const duringRequest = await withDeadline(
-          observed,
-          WAIT_MS,
-          'during request to reach the executor',
-        );
-        const witness = await openClient(urlOf(portal), {
-          timeoutMs: OPEN_TIMEOUT_MS,
-        });
-        try {
-          expect(
-            await callOnSocket(
-              witness,
-              { id: 'capacity', method: 'echo' },
-              REQUEST_TIMEOUT_MS,
-            ),
-          ).toMatchObject({
-            id: 'capacity',
-            ok: false,
-            error: { code: 'FRAMEWORK_QUEUE_FULL' },
-          });
-        } finally {
-          witness.close();
-        }
-        expect(
-          lineOf(portal.logs, 'request refused: pending buffer is full'),
-        ).toMatchObject({ clientRequestId: 'capacity', pending: 1, limit: 1 });
-        expect(portal.executor.health()).toEqual({
-          state: 'recovering',
-          ready: false,
-        });
-        expect(isProcessAlive(oldPid)).toBe(true);
-        expect(probeExecutions(database.path)).toEqual([]);
 
         // Only now may the replacement prepare, retire the old Server and
         // activate the real extension failure that triggers a fresh rollback.
-        releaseHello();
-        const error = await switchFailureOf(switching);
+        probe.releaseHello();
+        const error = await switchFailureOf(probe.switching);
         const details = error.details;
         expect(details.stage).toBe('activating');
         expect(details.previousServing).toBe(false);
@@ -168,18 +122,7 @@ describe('version switch failure paths with real processes', () => {
         );
         expect(portal.executor.health().state).toBe('ready');
 
-        const expectedExecution = {
-          pid: rollbackPid,
-          requestId: duringRequest.requestId,
-          clientRequestId: 'during',
-          payload: 'during',
-        };
-        expect(await during).toEqual({
-          id: 'during',
-          ok: true,
-          result: expectedExecution,
-        });
-        expect(probeExecutions(database.path)).toEqual([expectedExecution]);
+        await probe.expectExecutedOnceBy(rollbackPid);
         const after = await echoOnSocket(socket, 'after', REQUEST_TIMEOUT_MS);
         expect(after).toEqual({ id: 'after', ok: true, result: 'after' });
         expect(
@@ -250,12 +193,7 @@ describe('version switch failure paths with real processes', () => {
         const oldPid = lastPid(portal.logs, 'server ready');
 
         // Arm the filesystem watchdog on the real clock before the switch.
-        const activated = waitForFile(
-          evidencePath,
-          WAIT_MS,
-          'the stub to receive activate',
-          (contents) => contents.includes('activated'),
-        );
+        const activated = waitForActivation(evidencePath);
         let switching: Promise<void>;
         vi.useFakeTimers();
         try {
@@ -266,7 +204,7 @@ describe('version switch failure paths with real processes', () => {
             ),
           });
           void switching.catch(() => undefined);
-          await activated;
+          evidencePids.push(await activated);
           vi.advanceTimersByTime(readyMs - 1);
           await nextTurn();
           expect(Bun.peek.status(switching)).toBe('pending');
@@ -298,7 +236,7 @@ describe('version switch failure paths with real processes', () => {
         expect(error.message).toContain('stub: prepared but never activating');
 
         const stagedPid = lastPid(portal.logs, READY_TIMEOUT_WARN);
-        evidencePids.push(stagedPid);
+        expect(evidencePids).toEqual([stagedPid]);
         // The abandoned process must be killed, not merely abandoned: the
         // rollback may only start once its exit is confirmed.
         await gone(stagedPid);
@@ -381,19 +319,7 @@ describe('version switch failure paths with real processes', () => {
         // The evidence file is written by the stub when `activate` arrives, so
         // waiting for it proves the switch is past the old process's
         // retirement and parked on `ready`.
-        await waitForFile(
-          evidencePath,
-          WAIT_MS,
-          'the stub to receive activate',
-          (contents) => contents.includes('activated'),
-        );
-        const activated = /activated (\d+)/.exec(
-          readFileSync(evidencePath, 'utf8'),
-        )?.[1];
-        if (activated === undefined) {
-          throw new Error('the stub activation evidence carried no pid');
-        }
-        const stubPid = Number(activated);
+        const stubPid = await waitForActivation(evidencePath);
         evidencePids.push(stubPid);
 
         await withDeadline(portal.layer.stop(), STOP_TIMEOUT_MS, 'layer stop');

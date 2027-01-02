@@ -228,19 +228,25 @@ test('retries a 404 or stale npm inventory but requires the precise version', as
   expect(absent.waits).toEqual([2000, 4000, 8000, 16000]);
 });
 
+async function expectInventoryRejection(value: unknown, message?: RegExp) {
+  const npm = fixture(value);
+  const result = publishedVersions(npm.get, target, npm.sleep);
+  if (message) await rejects(result, message);
+  else await rejects(result);
+  expect(npm.requests).toEqual([registry]);
+  expect(npm.waits).toEqual([]);
+}
+
 test('rejects an npm placeholder target immediately rather than waiting for visibility', async () => {
   const placeholder = {
     ...manifest,
     stub: true,
     description: 'Temporary package placeholder for staged publishing',
   };
-  const npm = fixture({
-    name: target.name,
-    versions: { '0.2.0': placeholder },
-  });
-  await rejects(publishedVersions(npm.get, target, npm.sleep), /placeholder/);
-  expect(npm.requests).toEqual([registry]);
-  expect(npm.waits).toEqual([]);
+  await expectInventoryRejection(
+    { name: target.name, versions: { '0.2.0': placeholder } },
+    /placeholder/,
+  );
 });
 
 test('inconsistent staging metadata or identity cannot hide a historical version', async () => {
@@ -258,16 +264,13 @@ test('inconsistent staging metadata or identity cannot hide a historical version
     { description: 'ordinary release' },
     { description: null },
   ]) {
-    const npm = fixture({
+    await expectInventoryRejection({
       name: target.name,
       versions: {
         ...packument.versions,
         [staged.version]: { ...staged, ...override },
       },
     });
-    await rejects(publishedVersions(npm.get, target, npm.sleep));
-    expect(npm.requests).toEqual([registry]);
-    expect(npm.waits).toEqual([]);
   }
 });
 
@@ -287,10 +290,7 @@ test('malformed npm inventory or wrong exact manifest is not treated as eventual
       { ...manifest, version: '0.1.0' },
     ].map((item) => ({ name: target.name, versions: { '0.2.0': item } })),
   ]) {
-    const npm = fixture(value);
-    await rejects(publishedVersions(npm.get, target, npm.sleep));
-    expect(npm.waits).toEqual([]);
-    expect(npm.requests).toEqual([registry]);
+    await expectInventoryRejection(value);
   }
 });
 

@@ -10,11 +10,7 @@ import {
 } from '@fokink/mud-test-support';
 
 import {
-  callOnSocket,
   createPortal,
-  holdHandshake,
-  observeNextRequest,
-  probeExecutions,
   realProcessTestTimeout,
   spawnFor,
   stopQuietly,
@@ -27,6 +23,7 @@ import {
   lineOf,
   pidsOf,
 } from './support/version-switch.ts';
+import { startSwitchWithQueuedProbe } from './version-switch.failure.helpers.ts';
 
 /**
  * `IpcExecutor.switchTo` against real processes, a real WebSocket and a real
@@ -102,78 +99,18 @@ describe('version switch with real processes', () => {
         expect(before).toEqual({ id: 'before', ok: true, result: 'before' });
         const oldPid = lastPid(portal.logs, 'server ready');
 
-        const replacement = holdHandshake(spawnFor(database.path));
-        const switching = portal.executor.switchTo({
-          spawn: replacement.spawn,
+        const probe = await startSwitchWithQueuedProbe(portal, socket, {
+          oldPid,
+          spawn: spawnFor(database.path),
+          helloTimeoutMs: START_TIMEOUT_MS,
+          observeTimeoutMs: REQUEST_TIMEOUT_MS,
+          openTimeoutMs: OPEN_TIMEOUT_MS,
+          requestTimeoutMs: REQUEST_TIMEOUT_MS,
         });
-        void switching.catch(() => undefined);
-        const releaseHello = await withDeadline(
-          replacement.release,
-          START_TIMEOUT_MS,
-          'replacement hello to be held',
-        );
-        const observed = observeNextRequest(portal.executor, 'during');
-        const during = callOnSocket(
-          socket,
-          {
-            id: 'during',
-            method: 'execution.probe',
-            payload: 'during',
-          },
-          REQUEST_TIMEOUT_MS,
-        );
-        void during.catch(() => undefined);
-        const duringRequest = await withDeadline(
-          observed,
-          REQUEST_TIMEOUT_MS,
-          'during request to reach the executor',
-        );
-
-        // A second real connection must see the slot occupied by `during`.
-        // This is a buffer witness, not a pending Promise or a socket-send time.
-        const witness = await openClient(urlOf(portal), {
-          timeoutMs: OPEN_TIMEOUT_MS,
-        });
-        try {
-          expect(
-            await callOnSocket(
-              witness,
-              { id: 'capacity', method: 'echo' },
-              REQUEST_TIMEOUT_MS,
-            ),
-          ).toMatchObject({
-            id: 'capacity',
-            ok: false,
-            error: { code: 'FRAMEWORK_QUEUE_FULL' },
-          });
-        } finally {
-          witness.close();
-        }
-        expect(
-          lineOf(portal.logs, 'request refused: pending buffer is full'),
-        ).toMatchObject({ clientRequestId: 'capacity', pending: 1, limit: 1 });
-        expect(portal.executor.health()).toEqual({
-          state: 'recovering',
-          ready: false,
-        });
-        expect(isProcessAlive(oldPid)).toBe(true);
-        expect(probeExecutions(database.path)).toEqual([]);
-
-        releaseHello();
-        await withDeadline(switching, SWITCH_TIMEOUT_MS, 'switchTo');
+        probe.releaseHello();
+        await withDeadline(probe.switching, SWITCH_TIMEOUT_MS, 'switchTo');
         const newPid = lastPid(portal.logs, 'replacement server ready');
-        const expectedExecution = {
-          pid: newPid,
-          requestId: duringRequest.requestId,
-          clientRequestId: 'during',
-          payload: 'during',
-        };
-        expect(await during).toEqual({
-          id: 'during',
-          ok: true,
-          result: expectedExecution,
-        });
-        expect(probeExecutions(database.path)).toEqual([expectedExecution]);
+        await probe.expectExecutedOnceBy(newPid);
 
         const after = await echoOnSocket(socket, 'after', REQUEST_TIMEOUT_MS);
         expect(after).toEqual({ id: 'after', ok: true, result: 'after' });

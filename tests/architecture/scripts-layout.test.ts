@@ -84,13 +84,21 @@ test('resolves all script references', () => {
   expect(missing).toEqual([]);
 });
 
+function expectTitleResult(
+  result: Bun.ReadableSyncSubprocess,
+  label: string,
+  stderr: string,
+) {
+  expect(result.exitCode, label).toBe(stderr === '' ? 0 : 1);
+  expect(result.stdout.toString(), label).toBe('');
+  expect(result.stderr.toString(), label).toBe(stderr);
+}
+
 test('checks the first title argument with Bun and preserves shell diagnostics', () => {
   const file = join(root, script);
   const check = (args: string[], stderr = '') => {
     const result = Bun.spawnSync([process.execPath, file, ...args]);
-    expect(result.exitCode, JSON.stringify(args)).toBe(stderr === '' ? 0 : 1);
-    expect(result.stdout.toString()).toBe('');
-    expect(result.stderr.toString()).toBe(stderr);
+    expectTitleResult(result, JSON.stringify(args), stderr);
   };
   check(['feat(test): 标题检查', 'ignored\n']);
   check(['fix!: 中文']);
@@ -179,12 +187,7 @@ test('runs the isolated base title script and fails if it is missing', () => {
       ['无效标题', formatError],
       ['feat: 标\n题', controlError],
     ]) {
-      const result = check(title);
-      expect(result.exitCode, JSON.stringify(title)).toBe(
-        stderr === '' ? 0 : 1,
-      );
-      expect(result.stdout.toString()).toBe('');
-      expect(result.stderr.toString()).toBe(stderr);
+      expectTitleResult(check(title), JSON.stringify(title), stderr);
     }
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -217,10 +220,11 @@ test('commit-msg checks only the first line and preserves Git-generated subjects
         cmd: ['sh', '.githooks/commit-msg', message],
         cwd: root,
       });
-      const invalid = subject === '无效标题';
-      expect(result.exitCode, subject).toBe(invalid ? 1 : 0);
-      expect(result.stdout.toString()).toBe('');
-      expect(result.stderr.toString()).toBe(invalid ? formatError : '');
+      expectTitleResult(
+        result,
+        subject,
+        subject === '无效标题' ? formatError : '',
+      );
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
