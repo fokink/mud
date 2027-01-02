@@ -334,7 +334,7 @@ describe('WsTransport sends', () => {
       9,
     ],
   ] as const)(
-    'closes a connection once when the send queue exceeds its byte limit (%s)',
+    'warns once and rejects later sends when the send queue exceeds its byte limit (%s)',
     async (_, options, maxQueuedBytes, queuedFrames) => {
       const { logger, entries } = captureLogger();
       // Each blocked frame costs 900,000 bytes. The frame limit stays out of
@@ -352,7 +352,7 @@ describe('WsTransport sends', () => {
         ];
         await waitForOverflow(flood);
         const overflowed = flood.filter(isOverflow);
-        // All queued sends share the error; only the close must be unique.
+        // One overflow can reject multiple sends but must log only one warning.
         expect(overflowed.length).toBeGreaterThanOrEqual(1);
         expect(overflowed[0]?.error()?.message).toMatch(
           /overflow \(maxQueuedBytes\)/,

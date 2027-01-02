@@ -9,6 +9,7 @@ import type { FakeSocket, Recorded } from './support/ws-transport.ts';
 import {
   captureLogger,
   captureProcessFailures,
+  CLIENT_OPEN_TIMEOUT_MS,
   closeRecorder,
   fakeConnection,
   first,
@@ -54,7 +55,9 @@ async function withFailingHandler(
       throw new Error('expected the transport to bind a port');
     const url = `ws://127.0.0.1:${port}/`;
     // A throwing onConnect can close the socket before the client observes open.
-    client = override.onConnect ? new WebSocket(url) : await openClient(url);
+    client = override.onConnect
+      ? new WebSocket(url)
+      : await openClient(url, { timeoutMs: CLIENT_OPEN_TIMEOUT_MS });
     let closeCode: number | undefined;
     client.addEventListener('close', (event) => {
       closeCode = event.code;

@@ -418,13 +418,16 @@ export async function startTransport(
   };
 }
 
+// Leave time for safeStop before Bun's 5s test deadline if the socket never opens.
+export const CLIENT_OPEN_TIMEOUT_MS = 2000;
+
 export async function withConnectedClient<T>(
   options: WsTransportOptions,
   run: (client: WebSocket, recorded: Recorded) => Promise<T>,
 ): Promise<T> {
   const { transport, recorded, url } = await startTransport(options);
   try {
-    const client = await openClient(url);
+    const client = await openClient(url, { timeoutMs: CLIENT_OPEN_TIMEOUT_MS });
     try {
       await until(() => recorded.connected.length === 1, 'onConnect');
       return await run(client, recorded);
