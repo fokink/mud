@@ -3,23 +3,18 @@ import { describe, expect, test } from 'bun:test';
 import { aggregateResults } from '../../../game/load/report.ts';
 import {
   EVENT_WINDOW_MS,
-  Histogram,
   parseLoadResultJson,
 } from '../../../game/load/support.ts';
-
-function emptyResultHistogram(): unknown {
-  return new Histogram().toJson();
-}
+import { histogramJson } from './histogram.helpers.ts';
 
 interface LoadResultFixture extends Record<string, unknown> {
   readonly events: Record<string, unknown>;
 }
 
 function loadResultFixture(senders: 0 | 1 = 1): LoadResultFixture {
-  const histogram = emptyResultHistogram();
+  const histogram = histogramJson([]);
   const command = (): unknown => ({ count: 0, errors: 0, histogram });
-  const who = new Histogram();
-  if (senders > 0) who.record(1000);
+  const who = histogramJson(senders > 0 ? [1000] : []);
   return {
     version: 1,
     generator: 0,
@@ -31,7 +26,7 @@ function loadResultFixture(senders: 0 | 1 = 1): LoadResultFixture {
     measuredUntilMs: 20,
     commands: {
       look: command(),
-      who: { count: who.count, errors: 0, histogram: who.toJson() },
+      who: { count: who.count, errors: 0, histogram: who },
       move: command(),
       say: command(),
     },
@@ -63,6 +58,8 @@ function loadResultFixture(senders: 0 | 1 = 1): LoadResultFixture {
 }
 
 describe('load result parsing', () => {
+  const defaultResult = parseLoadResultJson(loadResultFixture());
+
   test('a result without senders is rejected', () => {
     const result = loadResultFixture();
     delete result.senders;
@@ -77,8 +74,7 @@ describe('load result parsing', () => {
   });
 
   test('an explicit sender count is preserved', () => {
-    const result = { ...loadResultFixture(), senders: 1 };
-    expect(parseLoadResultJson(result).senders).toBe(1);
+    expect(defaultResult.senders).toBe(1);
   });
 
   test('a sender count above clients is rejected', () => {
@@ -95,10 +91,11 @@ describe('load result parsing', () => {
     expect(() => parseLoadResultJson(result)).toThrow('events.windows');
   });
 
-  test('an explicit empty window array is accepted', () => {
-    const parsed = parseLoadResultJson(loadResultFixture());
-
-    expect(parsed.events.windows).toEqual([]);
+  test('a positive-duration result preserves an explicit empty window array', () => {
+    expect(defaultResult.measuredUntilMs - defaultResult.measuredFromMs).toBe(
+      10,
+    );
+    expect(defaultResult.events.windows).toEqual([]);
   });
 
   test.each([null, -1, 0.5, '1'])(
@@ -137,9 +134,7 @@ describe('load result parsing', () => {
 
   test('zero-duration results still accept an aligned window zero', () => {
     const result = loadResultFixture();
-    const histogram = new Histogram();
-    histogram.record(1_000_000);
-    const json = histogram.toJson();
+    const json = histogramJson([1_000_000]);
     const window = {
       index: 0,
       fromMs: 10,
@@ -176,7 +171,7 @@ describe('load result parsing', () => {
       index: 0,
       fromMs: 10,
       untilMs: 10 + EVENT_WINDOW_MS,
-      histogram: emptyResultHistogram(),
+      histogram: histogramJson([]),
     };
     expect(() =>
       parseLoadResultJson({
@@ -198,7 +193,7 @@ describe('load result parsing', () => {
               index: 0,
               fromMs: 10,
               untilMs: 10 + EVENT_WINDOW_MS,
-              histogram: { ...new Histogram().toJson(), count: 1 },
+              histogram: { ...histogramJson([]), count: 1 },
             },
           ],
         },
@@ -218,7 +213,7 @@ describe('load result parsing', () => {
             index: 0,
             fromMs,
             untilMs: fromMs + EVENT_WINDOW_MS,
-            histogram: emptyResultHistogram(),
+            histogram: histogramJson([]),
           },
         ],
       },
@@ -247,7 +242,7 @@ describe('load result parsing', () => {
               index,
               fromMs: 10 + index * EVENT_WINDOW_MS,
               untilMs: 10 + (index + 1) * EVENT_WINDOW_MS,
-              histogram: emptyResultHistogram(),
+              histogram: histogramJson([]),
             },
           ],
         },
@@ -271,7 +266,7 @@ describe('load result parsing', () => {
               index: 0,
               fromMs: 11,
               untilMs: 11 + EVENT_WINDOW_MS,
-              histogram: emptyResultHistogram(),
+              histogram: histogramJson([]),
             },
           ],
         },
@@ -294,9 +289,6 @@ describe('load result count conservation', () => {
   });
 
   test('rejects a valid report with a missing sender even when another sender made multiple calls', () => {
-    const histogram = new Histogram();
-    histogram.record(1000);
-    histogram.record(2000);
     const bad = {
       ...result,
       senders: 2,
@@ -304,7 +296,7 @@ describe('load result count conservation', () => {
       measurementValid: true,
       commands: {
         ...commands,
-        look: { count: 2, errors: 0, histogram: histogram.toJson() },
+        look: { count: 2, errors: 0, histogram: histogramJson([1000, 2000]) },
       },
     };
     expect(() => parseLoadResultJson(bad)).toThrow('measurementValid');
@@ -356,6 +348,21 @@ describe('load result count conservation', () => {
     expect(() => aggregateResults([bad])).toThrow(missing);
   });
 
+  test('rejects a total event histogram mismatch even when windows match received', () => {
+    const window = {
+      index: 0,
+      fromMs: result.measuredFromMs,
+      untilMs: result.measuredFromMs + EVENT_WINDOW_MS,
+      histogram: histogramJson([1000]),
+    };
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: { ...events, received: 1, windows: [window] },
+      }),
+    ).toThrow('events.received does not match its histogram');
+  });
+
   test('rejects inconsistent error, event, say and window counts', () => {
     expect(() =>
       parseLoadResultJson({ ...result, errors: { CLIENT_TIMEOUT: 1 } }),
@@ -378,17 +385,17 @@ describe('load result count conservation', () => {
         events: { ...events, saysAttempted: 1, saysFailed: 1 },
       }),
     ).toThrow('commands.say');
+    const missingSamples =
+      'event windows hold 0 samples but it reported events.received=1';
     expect(() =>
       parseLoadResultJson({ ...result, events: { ...events, received: 1 } }),
-    ).toThrow('events.received');
-    const histogram = new Histogram();
-    histogram.record(1000);
+    ).toThrow(missingSamples);
     expect(() =>
       parseLoadResultJson({
         ...result,
-        events: { ...events, received: 1, histogram: histogram.toJson() },
+        events: { ...events, received: 1, histogram: histogramJson([1000]) },
       }),
-    ).toThrow('event windows');
+    ).toThrow(missingSamples);
     expect(() =>
       parseLoadResultJson({
         ...result,

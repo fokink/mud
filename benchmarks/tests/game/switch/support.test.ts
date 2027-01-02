@@ -372,8 +372,10 @@ describe('switch phase successful-request latency', () => {
     },
   ];
 
+  const windowSummary = () => summarizePhase(samples, markers, 'window');
+
   test('slower failures and timeouts never enter the latency distribution', () => {
-    expect(summarizePhase(samples, markers, 'window')).toEqual({
+    expect(windowSummary()).toEqual({
       requests: 6,
       ok: 2,
       failed: 2,
@@ -418,8 +420,7 @@ describe('switch phase successful-request latency', () => {
   });
 
   test('the phase line labels successful latency without hiding failures', () => {
-    const summary = summarizePhase(samples, markers, 'window');
-    const line = phaseLine('window', summary);
+    const line = phaseLine('window', windowSummary());
 
     expect(line).toContain('latency ms (successful requests only):');
     expect(line).toMatch(/requests\s+6\s+ok\s+2\s+failed\s+2/);
@@ -430,7 +431,7 @@ describe('switch phase successful-request latency', () => {
   });
 
   test('the compact summary labels percentiles as successful-request latency', () => {
-    const text = phaseText(summarizePhase(samples, markers, 'window'));
+    const text = phaseText(windowSummary());
 
     expect(text).toContain('latency (successful requests only):');
     expect(text).toContain('p50 10.0');

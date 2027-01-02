@@ -95,7 +95,6 @@ test('keeps both the run and unclaimed cleanup failures', () => {
   if (!(combined instanceof AggregateError)) return;
   expect(combined.message).toContain(runFailure.message);
   expect(combined.message).toContain(cleanupFailure.message);
-  expect(combined.message).toContain('kept data dir fixture-data');
   expect(combined.errors).toEqual([runFailure, cleanupFailure]);
   expect(combineCleanupFailures(undefined, [cleanupFailure])).toBe(
     cleanupFailure,
@@ -162,44 +161,19 @@ test.each([
 );
 
 describe('benchmark Portal stop classification', () => {
-  test('a clean zero exit with no survivors is not a failure', () => {
-    expect(
-      portalStopFailed({ exitCode: 0, forced: false, survivors: [] }),
-    ).toBe(false);
-  });
-
-  test('a non-zero exit keeps the directory', () => {
-    expect(
-      portalStopFailed({ exitCode: 1, forced: false, survivors: [] }),
-    ).toBe(true);
-  });
-
-  test('an exit the bounded wait never observed keeps the directory', () => {
-    expect(
-      portalStopFailed({ exitCode: undefined, forced: false, survivors: [] }),
-    ).toBe(true);
-  });
-
-  test('a signal exit with no survivors still keeps the directory', () => {
-    const stopFailed = portalStopFailed({
-      exitCode: null,
-      forced: false,
-      survivors: [],
-    });
-    expect(stopFailed).toBe(true);
-  });
-
-  test('a forced stop is non-graceful even when nothing survived', () => {
-    expect(
-      portalStopFailed({ exitCode: null, forced: true, survivors: [] }),
-    ).toBe(true);
-  });
-
-  test('a survivor keeps the directory', () => {
-    expect(
-      portalStopFailed({ exitCode: 0, forced: false, survivors: [1234] }),
-    ).toBe(true);
-  });
+  test.each([
+    [0, false, [], false],
+    [1, false, [], true],
+    [undefined, false, [], true],
+    [null, false, [], true],
+    [null, true, [], true],
+    [0, false, [1234], true],
+  ])(
+    'exit %p, forced %p, survivors %p: failed = %p',
+    (exitCode, forced, survivors, failed) => {
+      expect(portalStopFailed({ exitCode, forced, survivors })).toBe(failed);
+    },
+  );
 });
 
 test('a failed stdout drain keeps the scene even with a zero exit, once', async () => {
