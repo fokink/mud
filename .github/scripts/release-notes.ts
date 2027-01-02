@@ -444,6 +444,7 @@ function collectChanges(target: Release, base?: Release): Change[] {
 // Publish workflow and npm registry checks
 
 type Get = (path: string) => Promise<unknown>;
+type RegistryGet = (url: string, deadline: number) => Promise<unknown>;
 type Sleep = (milliseconds: number) => Promise<void>;
 
 function retryAfter(response: Response) {
@@ -628,24 +629,45 @@ export async function waitForPublish(
   );
 }
 
-export async function publishedVersions(
-  get: Get,
+const npmVisibilityTimeoutMs = 6 * 60_000;
+
+export function publishedVersions(
+  get: RegistryGet,
   target: Release,
+  prepareDeadline: number,
   sleep: Sleep = Bun.sleep,
-  attempt = 0,
 ): Promise<RegistryVersions> {
-  const value = await get(
-    `https://registry.npmjs.org/${target.name.replaceAll('/', '%2f')}`,
+  const url = `https://registry.npmjs.org/${target.name.replaceAll('/', '%2f')}`;
+  // HTTP retries and visibility polls share one window, starting after Publish.
+  const deadline = Math.min(
+    prepareDeadline,
+    Date.now() + npmVisibilityTimeoutMs,
   );
-  if (value !== undefined) {
-    const versions = registryVersions(target, value);
-    if (Object.hasOwn(versions, target.version)) return versions;
+  function checkBudget(delay = 0) {
+    if (Date.now() + delay < deadline) return;
+    if (deadline === prepareDeadline)
+      throw new Error(
+        `Timeout waiting for npm version: ${target.tag} (prepare deadline)`,
+      );
+    throw new Error(`npm version not visible: ${target.tag}`);
   }
-  // A newly published version can be absent from a cached packument or
-  // the registry may still return 404. Other HTTP/JSON errors fail closed.
-  if (attempt >= 4) throw new Error(`npm version not visible: ${target.tag}`);
-  await sleep(2000 * 2 ** attempt);
-  return publishedVersions(get, target, sleep, attempt + 1);
+
+  async function poll(delay: number): Promise<RegistryVersions> {
+    checkBudget();
+    const value = await get(url, deadline);
+    if (value !== undefined) {
+      const versions = registryVersions(target, value);
+      if (Object.hasOwn(versions, target.version)) {
+        checkBudget();
+        return versions;
+      }
+    }
+    // Only a 404 or a valid but stale packument reaches this point.
+    checkBudget(delay);
+    await sleep(delay);
+    return poll(Math.min(30_000, delay * 2));
+  }
+  return poll(2000);
 }
 
 // Managed Release notes and Markdown rendering
@@ -845,11 +867,11 @@ export async function prepare(
   repo: string,
   target: Release,
   github: Get,
-  registry: Get,
+  registry: RegistryGet,
   deadline: number,
 ) {
   await waitForPublish(github, repo, target, deadline);
-  const versions = await publishedVersions(registry, target);
+  const versions = await publishedVersions(registry, target, deadline);
   // A delayed earlier publication must not silently move a rerun's baseline.
   const existing = await github(
     `releases/tags/${encodeURIComponent(target.tag)}`,
@@ -908,7 +930,7 @@ if (import.meta.main) {
         deadline,
         path.startsWith('releases/tags/'),
       ),
-    (url) => readJSON(url, {}, deadline + 2 * 60_000, true),
+    (url, cutoff) => readJSON(url, {}, cutoff, true),
     deadline,
   );
   process.stderr.write(`Base: ${result.base}\n`);

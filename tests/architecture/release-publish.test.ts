@@ -46,16 +46,21 @@ const deadline = () => Date.now() + prepareTimeoutMs;
 
 function fixture(...values: unknown[]) {
   const requests: string[] = [];
+  const cutoffs: number[] = [];
   const waits: number[] = [];
   return {
     requests,
+    cutoffs,
     waits,
-    async get(this: void, path: string) {
+    now: () => waits.reduce((total, ms) => total + ms, 0),
+    async get(this: void, path: string, cutoff?: number) {
       requests.push(path);
+      if (cutoff !== undefined) cutoffs.push(cutoff);
       if (values.length === 0) throw new Error(`Unexpected GET ${path}`);
       return values.shift();
     },
-    async sleep(this: void, ms: number) {
+    async sleep(this: void, ms: number | Date) {
+      if (typeof ms !== 'number') throw new Error('Expected a relative delay');
       waits.push(ms);
     },
   };
@@ -213,24 +218,128 @@ test('stops waiting before the next poll would exceed the deadline', async () =>
   expect(api.waits).toEqual([]);
 });
 
-test('retries a 404 or stale npm inventory but requires the precise version', async () => {
-  const npm = fixture(undefined, { ...packument, versions: {} }, packument);
-  expect(await publishedVersions(npm.get, target, npm.sleep)).toEqual(
-    packument.versions,
-  );
-  expect(npm.waits).toEqual([2000, 4000]);
-  expect(npm.requests).toEqual([registry, registry, registry]);
-  const absent = fixture(...Array(5).fill(undefined));
+test('accepts an already visible exact npm version without waiting', async () => {
+  const npm = fixture(packument);
+  expect(
+    await publishedVersions(npm.get, target, deadline(), npm.sleep),
+  ).toEqual(packument.versions);
+  expect(npm.requests).toEqual([registry]);
+  expect(npm.waits).toEqual([]);
+});
+
+const initialDelays = [2000, 4000, 8000, 16000];
+
+test('accepts a new version visible only three minutes after Publish', async () => {
+  const stale = Array.from({ length: 8 }, () => ({
+    name: target.name,
+    versions: { '0.1.0': { ...manifest, version: '0.1.0' } },
+  }));
+  const npm = fixture(undefined, ...stale, packument);
+  using clock = spyOn(Date, 'now');
+  clock.mockImplementation(npm.now);
+  expect(
+    await publishedVersions(npm.get, target, deadline(), npm.sleep),
+  ).toEqual(packument.versions);
+  expect(npm.waits).toEqual([...initialDelays, ...Array(5).fill(30_000)]);
+  expect(npm.now()).toBe(180_000);
+  expect(npm.requests).toEqual(Array(10).fill(registry));
+});
+
+test('stops before a poll at the six-minute visibility deadline', async () => {
+  const npm = fixture(...Array(15).fill(undefined));
+  using clock = spyOn(Date, 'now');
+  clock.mockImplementation(npm.now);
+  await rejects(publishedVersions(npm.get, target, deadline(), npm.sleep), {
+    message: `npm version not visible: ${target.tag}`,
+  });
+  expect(npm.waits).toEqual([...initialDelays, ...Array(10).fill(30_000)]);
+  expect(npm.now()).toBe(330_000);
+  expect(npm.requests).toEqual(Array(15).fill(registry));
+  expect(npm.cutoffs).toEqual(Array(15).fill(360_000));
+});
+
+test('Publish polling and registry reads share the remaining prepare budget', async () => {
+  const api = fixture(runPage(), runPage(run), jobPage(publish));
+  const npm = fixture(undefined, undefined);
+  using log = spyOn(process.stderr, 'write');
+  using clock = spyOn(Date, 'now');
+  using jitter = spyOn(Math, 'random');
+  using pause = spyOn(Bun, 'sleep');
+  log.mockReturnValue(true);
+  clock.mockImplementation(api.now);
+  jitter.mockReturnValue(0);
+  pause.mockImplementation(api.sleep);
   await rejects(
-    publishedVersions(absent.get, target, absent.sleep),
-    /not visible/,
+    prepare(repo, target, api.get, npm.get, 16_000),
+    /Timeout waiting for npm version.*prepare deadline/,
   );
-  expect(absent.waits).toEqual([2000, 4000, 8000, 16000]);
+  expect(api.requests).toEqual([runs, runs, jobs]);
+  expect(api.waits).toEqual([10_000, 2000]);
+  expect(npm.requests).toEqual([registry, registry]);
+  expect(npm.cutoffs).toEqual([16_000, 16_000]);
+});
+
+test('does not query npm if verifying the publish job used the last of the budget', async () => {
+  const api = fixture(runPage(run), jobPage(publish));
+  const npm = fixture(packument);
+  using log = spyOn(process.stderr, 'write');
+  log.mockReturnValue(true);
+  using clock = spyOn(Date, 'now').mockReturnValue(0);
+  await rejects(
+    prepare(
+      repo,
+      target,
+      (path) => {
+        if (path === jobs) clock.mockReturnValue(prepareTimeoutMs);
+        return api.get(path);
+      },
+      npm.get,
+      prepareTimeoutMs,
+    ),
+    /Timeout waiting for npm version.*prepare deadline/,
+  );
+  expect(api.requests).toEqual([runs, jobs]);
+  expect(npm.requests).toEqual([]);
+});
+
+test('rejects an exact version returned at the prepare deadline', async () => {
+  const npm = fixture(packument);
+  using clock = spyOn(Date, 'now').mockReturnValue(0);
+  const get = (url: string, cutoff: number) => {
+    clock.mockReturnValue(cutoff);
+    return npm.get(url);
+  };
+  await rejects(
+    publishedVersions(get, target, 1000, npm.sleep),
+    /Timeout waiting for npm version.*prepare deadline/,
+  );
+  expect(npm.requests).toEqual([registry]);
+  expect(npm.waits).toEqual([]);
+});
+
+function getRegistry(url: string, cutoff: number) {
+  return readJSON(url, {}, cutoff, true);
+}
+
+test('does not retry an unexpected HTTP status or malformed registry JSON', async () => {
+  using request = spyOn(globalThis, 'fetch').mockRejectedValue(
+    new Error('unexpected request'),
+  );
+  using pause = spyOn(Bun, 'sleep').mockResolvedValue(undefined);
+  request.mockResolvedValueOnce(new Response(null, { status: 401 }));
+  await rejects(publishedVersions(getRegistry, target, deadline()), /401/);
+  request.mockResolvedValueOnce(new Response('{'));
+  await rejects(
+    publishedVersions(getRegistry, target, deadline()),
+    SyntaxError,
+  );
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(pause).not.toHaveBeenCalled();
 });
 
 async function expectInventoryRejection(value: unknown, message?: RegExp) {
   const npm = fixture(value);
-  const result = publishedVersions(npm.get, target, npm.sleep);
+  const result = publishedVersions(npm.get, target, deadline(), npm.sleep);
   if (message) await rejects(result, message);
   else await rejects(result);
   expect(npm.requests).toEqual([registry]);
@@ -282,6 +391,7 @@ test('malformed npm inventory or wrong exact manifest is not treated as eventual
     { ...packument, name: 'other' },
     { ...packument, versions: [] },
     { ...packument, versions: { latest: manifest } },
+    { ...packument, versions: { '0.1.0': manifest } },
     ...[
       null,
       [manifest],
