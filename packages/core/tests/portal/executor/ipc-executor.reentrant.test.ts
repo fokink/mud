@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 import { advanceTimersByTime, silentLogger } from '@fokink/mud-test-support';
 import type { ExecutorOutcome } from '../../../src/shared/executor.ts';
 import {
+  type FakeServerProcess,
   failureOf,
   flushMicrotasks,
   harness,
@@ -15,6 +16,18 @@ import {
   successMessage,
 } from '../../support/ipc-executor.ts';
 
+function throwAfterRequestDelivery(
+  server: FakeServerProcess,
+  reason: string,
+): void {
+  const channel = server.handle.channel;
+  const send = channel.send.bind(channel);
+  channel.send = (message) => {
+    send(message);
+    if (message.type === 'request') throw new Error(reason);
+  };
+}
+
 describe('IpcExecutor synchronous channel and logger callbacks', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -22,11 +35,7 @@ describe('IpcExecutor synchronous channel and logger callbacks', () => {
   test('a send throwing after delivery consumes the replay budget', async () => {
     const h = harness({ maxReplays: 0 });
     const first = await started(h);
-    const send = first.handle.channel.send.bind(first.handle.channel);
-    first.handle.channel.send = (message) => {
-      send(message);
-      if (message.type === 'request') throw new Error('possibly delivered');
-    };
+    throwAfterRequestDelivery(first, 'possibly delivered');
     const result = h.executor.execute(request());
     expect(requestIds(first)).toEqual(['req-1']);
     await advanceTimersByTime(1);
@@ -44,11 +53,7 @@ describe('IpcExecutor synchronous channel and logger callbacks', () => {
     first.crash();
     await advanceTimersByTime(1);
     const second = serverAt(h, 1);
-    const send = second.handle.channel.send.bind(second.handle.channel);
-    second.handle.channel.send = (message) => {
-      send(message);
-      if (message.type === 'request') throw new Error('possibly replayed');
-    };
+    throwAfterRequestDelivery(second, 'possibly replayed');
     second.send(readyMessage());
     expect(requestMessages(second)[0]).toMatchObject({
       attemptId: 1,

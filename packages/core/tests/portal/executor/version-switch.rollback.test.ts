@@ -30,6 +30,36 @@ import {
   SWITCH_ROLLBACK,
   switchable,
 } from '../../support/version-switch.ts';
+import {
+  expectOldReply,
+  expectRestartedReply,
+  switchWithout,
+} from './version-switch.support.ts';
+import type { SwitchHarness } from './version-switch.support.ts';
+
+function crashBeforePrepared(h: SwitchHarness, stderrTail?: readonly string[]) {
+  const handle = labelledServer(h, 'new', { silentOnHello: true, stderrTail });
+  const replacement = serverAt(h, h.servers.length - 1);
+  // Let the synchronous `hello` arrive before the replacement crashes.
+  setTimeout(() => {
+    replacement.crash(1);
+  }, 0);
+  return handle;
+}
+
+function expectPreviousLost(h: SwitchHarness, error: Error) {
+  expect(error.message).toMatch(/previous server lost/);
+  expect(
+    h.logs().some((line) => line.msg === SWITCH_LOST && line.level === 'warn'),
+  ).toBe(true);
+}
+
+function signalRollbackReady(h: SwitchHarness) {
+  expect(h.servers).toHaveLength(3);
+  const restarted = serverAt(h, 2);
+  restarted.send(readyMessage());
+  return restarted;
+}
 
 describe('IpcExecutor switchTo', () => {
   beforeEach(() => vi.useFakeTimers());
@@ -68,11 +98,7 @@ describe('IpcExecutor switchTo', () => {
     const h = switchable({ startTimeoutMs: 40 });
     const old = await started(h);
 
-    const failure = rejectionOf(
-      h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-      }),
-    );
+    const failure = rejectionOf(switchWithout(h, 'prepared'));
     await flushUntil(() => h.timeline.includes('new:recv:hello'));
     await advanceTimersByTime(40);
     const error = await failure;
@@ -84,9 +110,7 @@ describe('IpcExecutor switchTo', () => {
     expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
     expect(old.killCount).toBe(0);
 
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    old.send(successMessage('after', 1, 'still-old'));
-    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+    await expectOldReply(h, old);
     await h.executor.close();
   });
 
@@ -94,12 +118,7 @@ describe('IpcExecutor switchTo', () => {
     const h = switchable({ startTimeoutMs: 40 });
     await started(h);
 
-    const failure = rejectionOf(
-      h.executor.switchTo({
-        // Prepares but never answers `activate` with `ready`.
-        spawn: () => labelledServer(h, 'new', { readyOnActivate: false }),
-      }),
-    );
+    const failure = rejectionOf(switchWithout(h, 'ready'));
     await flushUntil(() => h.timeline.includes('new:recv:activate'));
     await advanceTimersByTime(40);
     const error = await failure;
@@ -108,14 +127,12 @@ describe('IpcExecutor switchTo', () => {
     // The old process is retired; the framework restarts the previous version
     // through the crash path rather than leaving no Server at all.
     await advanceTimersByTime(1);
-    expect(h.servers).toHaveLength(3);
-    const replacement = serverAt(h, 2);
-    replacement.send(readyMessage());
+    const restarted = signalRollbackReady(h);
 
     const outcome = h.executor.execute(request({ requestId: 'after' }));
     await flushMicrotasks();
-    expect(requestIds(replacement)).toEqual(['after']);
-    replacement.send(successMessage('after', 1, 'rolled-back'));
+    expect(requestIds(restarted)).toEqual(['after']);
+    restarted.send(successMessage('after', 1, 'rolled-back'));
     expect(await outcome).toEqual({ ok: true, result: 'rolled-back' });
 
     expect(
@@ -133,11 +150,7 @@ describe('IpcExecutor switchTo', () => {
     const h = switchable({ startTimeoutMs: 40, killExits: false });
     await started(h);
 
-    const failure = rejectionOf(
-      h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { readyOnActivate: false }),
-      }),
-    );
+    const failure = rejectionOf(switchWithout(h, 'ready'));
     await flushUntil(() => h.timeline.includes('new:recv:activate'));
     await advanceTimersByTime(40);
     const error = await failure;
@@ -152,8 +165,7 @@ describe('IpcExecutor switchTo', () => {
     // Only once the process is gone may the previous version restart.
     activated.crash(0);
     await advanceTimersByTime(1);
-    expect(h.servers).toHaveLength(3);
-    serverAt(h, 2).send(readyMessage());
+    signalRollbackReady(h);
     await flushMicrotasks();
     await h.executor.close();
   });
@@ -197,17 +209,14 @@ describe('IpcExecutor switchTo', () => {
     expect(h.servers).toHaveLength(2);
     serverAt(h, 1).crash();
     await advanceTimersByTime(1);
-    expect(h.servers).toHaveLength(3);
-    serverAt(h, 2).send(readyMessage());
+    signalRollbackReady(h);
     await h.executor.close();
   });
 
   test('rollback retains an activated replacement after its exit wait times out', async () => {
     const h = switchable({ startTimeoutMs: 40, killExits: false });
     await started(h);
-    const switching = h.executor.switchTo({
-      spawn: () => labelledServer(h, 'new', { readyOnActivate: false }),
-    });
+    const switching = switchWithout(h, 'ready');
     await flushUntil(() => h.timeline.includes('new:recv:activate'));
     vi.advanceTimersByTime(41);
     await flushMicrotasks();
@@ -246,21 +255,14 @@ describe('IpcExecutor switchTo', () => {
     });
     const old = await started(h);
 
-    const switching = h.executor.switchTo({
-      spawn: () =>
-        labelledServer(h, 'new', { silentOnHello: true, killExits: true }),
-    });
+    const switching = switchWithout(h, 'prepared', (options) =>
+      labelledServer(h, 'new', { ...options, killExits: true }),
+    );
     // A dead link without an exit event: the old process is unreachable and a
     // kill cannot be confirmed, so it must be treated as possibly alive.
     old.closeChannel();
 
-    const error = await rejectionOf(switching);
-    expect(error.message).toMatch(/previous server lost/);
-    expect(
-      h
-        .logs()
-        .some((line) => line.msg === SWITCH_LOST && line.level === 'warn'),
-    ).toBe(true);
+    expectPreviousLost(h, await rejectionOf(switching));
 
     // The kill was issued but its exit was not observed: nothing may launch yet.
     expect(old.killCount).toBeGreaterThanOrEqual(1);
@@ -270,32 +272,28 @@ describe('IpcExecutor switchTo', () => {
     // Only once the old process is confirmed gone may the rollback spawn.
     old.crash(1);
     await advanceTimersByTime(1);
-    expect(h.servers).toHaveLength(3);
-    serverAt(h, 2).send(readyMessage());
+    signalRollbackReady(h);
     await flushMicrotasks();
     await h.executor.close();
   });
 
-  test('settles requests accepted during a failed switch without waiting for the deadline', async () => {
+  test('settles a request already in flight on the old server after a preparation timeout', async () => {
     const h = switchable({ startTimeoutMs: 40 });
     const old = await started(h);
 
-    const buffered = h.executor.execute(request({ requestId: 'buffered' }));
-    const failure = rejectionOf(
-      h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-      }),
-    );
+    const inFlight = h.executor.execute(request({ requestId: 'buffered' }));
+    expect(requestIds(old)).toEqual(['buffered']);
+    const failure = rejectionOf(switchWithout(h, 'prepared'));
     await flushUntil(() => h.timeline.includes('new:recv:hello'));
     await advanceTimersByTime(40);
     const error = await failure;
     expect(error.message).toMatch(/did not prepare/);
 
-    // The old server is still current; the buffered request reaches it.
+    // The old server can still answer the request submitted before switchTo.
     await flushMicrotasks();
     expect(requestIds(old)).toContain('buffered');
     old.send(successMessage('buffered', 1, 'old-after-failure'));
-    expect(await buffered).toEqual({ ok: true, result: 'old-after-failure' });
+    expect(await inFlight).toEqual({ ok: true, result: 'old-after-failure' });
     await h.executor.close();
   });
 
@@ -304,17 +302,7 @@ describe('IpcExecutor switchTo', () => {
     const old = await started(h);
 
     const failure = rejectionOf(
-      h.executor.switchTo({
-        spawn: () => {
-          const handle = labelledServer(h, 'new', { silentOnHello: true });
-          const spawned = h.servers.at(-1);
-          // Crash the replacement after `hello` is sent, before `prepared`.
-          setTimeout(() => {
-            spawned?.crash(1);
-          }, 0);
-          return handle;
-        },
-      }),
+      h.executor.switchTo({ spawn: () => crashBeforePrepared(h) }),
     );
     await advanceTimersByTime(1);
     const error = await failure;
@@ -322,9 +310,7 @@ describe('IpcExecutor switchTo', () => {
 
     // The old process was never asked to stop and still serves.
     expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    old.send(successMessage('after', 1, 'still-old'));
-    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+    await expectOldReply(h, old);
     await h.executor.close();
   });
 
@@ -359,9 +345,7 @@ describe('IpcExecutor switchTo', () => {
     });
     expect(error.message).toMatch(/replacement server lost/);
 
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    old.send(successMessage('after', 1, 'still-old'));
-    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+    await expectOldReply(h, old);
     await h.executor.close();
   });
 
@@ -423,17 +407,8 @@ describe('IpcExecutor switchTo', () => {
 
     const failure = rejectionOf(
       h.executor.switchTo({
-        spawn: () => {
-          const handle = labelledServer(h, 'new', {
-            silentOnHello: true,
-            stderrTail: ['error: Unexpected ;', '    at bad.ts:1:19'],
-          });
-          const spawned = h.servers.at(-1);
-          setTimeout(() => {
-            spawned?.crash(1);
-          }, 0);
-          return handle;
-        },
+        spawn: () =>
+          crashBeforePrepared(h, ['error: Unexpected ;', '    at bad.ts:1:19']),
       }),
     );
     await advanceTimersByTime(1);
@@ -459,14 +434,7 @@ describe('IpcExecutor switchTo', () => {
 
     const failure = rejectionOf(
       h.executor.switchTo({
-        spawn: () => {
-          const handle = labelledServer(h, 'new', { silentOnHello: true });
-          const spawned = h.servers.at(-1);
-          setTimeout(() => {
-            spawned?.crash(1);
-          }, 0);
-          return { ...handle, stderrTail: () => lines };
-        },
+        spawn: () => ({ ...crashBeforePrepared(h), stderrTail: () => lines }),
       }),
     );
     await advanceTimersByTime(1);
@@ -570,34 +538,20 @@ describe('IpcExecutor switchTo', () => {
     const h = switchable({ startTimeoutMs: 5000, restartBackoffMs: 5 });
     const old = await started(h);
 
-    const switching = h.executor.switchTo({
-      spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-    });
+    const switching = switchWithout(h, 'prepared');
     // The old process dies before the switch retires it. There is no previous
     // Server left, so the switch fails and the crash path restarts.
     old.crash(1);
 
-    const error = await rejectionOf(switching);
-    expect(error.message).toMatch(/previous server lost/);
-    expect(
-      h
-        .logs()
-        .some((line) => line.msg === SWITCH_LOST && line.level === 'warn'),
-    ).toBe(true);
+    expectPreviousLost(h, await rejectionOf(switching));
 
     // The replacement that never prepared is cleaned up.
     expect(serverAt(h, 1).killCount).toBeGreaterThanOrEqual(1);
 
     await advanceTimersByTime(1);
-    expect(h.servers).toHaveLength(3);
-    const restarted = serverAt(h, 2);
-    restarted.send(readyMessage());
+    const restarted = signalRollbackReady(h);
     await flushMicrotasks();
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    await flushMicrotasks();
-    expect(requestIds(restarted)).toContain('after');
-    restarted.send(successMessage('after', 1, 'restarted'));
-    expect(await outcome).toEqual({ ok: true, result: 'restarted' });
+    await expectRestartedReply(h, restarted, 'restarted');
     await h.executor.close();
   });
 
@@ -626,15 +580,9 @@ describe('IpcExecutor switchTo', () => {
 
     // No Server was left behind: the rollback restarts the previous version.
     await advanceTimersByTime(1);
-    expect(h.servers).toHaveLength(3);
-    const restarted = serverAt(h, 2);
-    restarted.send(readyMessage());
+    const restarted = signalRollbackReady(h);
     await flushMicrotasks();
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    await flushMicrotasks();
-    expect(requestIds(restarted)).toContain('after');
-    restarted.send(successMessage('after', 1, 'rolled-back'));
-    expect(await outcome).toEqual({ ok: true, result: 'rolled-back' });
+    await expectRestartedReply(h, restarted, 'rolled-back');
     await h.executor.close();
   });
 

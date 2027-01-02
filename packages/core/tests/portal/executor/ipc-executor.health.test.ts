@@ -47,6 +47,8 @@ describe('IpcExecutor health', () => {
     const first = await started(h);
 
     first.closeChannel();
+    // The synchronous close normally triggers a kill that records the exit.
+    // The fake ignores this later crash notification if exit is already known.
     first.crash();
     await advanceTimersByTime(1);
 

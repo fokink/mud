@@ -271,7 +271,7 @@ describe('IpcExecutor monotonic deadlines', () => {
     },
   );
 
-  test('rounds a 999.75ms timer delay up without changing the transmitted budget', async () => {
+  test('sends a 999.75ms budget and times out at the deadline, not at 999ms', async () => {
     await withClocks(async (clock) => {
       const h = harness({ timeoutMs: 5000 });
       const startPromise = h.executor.start(h.receive);
@@ -349,29 +349,6 @@ describe('IpcExecutor monotonic deadlines', () => {
   );
 
   test.each([3_600_000, -3_600_000])(
-    'keeps the buffered budget and accepts a timely result across a %dms wall-clock jump',
-    async (jump) => {
-      await withClocks(async (clock) => {
-        const h = harness({ timeoutMs: 1000 });
-        const startPromise = h.executor.start(h.receive);
-        const server = serverAt(h, 0);
-        clock.monotonic = 1500;
-        const outcome = h.executor.execute(request());
-
-        clock.monotonic = 1750;
-        clock.wall += jump;
-        server.send(readyMessage(1000));
-        await startPromise;
-
-        expect(requestMessages(server)[0]?.timeoutMs).toBe(750);
-        server.send(successMessage('req-1', 1, 'done'));
-        expect(await outcome).toEqual({ ok: true, result: 'done' });
-        await h.executor.close();
-      });
-    },
-  );
-
-  test.each([3_600_000, -3_600_000])(
     'keeps durationMs as elapsed whole milliseconds across a %dms wall-clock jump',
     async (jump) => {
       await withClocks(async (clock) => {
@@ -392,29 +369,33 @@ describe('IpcExecutor monotonic deadlines', () => {
     },
   );
 
-  test.each([3_600_000, -3_600_000])(
-    'does not inflate a sub-millisecond budget across a %dms wall-clock jump',
-    async (jump) => {
-      await withClocks(async (clock) => {
-        const h = harness({ timeoutMs: 1000 });
-        const startPromise = h.executor.start(h.receive);
-        const server = serverAt(h, 0);
-        const outcome = h.executor.execute(request({ timeoutMs: 0.5 }));
-
-        clock.monotonic = 1000.25;
-        clock.wall += jump;
-        server.send(readyMessage(1000));
-        await startPromise;
-
-        expect(requestMessages(server)[0]?.timeoutMs).toBe(0.25);
-        server.send(successMessage('req-1', 1, 'done'));
-        expect(await outcome).toEqual({ ok: true, result: 'done' });
-        await h.executor.close();
-      });
-    },
-  );
-
   describe.each([3_600_000, -3_600_000])('wall-clock jump of %dms', (jump) => {
+    test.each([
+      ['Portal', 1500, 1750, {}, 750],
+      ['sub-millisecond request', 1000, 1000.25, { timeoutMs: 0.5 }, 0.25],
+    ] as const)(
+      'keeps the buffered %s budget and accepts a timely result',
+      async (_source, startedAt, readyAt, overrides, budget) => {
+        await withClocks(async (clock) => {
+          const h = harness({ timeoutMs: 1000 });
+          const startPromise = h.executor.start(h.receive);
+          const server = serverAt(h, 0);
+          clock.monotonic = startedAt;
+          const outcome = h.executor.execute(request(overrides));
+
+          clock.monotonic = readyAt;
+          clock.wall += jump;
+          server.send(readyMessage(1000));
+          await startPromise;
+
+          expect(requestMessages(server)[0]?.timeoutMs).toBe(budget);
+          server.send(successMessage('req-1', 1, 'done'));
+          expect(await outcome).toEqual({ ok: true, result: 'done' });
+          await h.executor.close();
+        });
+      },
+    );
+
     // Both result kinds must be accepted before the deadline and discarded
     // from it onwards. Rotate the two expired times across jump directions so
     // each boundary still sees both kinds and both directions.

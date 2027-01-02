@@ -10,20 +10,48 @@ import type { SwitchFailureDetails } from '../../../src/portal/executor/switch-f
 import { EXIT_WAIT_TIMEOUT_MS } from '../../../src/shared/budget.ts';
 import {
   flushMicrotasks,
+  flushUntil,
   readyMessage,
-  request,
-  requestIds,
   serverAt,
   started,
-  successMessage,
-  flushUntil,
 } from '../../support/ipc-executor.ts';
+import type { Harness } from '../../support/ipc-executor.ts';
 import {
   labelledServer,
   messagesTo,
   SWITCH_LOST,
   switchable,
 } from '../../support/version-switch.ts';
+import {
+  expectOldReply,
+  expectRestartedReply,
+  switchWithout,
+} from './version-switch.support.ts';
+import type { SwitchHarness } from './version-switch.support.ts';
+
+function switchToStuckReplacement(h: SwitchHarness): Promise<void> {
+  return switchWithout(h, 'prepared', (options) =>
+    labelledServer(h, 'new', { ...options, killExits: false }),
+  );
+}
+
+function expectUnconfirmedReplacement(h: Harness) {
+  const replacement = serverAt(h, 1);
+  expect(messagesTo(replacement)).toEqual(['hello']);
+  expect(replacement.killCount).toBeGreaterThanOrEqual(1);
+  expect(replacement.handle.lastExit()).toBeUndefined();
+  return replacement;
+}
+
+async function closeWithStuckReplacement(h: Harness) {
+  try {
+    for (const server of h.servers) server.crash();
+    await h.executor.close();
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+}
 
 /** The structured failure of a rejection, failing the test if it carries none. */
 async function failureDetails(
@@ -42,13 +70,9 @@ describe('switchTo failure details', () => {
     const h = switchable();
     try {
       const old = await started(h);
-      const switching = h.executor.switchTo({
-        spawn: () =>
-          h.makeServer({
-            silentOnHello: true,
-            closeChannelOnExit: true,
-          }),
-      });
+      const switching = switchWithout(h, 'prepared', (options) =>
+        h.makeServer({ ...options, closeChannelOnExit: true }),
+      );
       const failure = failureDetails(switching);
       await advanceTimersByTime(500);
       const details = await failure;
@@ -60,9 +84,7 @@ describe('switchTo failure details', () => {
       expect(details.pendingExits).toBe(1);
 
       expect(old.killCount).toBe(0);
-      const outcome = h.executor.execute(request({ requestId: 'after' }));
-      old.send(successMessage('after', 1, 'still-old'));
-      expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+      await expectOldReply(h, old);
       await h.executor.close();
     } finally {
       vi.useRealTimers();
@@ -74,20 +96,11 @@ describe('switchTo failure details', () => {
     const h = switchable();
     try {
       const old = await started(h);
-      const switching = h.executor.switchTo({
-        spawn: () =>
-          labelledServer(h, 'new', {
-            silentOnHello: true,
-            killExits: false,
-          }),
-      });
+      const switching = switchToStuckReplacement(h);
       old.crash();
       const details = await failureDetails(switching);
-      const replacement = serverAt(h, 1);
+      const replacement = expectUnconfirmedReplacement(h);
 
-      expect(messagesTo(replacement)).toEqual(['hello']);
-      expect(replacement.killCount).toBeGreaterThanOrEqual(1);
-      expect(replacement.handle.lastExit()).toBeUndefined();
       vi.advanceTimersByTime(EXIT_WAIT_TIMEOUT_MS + 1);
       await flushMicrotasks();
       expect(h.executor.health()).toEqual({ state: 'blocked', ready: false });
@@ -107,15 +120,7 @@ describe('switchTo failure details', () => {
       expect(h.servers).toHaveLength(3);
       expect(details.pendingExits).toBe(1);
     } finally {
-      try {
-        for (const server of h.servers) {
-          server.crash();
-        }
-        await h.executor.close();
-      } finally {
-        vi.clearAllTimers();
-        vi.useRealTimers();
-      }
+      await closeWithStuckReplacement(h);
     }
   });
 
@@ -124,22 +129,13 @@ describe('switchTo failure details', () => {
     const h = switchable({ startTimeoutMs: 40 });
     try {
       const old = await started(h);
-      const switching = h.executor.switchTo({
-        spawn: () =>
-          labelledServer(h, 'new', {
-            silentOnHello: true,
-            killExits: false,
-          }),
-      });
+      const switching = switchToStuckReplacement(h);
       const failed = failureDetails(switching);
       await flushMicrotasks();
       vi.advanceTimersByTime(41);
       const details = await failed;
-      const replacement = serverAt(h, 1);
+      const replacement = expectUnconfirmedReplacement(h);
 
-      expect(messagesTo(replacement)).toEqual(['hello']);
-      expect(replacement.killCount).toBeGreaterThanOrEqual(1);
-      expect(replacement.handle.lastExit()).toBeUndefined();
       expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant']);
       expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
       const retry = await rejectionOf(
@@ -161,15 +157,7 @@ describe('switchTo failure details', () => {
       expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
       expect(h.servers).toHaveLength(3);
     } finally {
-      try {
-        for (const server of h.servers) {
-          server.crash();
-        }
-        await h.executor.close();
-      } finally {
-        vi.clearAllTimers();
-        vi.useRealTimers();
-      }
+      await closeWithStuckReplacement(h);
     }
   });
 
@@ -178,13 +166,9 @@ describe('switchTo failure details', () => {
     const h = switchable({ startTimeoutMs: 40, restartBackoffMs: 1 });
     try {
       await started(h);
-      const switching = h.executor.switchTo({
-        spawn: () =>
-          h.makeServer({
-            readyOnActivate: false,
-            closeChannelOnExit: true,
-          }),
-      });
+      const switching = switchWithout(h, 'ready', (options) =>
+        h.makeServer({ ...options, closeChannelOnExit: true }),
+      );
       const failure = failureDetails(switching);
       await advanceTimersByTime(40);
       const details = await failure;
@@ -199,11 +183,7 @@ describe('switchTo failure details', () => {
       await flushUntil(() => h.servers.length === 3);
       const restarted = serverAt(h, 2);
       restarted.send(readyMessage());
-      const outcome = h.executor.execute(request({ requestId: 'after' }));
-      await flushMicrotasks();
-      expect(requestIds(restarted)).toContain('after');
-      restarted.send(successMessage('after', 1, 'rolled-back'));
-      expect(await outcome).toEqual({ ok: true, result: 'rolled-back' });
+      await expectRestartedReply(h, restarted, 'rolled-back');
       await h.executor.close();
     } finally {
       vi.useRealTimers();
@@ -216,9 +196,7 @@ describe('switchTo failure details', () => {
     const h = switchable({ startTimeoutMs: 5000, shutdownTimeoutMs: 30 });
     await started(h);
 
-    const switching = h.executor.switchTo({
-      spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-    });
+    const switching = switchWithout(h, 'prepared');
     const closing = h.executor.close();
     const details = await failureDetails(switching);
     await closing;
@@ -233,15 +211,11 @@ describe('switchTo failure details', () => {
     const h = switchable();
     try {
       await started(h);
-      const switching = h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-      });
-      const failure = rejectionOf(switching);
+      const failure = rejectionOf(switchWithout(h, 'prepared'));
       await advanceTimersByTime(500);
       const error = await failure;
 
       expect(error).toBeInstanceOf(ServerSwitchError);
-      expect(error).toBeInstanceOf(Error);
       expect(error.message).toMatch(/did not prepare/);
       await h.executor.close();
     } finally {

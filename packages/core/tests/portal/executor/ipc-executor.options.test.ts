@@ -20,6 +20,24 @@ function executorWith(options: Partial<IpcExecutorOptions> = {}): IpcExecutor {
   });
 }
 
+const invalidTimeouts = [
+  ['zero', 0],
+  ['negative', -1],
+  ['NaN', Number.NaN],
+  ['Infinity', Number.POSITIVE_INFINITY],
+  ['string', '20'],
+] as const;
+
+const invalidIntegerDelays = [
+  ['zero', 0, RangeError],
+  ['negative', -1, RangeError],
+  ['fractional', 1.5, RangeError],
+  ['NaN', Number.NaN, RangeError],
+  ['Infinity', Number.POSITIVE_INFINITY, RangeError],
+  ['string', '20', TypeError],
+  ['null', null, TypeError],
+] as const;
+
 const timerOptions = [
   [
     'shutdownTimeoutMs',
@@ -32,13 +50,7 @@ const timerOptions = [
 ] as const;
 
 describe('IpcExecutor timeoutMs validation', () => {
-  test.each([
-    ['zero', 0],
-    ['negative', -1],
-    ['NaN', Number.NaN],
-    ['Infinity', Number.POSITIVE_INFINITY],
-    ['string', '20'],
-  ] as const)('rejects %s at construction', (_case, value) => {
+  test.each(invalidTimeouts)('rejects %s at construction', (_case, value) => {
     expect(() => executorWith({ timeoutMs: value as number })).toThrow(
       /timeoutMs must be a positive finite number/,
     );
@@ -61,13 +73,7 @@ describe('IpcExecutor timeoutMs validation', () => {
 });
 
 describe('IpcExecutor startTimeoutMs validation', () => {
-  test.each([
-    ['zero', 0],
-    ['negative', -1],
-    ['NaN', Number.NaN],
-    ['Infinity', Number.POSITIVE_INFINITY],
-    ['string', '20'],
-  ] as const)('rejects %s at construction', (_case, value) => {
+  test.each(invalidTimeouts)('rejects %s at construction', (_case, value) => {
     expect(() => executorWith({ startTimeoutMs: value as number })).toThrow(
       /startTimeoutMs must be a positive finite number/,
     );
@@ -103,18 +109,13 @@ describe('IpcExecutor startTimeoutMs validation', () => {
 });
 
 describe.each(timerOptions)('IpcExecutor %s validation', (name, create) => {
-  test.each([
-    ['zero', 0, RangeError],
-    ['negative', -1, RangeError],
-    ['fractional', 1.5, RangeError],
-    ['NaN', Number.NaN, RangeError],
-    ['Infinity', Number.POSITIVE_INFINITY, RangeError],
-    ['string', '20', TypeError],
-    ['null', null, TypeError],
-  ] as const)('rejects %s at construction', (_case, value, kind) => {
-    expect(() => create(value)).toThrow(kind);
-    expect(() => create(value)).toThrow(new RegExp(`${name} must be`));
-  });
+  test.each(invalidIntegerDelays)(
+    'rejects %s at construction',
+    (_case, value, kind) => {
+      expect(() => create(value)).toThrow(kind);
+      expect(() => create(value)).toThrow(new RegExp(`${name} must be`));
+    },
+  );
 
   test('accepts the smallest legal delay', () => {
     expect(() => create(1)).not.toThrow();
@@ -133,22 +134,17 @@ describe.each(timerOptions)('IpcExecutor %s validation', (name, create) => {
 });
 
 describe('IpcExecutor maxRestartBackoffMs validation', () => {
-  test.each([
-    ['zero', 0, RangeError],
-    ['negative', -1, RangeError],
-    ['fractional', 1.5, RangeError],
-    ['NaN', Number.NaN, RangeError],
-    ['Infinity', Number.POSITIVE_INFINITY, RangeError],
-    ['string', '20', TypeError],
-    ['null', null, TypeError],
-  ] as const)('rejects %s at construction', (_case, value, kind) => {
-    expect(() =>
-      executorWith({ maxRestartBackoffMs: value as number }),
-    ).toThrow(kind);
-    expect(() =>
-      executorWith({ maxRestartBackoffMs: value as number }),
-    ).toThrow(/maxRestartBackoffMs must be/);
-  });
+  test.each(invalidIntegerDelays)(
+    'rejects %s at construction',
+    (_case, value, kind) => {
+      expect(() =>
+        executorWith({ maxRestartBackoffMs: value as number }),
+      ).toThrow(kind);
+      expect(() =>
+        executorWith({ maxRestartBackoffMs: value as number }),
+      ).toThrow(/maxRestartBackoffMs must be/);
+    },
+  );
 
   test('rejects a cap above the largest setTimeout delay', () => {
     expect(() =>
@@ -204,7 +200,7 @@ describe('IpcExecutor maxRestartBackoffMs validation', () => {
 });
 
 describe('IpcExecutor timer option defaults', () => {
-  test('keeps the documented defaults when neither option is set', () => {
+  test('derives closeBudgetMs from the default shutdown timeout', () => {
     const executor = executorWith();
     expect(executor.closeBudgetMs).toBe(
       closeBudget(DEFAULT_SHUTDOWN_TIMEOUT_MS),

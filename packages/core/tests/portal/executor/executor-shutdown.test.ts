@@ -57,6 +57,30 @@ function serverState({
   return server;
 }
 
+function shutdownHost(
+  slot: ServerSlot<SwitchOperation>,
+  shutdownTimeoutMs: number,
+): ShutdownHost {
+  return {
+    logger: createJsonLogger({ level: 'debug', sink: () => {} }),
+    slot,
+    shutdownTimeoutMs,
+    versionSwitch: { abortSwitchForClose: async () => {} },
+    ledger: {
+      failUndelivered: () => {},
+      awaitPendingSettled: async () => {},
+      failAllPending: () => {},
+      pendingCount: () => 0,
+    },
+    restart: { clearRestartTimer: () => {}, clearStableClock: () => {} },
+    recovery: { clear: () => {}, block: () => {} },
+    waiters: {
+      clearStartTimer: () => {},
+      rejectStart: () => {},
+    },
+  };
+}
+
 describe('executor shutdown', () => {
   test('shuts the current server down before confirming an abandoned replacement exit', async () => {
     // The step order in `doClose` is the contract, not an implementation detail:
@@ -108,26 +132,7 @@ describe('executor shutdown', () => {
       return undefined;
     });
 
-    const host: ShutdownHost = {
-      logger: createJsonLogger({ level: 'debug', sink: () => {} }),
-      slot,
-      shutdownTimeoutMs: 50,
-      versionSwitch: { abortSwitchForClose: async () => {} },
-      ledger: {
-        failUndelivered: () => {},
-        awaitPendingSettled: async () => {},
-        failAllPending: () => {},
-        pendingCount: () => 0,
-      },
-      restart: { clearRestartTimer: () => {}, clearStableClock: () => {} },
-      recovery: { clear: () => {}, block: () => {} },
-      waiters: {
-        clearStartTimer: () => {},
-        rejectStart: () => {},
-      },
-    };
-
-    const closing = doClose(host);
+    const closing = doClose(shutdownHost(slot, 50));
     let observedBeforeExit: string[] = [];
     try {
       await flushMicrotasks();
@@ -170,26 +175,7 @@ describe('executor shutdown', () => {
         exit.finish();
       });
 
-    const host: ShutdownHost = {
-      logger: createJsonLogger({ level: 'debug', sink: () => {} }),
-      slot,
-      shutdownTimeoutMs: 2 ** 31 - 1,
-      versionSwitch: { abortSwitchForClose: async () => {} },
-      ledger: {
-        failUndelivered: () => {},
-        awaitPendingSettled: async () => {},
-        failAllPending: () => {},
-        pendingCount: () => 0,
-      },
-      restart: { clearRestartTimer: () => {}, clearStableClock: () => {} },
-      recovery: { clear: () => {}, block: () => {} },
-      waiters: {
-        clearStartTimer: () => {},
-        rejectStart: () => {},
-      },
-    };
-
-    await doClose(host);
+    await doClose(shutdownHost(slot, 2 ** 31 - 1));
 
     expect(ack.mock.calls).toEqual([[2 ** 31 - 1]]);
   });

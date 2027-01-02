@@ -10,11 +10,8 @@ import {
   serverAt,
   started,
 } from '../../support/ipc-executor.ts';
-import {
-  labelledServer,
-  messagesTo,
-  switchable,
-} from '../../support/version-switch.ts';
+import { messagesTo, switchable } from '../../support/version-switch.ts';
+import { switchWithout } from './version-switch.support.ts';
 
 describe('IpcExecutor switchTo', () => {
   test('aborts a switch in progress when close() is called and still closes cleanly', async () => {
@@ -23,9 +20,7 @@ describe('IpcExecutor switchTo', () => {
       const h = switchable({ startTimeoutMs: 5000, shutdownTimeoutMs: 30 });
       const old = await started(h);
 
-      const switching = h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-      });
+      const switching = switchWithout(h, 'prepared');
       await flushMicrotasks();
 
       const closing = h.executor.close();
@@ -39,8 +34,7 @@ describe('IpcExecutor switchTo', () => {
       expect(serverAt(h, 1).killCount).toBeGreaterThanOrEqual(1);
       expect(messagesTo(old)).toContain('shutdown');
 
-      // Requests accepted during the switch settle with a stable code instead
-      // of hanging until their deadline.
+      // Requests submitted after close completes get the shutdown code.
       const late = await h.executor.execute(request({ requestId: 'late' }));
       expect(failureOf(late).code).toBe('FRAMEWORK_SHUTDOWN');
     } finally {
@@ -77,18 +71,10 @@ describe('IpcExecutor switchTo', () => {
         });
         await started(h);
 
-        const switching = h.executor.switchTo({
-          // Prepares but never answers `activate`, so the replacement can only
-          // be abandoned: by the in-flight switch, or by the rollback after its
-          // start wait expires.
-          spawn: () => labelledServer(h, 'new', { readyOnActivate: false }),
-        });
+        const switching = switchWithout(h, 'ready');
         await flushUntil(() => h.timeline.includes('new:recv:activate'));
 
-        if (state === 'activating') {
-          // `close()` lands while the switch waits for `ready`.
-          expect(h.timeline).toContain('new:recv:activate');
-        } else {
+        if (state === 'rolling back') {
           // The start wait expires first: the switch fails, and close then lands
           // while its rollback is already waiting on the replacement's exit.
           vi.advanceTimersByTime(startTimeoutMs + 1);

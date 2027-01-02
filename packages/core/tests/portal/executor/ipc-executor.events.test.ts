@@ -21,6 +21,7 @@ import {
   requestMessages,
   serverAt,
   started,
+  successMessage,
 } from '../../support/ipc-executor.ts';
 import type { Harness } from '../../support/ipc-executor.ts';
 
@@ -50,6 +51,24 @@ function successWith(
 
 function eventDrops(h: Harness): Record<string, unknown>[] {
   return h.logs().filter((line) => line.code === 'EVENTS_DROPPED');
+}
+
+async function lateResultLogs(message: IpcMessage) {
+  const h = harness({ timeoutMs: 30 });
+  const server = await started(h);
+  try {
+    const outcome = h.executor.execute(request({ requestId: 'req-1' }));
+    vi.advanceTimersByTime(30);
+    expect(failureOf(await outcome).code).toBe('FRAMEWORK_TIMEOUT');
+    server.send(message);
+
+    return {
+      dropped: eventDrops(h),
+      plain: h.logs().filter((line) => line.msg === 'late result discarded'),
+    };
+  } finally {
+    await h.executor.close();
+  }
 }
 
 describe('IpcExecutor server events', () => {
@@ -118,16 +137,11 @@ describe('IpcExecutor server events', () => {
   });
 
   test('drops the events of a result arriving after the timeout, one line per result', async () => {
-    const h = harness({ timeoutMs: 30 });
-    const server = await started(h);
-
-    const outcome = h.executor.execute(request({ requestId: 'req-1' }));
-    vi.advanceTimersByTime(30);
-    expect(failureOf(await outcome).code).toBe('FRAMEWORK_TIMEOUT');
     // The commit beat the cancel, so its result still arrives, events inside.
-    server.send(successWith('req-1', 1, 'too late', [look, say]));
+    const { dropped, plain } = await lateResultLogs(
+      successWith('req-1', 1, 'too late', [look, say]),
+    );
 
-    const dropped = eventDrops(h);
     expect(dropped).toHaveLength(1);
     expect(dropped[0]).toMatchObject({
       level: 'warn',
@@ -136,10 +150,7 @@ describe('IpcExecutor server events', () => {
       count: 2,
       reason: 'request-not-buffered',
     });
-    expect(
-      h.logs().filter((line) => line.msg === 'late result discarded'),
-    ).toEqual([]);
-    await h.executor.close();
+    expect(plain).toEqual([]);
   });
 
   test('drops the events of a result that beats a delayed deadline timer', async () => {
@@ -203,24 +214,11 @@ describe('IpcExecutor server events', () => {
   });
 
   test('a late result without events stays a debug line', async () => {
-    const h = harness({ timeoutMs: 30 });
-    const server = await started(h);
+    const { dropped, plain } = await lateResultLogs(
+      successMessage('req-1', 1, 1),
+    );
 
-    const outcome = h.executor.execute(request({ requestId: 'req-1' }));
-    vi.advanceTimersByTime(30);
-    expect(failureOf(await outcome).code).toBe('FRAMEWORK_TIMEOUT');
-    server.send({
-      type: 'result',
-      requestId: 'req-1',
-      attemptId: 1,
-      ok: true,
-      result: 1,
-    });
-
-    expect(eventDrops(h)).toEqual([]);
-    expect(
-      h.logs().filter((line) => line.msg === 'late result discarded'),
-    ).toMatchObject([{ level: 'debug', requestId: 'req-1' }]);
-    await h.executor.close();
+    expect(dropped).toEqual([]);
+    expect(plain).toMatchObject([{ level: 'debug', requestId: 'req-1' }]);
   });
 });

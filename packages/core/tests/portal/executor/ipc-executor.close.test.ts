@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'bun:test';
 import { advanceTimersByTime } from '@fokink/mud-test-support';
 
 import { createJsonLogger } from '../../../src/logging/json-logger.ts';
+import type { Logger } from '../../../src/logging/types.ts';
 import { SHUTDOWN_ACK_SLACK_MS } from '../../../src/shared/budget.ts';
 import {
   failureOf,
@@ -34,11 +35,27 @@ function throwingSink(message: string) {
   return { logger, lines, sinkThrows: () => throws };
 }
 
+async function closeAfterDrainTimeout(logger: Logger) {
+  const h = harness({ timeoutMs: 5000, shutdownTimeoutMs: 20, logger });
+  const { executor } = h;
+  const server = await started(h);
+
+  const first = executor.execute(request({ requestId: 'req-a' }));
+  const second = executor.execute(request({ requestId: 'req-b' }));
+  const closing = executor.close();
+  await advanceTimersByTime(20);
+  await closing;
+
+  // Undelivered requests also fail on close, but bypass the drain entirely.
+  expect(requestIds(server)).toEqual(['req-a', 'req-b']);
+  return { executor, first, second };
+}
+
 describe('IpcExecutor close', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  test('close sends shutdown and waits for closed', async () => {
+  test('close sends the default shutdown budget without killing a cooperative server', async () => {
     const h = harness();
     const server = await started(h);
 
@@ -201,19 +218,7 @@ describe('IpcExecutor close', () => {
     // The logger is injectable, so its sink is arbitrary code. A throw on the
     // first failed request must not abort the loop and strand the ones after it.
     const { logger, sinkThrows } = throwingSink('pending request failed');
-    const h = harness({ timeoutMs: 5000, shutdownTimeoutMs: 20, logger });
-    const { executor } = h;
-    const startPromise = executor.start(h.receive);
-    serverAt(h, 0).send(readyMessage());
-    await startPromise;
-
-    // Delivered but never answered: the drain times out and fails both, which
-    // is where a throwing sink used to cut the settlement loop short.
-    const first = executor.execute(request({ requestId: 'req-a' }));
-    const second = executor.execute(request({ requestId: 'req-b' }));
-    const closing = executor.close();
-    await advanceTimersByTime(20);
-    await closing;
+    const { first, second } = await closeAfterDrainTimeout(logger);
 
     expect(failureOf(await first).code).toBe('FRAMEWORK_SHUTDOWN');
     expect(failureOf(await second).code).toBe('FRAMEWORK_SHUTDOWN');
@@ -229,18 +234,7 @@ describe('IpcExecutor close', () => {
     const { logger, lines, sinkThrows } = throwingSink(
       'pending requests did not settle before the shutdown timeout',
     );
-    const h = harness({ timeoutMs: 5000, shutdownTimeoutMs: 20, logger });
-    const { executor } = h;
-    const startPromise = executor.start(h.receive);
-    serverAt(h, 0).send(readyMessage());
-    await startPromise;
-
-    // Delivered but never answered: the drain runs into its 20ms budget.
-    const first = executor.execute(request({ requestId: 'req-a' }));
-    const second = executor.execute(request({ requestId: 'req-b' }));
-    const closing = executor.close();
-    await advanceTimersByTime(20);
-    await closing;
+    const { executor, first, second } = await closeAfterDrainTimeout(logger);
 
     expect(sinkThrows()).toBeGreaterThanOrEqual(1);
     expect(failureOf(await first).code).toBe('FRAMEWORK_SHUTDOWN');
@@ -327,10 +321,7 @@ describe('IpcExecutor close', () => {
     // `closed` without an exit: the acknowledgement must not be treated as
     // "the process is gone", or the storage would be reopened too early.
     const h = harness({ timeoutMs: 5000, exitOnShutdown: false });
-    const startPromise = h.executor.start(h.receive);
-    const server = serverAt(h, 0);
-    server.send(readyMessage());
-    await startPromise;
+    const server = await started(h);
 
     let closed = false;
     const closing = h.executor.close().then(() => {
@@ -342,7 +333,6 @@ describe('IpcExecutor close', () => {
     expect(closed).toBe(false);
     server.crash(0);
     await closing;
-    expect(closed).toBe(true);
   });
 
   test('a closed message from another generation does not release the close wait', async () => {
@@ -377,17 +367,13 @@ describe('IpcExecutor close', () => {
     second.crash(0);
     await flushMicrotasks();
     await closing;
-    expect(settled).toBe(true);
   });
 
   test('kills a server that acknowledges closed but never exits', async () => {
     // `closed` only ends the bounded shutdown. The process may still hold
     // storage, so close() must confirm its exit.
     const h = harness({ timeoutMs: 5000, exitOnShutdown: false });
-    const startPromise = h.executor.start(h.receive);
-    const server = serverAt(h, 0);
-    server.send(readyMessage());
-    await startPromise;
+    const server = await started(h);
 
     const closing = h.executor.close();
     await flushMicrotasks();
@@ -403,8 +389,9 @@ describe('IpcExecutor close', () => {
         .logs()
         .some(
           (line) =>
+            line.level === 'warn' &&
             line.msg ===
-            'server process did not exit; killing it before close returns',
+              'server process did not exit; killing it before close returns',
         ),
     ).toBe(true);
   });

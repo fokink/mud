@@ -334,32 +334,34 @@ describe('ServerSlot clearIfCurrent', () => {
 });
 
 describe('ServerSlot assertNoOtherLiveServer', () => {
-  test('throws when the current server is live and not the one being activated', () => {
+  test.each([
+    [4, { generation: 3 }, /generation 3, pid 1001/],
+    [12, { generation: 11, pid: 4242 }, /generation 11, pid 4242/],
+  ] as const)(
+    'blocks activation of generation %i and names the live current server',
+    (generation, identity, error) => {
+      const slot = new ServerSlot();
+      const live = fakeServer(identity);
+      const activating = fakeServer({ generation });
+      slot.track(live);
+      slot.markReady(live);
+
+      expect(() => slot.assertNoOtherLiveServer(activating)).toThrow(error);
+    },
+  );
+
+  test.each([
+    ['staged', 5],
+    ['previous', 6],
+  ] as const)('throws when the %s server is live', (role, generation) => {
     const slot = new ServerSlot();
-    const live = fakeServer({ generation: 3 });
-    const activating = fakeServer({ generation: 4 });
+    const live = fakeServer({ generation });
     slot.track(live);
-    slot.markReady(live);
+    slot.beginSwitch({ staged: undefined, previous: undefined, [role]: live });
 
-    expect(() => slot.assertNoOtherLiveServer(activating)).toThrow();
-  });
-
-  test('throws when the staged server is live', () => {
-    const slot = new ServerSlot();
-    const staged = fakeServer({ generation: 5 });
-    slot.track(staged);
-    slot.beginSwitch({ staged, previous: undefined });
-
-    expect(() => slot.assertNoOtherLiveServer()).toThrow();
-  });
-
-  test('throws when the previous server is live', () => {
-    const slot = new ServerSlot();
-    const previous = fakeServer({ generation: 6 });
-    slot.track(previous);
-    slot.beginSwitch({ staged: undefined, previous });
-
-    expect(() => slot.assertNoOtherLiveServer()).toThrow();
+    expect(() => slot.assertNoOtherLiveServer()).toThrow(
+      new RegExp(`generation ${generation}`),
+    );
   });
 
   test('throws when a retained closed process has no confirmed exit', async () => {
@@ -376,20 +378,11 @@ describe('ServerSlot assertNoOtherLiveServer', () => {
   test('passes when the only live candidate is the one being activated', () => {
     const slot = new ServerSlot();
     const current = fakeServer({ generation: 8 });
+    slot.track(current);
     slot.markReady(current);
 
+    expect(() => slot.assertNoOtherLiveServer()).toThrow(/generation 8/);
     expect(() => slot.assertNoOtherLiveServer(current)).not.toThrow();
-  });
-
-  test('the error names the blocking generation and pid', () => {
-    const slot = new ServerSlot();
-    const live = fakeServer({ generation: 11, pid: 4242 });
-    slot.track(live);
-    slot.markReady(live);
-
-    expect(() =>
-      slot.assertNoOtherLiveServer(fakeServer({ generation: 12 })),
-    ).toThrow(/generation 11, pid 4242/);
   });
 
   test('the error reports an unknown pid as unknown', () => {

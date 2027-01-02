@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import { IpcExecutor } from '../../../src/portal/executor/ipc-executor.ts';
+import type { ExecutorOutcome } from '../../../src/shared/executor.ts';
 import { CLIENT_REQUEST_ID_EMPTY_MESSAGE } from '../../../src/shared/validation.ts';
 import {
   FakeServerProcess,
@@ -13,6 +14,14 @@ import {
   started,
   successMessage,
 } from '../../support/ipc-executor.ts';
+
+// The connection layer owns the outcome, not the IPC envelope.
+function expectNoWireFields(outcome: ExecutorOutcome): void {
+  expect(outcome).not.toHaveProperty('type');
+  expect(outcome).not.toHaveProperty('requestId');
+  expect(outcome).not.toHaveProperty('attemptId');
+  expect(outcome).not.toHaveProperty('requestSessionId');
+}
 
 describe('IpcExecutor result', () => {
   test('rejects an explicitly empty clientRequestId without delivering it', async () => {
@@ -138,8 +147,7 @@ describe('IpcExecutor result', () => {
       code: 'NOT_ENOUGH_GOLD',
       message: 'you cannot afford that',
     });
-    expect(outcome).not.toHaveProperty('type');
-    expect(outcome).not.toHaveProperty('requestId');
+    expectNoWireFields(outcome);
     await h.executor.close();
   });
 
@@ -161,11 +169,7 @@ describe('IpcExecutor result', () => {
       result: 'welcome',
       sessionChange: { type: 'bind', sessionId: 'session-1' },
     });
-    // The outcome is the message minus its envelope: a leaked `type` or
-    // `requestId` would mean the split is wrong, and the connection layer would
-    // be looking at wire fields it does not own.
-    expect(outcome).not.toHaveProperty('type');
-    expect(outcome).not.toHaveProperty('requestId');
+    expectNoWireFields(outcome);
     const received = h.logs().find((line) => line.msg === 'result received');
     // No entry Session: the log names no `sessionId`, and the binding is
     // carried by `sessionChange`.
@@ -191,8 +195,7 @@ describe('IpcExecutor result', () => {
       result: 'bye',
       sessionChange: { type: 'unbind' },
     });
-    expect(outcome).not.toHaveProperty('type');
-    expect(outcome).not.toHaveProperty('requestId');
+    expectNoWireFields(outcome);
     const received = h.logs().find((line) => line.msg === 'result received');
     expect(received).toMatchObject({
       sessionId: 'entry-1',
@@ -237,79 +240,66 @@ describe('IpcExecutor result', () => {
     await h.executor.close();
   });
 
-  test('logs the request session of a late failure result', async () => {
+  test.each([
+    [
+      'logs the request session of a late failure result',
+      {},
+      {
+        requestSessionId: 'entry-1',
+        ok: false,
+        error: { code: 'FRAMEWORK_TIMEOUT', message: 'too late' },
+      },
+      'entry-1',
+    ],
+    [
+      'prefers the request echo over the binding of a late success',
+      {},
+      {
+        requestSessionId: 'entry-1',
+        ok: true,
+        result: 'late',
+        sessionChange: { type: 'bind', sessionId: 'bound-1' },
+      },
+      'entry-1',
+    ],
+    [
+      'logs the echoed entry session of a late success that bound nothing',
+      { sessionId: 'entry-1' },
+      { requestSessionId: 'entry-1', ok: true, result: 'late' },
+      'entry-1',
+    ],
+    [
+      'leaves a late result without a session when the result carries no echo',
+      { sessionId: 'entry-1' },
+      { ok: true, result: 'late' },
+      undefined,
+    ],
+  ] as const)('%s', async (_name, entry, result, expectedSessionId) => {
     const h = harness({ timeoutMs: 5000 });
     const server = await started(h);
-
-    const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
-    await h.executor.cancel('req-1', 'TRANSPORT_CLOSED');
-    await outcomePromise;
-
-    server.send({
-      type: 'result',
-      requestId: 'req-1',
-      attemptId: 1,
-      requestSessionId: 'entry-1',
-      ok: false,
-      error: { code: 'FRAMEWORK_TIMEOUT', message: 'too late' },
-    });
-    await flushMicrotasks();
-
-    const late = h.logs().find((line) => line.msg === 'late result discarded');
-    expect(late).toMatchObject({ requestId: 'req-1', sessionId: 'entry-1' });
-    await h.executor.close();
-  });
-
-  test('prefers the request echo over the binding of a late success', async () => {
-    const h = harness({ timeoutMs: 5000 });
-    const server = await started(h);
-
-    const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
-    await h.executor.cancel('req-1', 'TRANSPORT_CLOSED');
-    await outcomePromise;
-
-    server.send({
-      type: 'result',
-      requestId: 'req-1',
-      attemptId: 1,
-      requestSessionId: 'entry-1',
-      ok: true,
-      result: 'late',
-      sessionChange: { type: 'bind', sessionId: 'bound-1' },
-    });
-    await flushMicrotasks();
-
-    // The echo names the entry session, so it wins over a binding the discarded
-    // result still happens to carry.
-    const late = h.logs().find((line) => line.msg === 'late result discarded');
-    expect(late).toMatchObject({ requestId: 'req-1', sessionId: 'entry-1' });
-    await h.executor.close();
-  });
-
-  test('logs the echoed entry session of a late success that bound nothing', async () => {
-    const h = harness({ timeoutMs: 5000 });
-    const server = await started(h);
-
-    const outcomePromise = h.executor.execute(
-      request({ requestId: 'req-1', sessionId: 'entry-1' }),
+    const pending = h.executor.execute(
+      request({ requestId: 'req-1', ...entry }),
     );
     await h.executor.cancel('req-1', 'TRANSPORT_CLOSED');
-    const outcome = await outcomePromise;
+    const outcome = await pending;
 
     server.send({
       type: 'result',
       requestId: 'req-1',
       attemptId: 1,
-      requestSessionId: 'entry-1',
-      ok: true,
-      result: 'late',
+      ...result,
     });
     await flushMicrotasks();
 
-    // The entry session now exists only in the echo; the pending entry that
-    // held it was removed when the Portal settled the request.
+    // Cancellation removed the pending entry. Only an echo can name its
+    // session, never a new binding carried by the discarded result.
     const late = h.logs().find((line) => line.msg === 'late result discarded');
-    expect(late).toMatchObject({ requestId: 'req-1', sessionId: 'entry-1' });
+    expect(late).toMatchObject({ requestId: 'req-1' });
+    if (expectedSessionId === undefined) {
+      expect(late).not.toHaveProperty('sessionId');
+    } else {
+      expect(late).toHaveProperty('sessionId', expectedSessionId);
+    }
     expect(outcome).toEqual({
       ok: false,
       error: {
@@ -317,28 +307,7 @@ describe('IpcExecutor result', () => {
         message: 'request req-1 was cancelled',
       },
     });
-    expect(outcome).not.toHaveProperty('requestSessionId');
-    await h.executor.close();
-  });
-
-  test('leaves a late result without a session when the result carries no echo', async () => {
-    const h = harness({ timeoutMs: 5000 });
-    const server = await started(h);
-
-    const outcomePromise = h.executor.execute(
-      request({ requestId: 'req-1', sessionId: 'entry-1' }),
-    );
-    await h.executor.cancel('req-1', 'TRANSPORT_CLOSED');
-    await outcomePromise;
-
-    server.send(successMessage('req-1', 1, 'late'));
-    await flushMicrotasks();
-
-    // The result carries no echo, so it names no Session; the pending entry is
-    // gone, so correlation falls back to the stable requestId.
-    const late = h.logs().find((line) => line.msg === 'late result discarded');
-    expect(late).toBeDefined();
-    expect(late).not.toHaveProperty('sessionId');
+    expectNoWireFields(outcome);
     await h.executor.close();
   });
 
@@ -390,7 +359,7 @@ describe('IpcExecutor result', () => {
       result: 'welcome',
       sessionChange: { type: 'bind', sessionId: 'bound-1' },
     });
-    expect(firstOutcome).not.toHaveProperty('requestSessionId');
+    expectNoWireFields(firstOutcome);
 
     const second = h.executor.execute(request({ requestId: 'req-2' }));
     server.send({
@@ -406,15 +375,11 @@ describe('IpcExecutor result', () => {
       ok: false,
       error: { code: 'NOT_ENOUGH_GOLD', message: 'you cannot afford that' },
     });
-    expect(secondOutcome).not.toHaveProperty('requestSessionId');
+    expectNoWireFields(secondOutcome);
     await h.executor.close();
   });
 
-  test('works without a logger option, using the default stdout logger', async () => {
-    // The default must be observable: an executor that is
-    // silent unless the caller injects a logger leaves crash, replay and
-    // shutdown events invisible in the documented minimal setup. This asserts
-    // the default is usable; the stdout side effect is the intended behaviour.
+  test('starts and completes a request without an explicit logger', async () => {
     const server = new FakeServerProcess({ autoCloseOnShutdown: true });
     const executor = new IpcExecutor({
       spawn: () => server.handle,

@@ -112,9 +112,6 @@ describe('IpcExecutor timeout', () => {
       result: 'too late',
       sessionChange: { type: 'bind', sessionId: 's-late' },
     });
-    expect(h.logs().some((line) => line.msg === 'late result discarded')).toBe(
-      true,
-    );
     expect(
       h
         .logs()
@@ -177,63 +174,57 @@ describe('IpcExecutor timeout', () => {
     await h.executor.close();
   });
 
-  test('a late result does not settle the request a second time', async () => {
+  test('discards rather than accepts an unbound result after timeout', async () => {
     const h = harness({ timeoutMs: 30 });
     const server = await started(h);
-    let settles = 0;
-
-    const pending = h.executor
-      .execute(request({ requestId: 'req-1' }))
-      .then((value) => {
-        settles += 1;
-        return value;
-      });
+    const pending = h.executor.execute(request({ requestId: 'req-1' }));
     advance(30);
     const outcome = await pending;
+    const timeout = { ...failureOf(outcome) };
+    expect(timeout.code).toBe('FRAMEWORK_TIMEOUT');
 
-    expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
+    // A settled promise cannot reveal a second acceptance. Observe only the
+    // logs produced by the late delivery, not the timeout that preceded it.
+    const before = h.logs().length;
     server.send(successMessage('req-1', 1, 'too late'));
-
-    expect(settles).toBe(1);
-    // Still the timeout: the late result must not replace the settled outcome.
-    expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
-    // An unbound result has no session to report: absence must stay absence,
-    // not become an empty string.
-    const late = h.logs().find((line) => line.msg === 'late result discarded');
-    expect(late).toBeDefined();
-    expect(late).not.toHaveProperty('sessionId');
+    expect(failureOf(outcome)).toEqual(timeout);
+    const added = h.logs().slice(before);
+    expect(added.filter((line) => line.msg === 'result received')).toHaveLength(
+      0,
+    );
+    const late = added.filter((line) => line.msg === 'late result discarded');
+    expect(late).toHaveLength(1);
+    expect(late[0]).toMatchObject({
+      level: 'debug',
+      requestId: 'req-1',
+      reason: 'request-not-buffered',
+    });
+    expect(late[0]).not.toHaveProperty('sessionId');
     await h.executor.close();
   });
 
-  test('takes the backend ceiling when it is below the portal ceiling', async () => {
-    const h = harness({ timeoutMs: 1000 });
-    const server = await started(h, 30);
+  test.each([
+    [1000, 30, 30],
+    [25, 60_000, 25],
+  ] as const)(
+    'uses the lower ceiling (Portal %i ms, Server %i ms) to time out at %i ms',
+    async (portalMs, serverMs, expiryMs) => {
+      const h = harness({ timeoutMs: portalMs });
+      const server = await started(h, serverMs);
 
-    const pending = h.executor.execute(request({ requestId: 'req-1' }));
-    advance(30);
-    const outcome = await pending;
+      const pending = h.executor.execute(request({ requestId: 'req-1' }));
+      advance(expiryMs - 1);
+      expect(Bun.peek.status(pending)).toBe('pending');
+      advance(1);
+      const outcome = await pending;
 
-    expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
-    const timeoutMs = requestMessages(server)[0]?.timeoutMs;
-    expect(timeoutMs).toBeGreaterThan(0);
-    expect(timeoutMs).toBeLessThanOrEqual(30);
-    await h.executor.close();
-  });
-
-  test('keeps the portal ceiling when it is below the backend ceiling', async () => {
-    const h = harness({ timeoutMs: 25 });
-    const server = await started(h, 60_000);
-
-    const pending = h.executor.execute(request({ requestId: 'req-1' }));
-    advance(25);
-    const outcome = await pending;
-
-    expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
-    const timeoutMs = requestMessages(server)[0]?.timeoutMs;
-    expect(timeoutMs).toBeGreaterThan(0);
-    expect(timeoutMs).toBeLessThanOrEqual(25);
-    await h.executor.close();
-  });
+      expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
+      const timeoutMs = requestMessages(server)[0]?.timeoutMs;
+      expect(timeoutMs).toBeGreaterThan(0);
+      expect(timeoutMs).toBeLessThanOrEqual(expiryMs);
+      await h.executor.close();
+    },
+  );
 
   test('a later server cannot extend an existing deadline', async () => {
     const lost = Promise.withResolvers<void>();
