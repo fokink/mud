@@ -146,59 +146,67 @@ describe('ConnectionLayer shutdown', () => {
     ]);
   });
 
-  test('drains an in-flight request before closing the executor', async () => {
-    const order: string[] = [];
-    const gate = Promise.withResolvers<void>();
-    const entered = Promise.withResolvers<void>();
-    const executor = shutdownExecutor({
-      execute: async () => {
-        order.push('execute.start');
-        entered.resolve();
-        await gate.promise;
-        order.push('execute.end');
-        return { ok: true, result: 'done' };
-      },
-      close: () => {
-        order.push('executor.close');
-        return Promise.resolve();
-      },
-    });
-    const scripted = scriptedTransport(order);
-    const layer = new ConnectionLayer({
-      transport: scripted.transport,
-      executor,
-      logger: silentLogger(),
-    });
-    await layer.start();
-    const { connection, sent } = fakeConnection('c1');
-    await layer.onConnect(connection);
+  test.each(['before', 'after'] as const)(
+    'drains the first request when stop is called %s execution starts',
+    async (timing) => {
+      const order: string[] = [];
+      const gate = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const executor = shutdownExecutor({
+        execute: async () => {
+          order.push('execute.start');
+          entered.resolve();
+          await gate.promise;
+          order.push('execute.end');
+          return { ok: true, result: 'done' };
+        },
+        close: () => {
+          order.push('executor.close');
+          return Promise.resolve();
+        },
+      });
+      const scripted = scriptedTransport(order);
+      const layer = new ConnectionLayer({
+        transport: scripted.transport,
+        executor,
+        logger: silentLogger(),
+      });
+      await layer.start();
+      const { connection, sent } = fakeConnection('c1');
+      await layer.onConnect(connection);
 
-    const request = layer.onMessage(connection, '{"id":"r1","method":"work"}');
-    await entered.promise;
-    const stopping = layer.stop();
-    try {
-      await nextTurn();
-      expect(Bun.peek.status(stopping)).toBe('pending');
-      expect(order).toEqual(['transport.start', 'execute.start']);
-    } finally {
-      gate.resolve();
-      await Promise.all([request, stopping]);
-    }
+      // The first request stays queued until this stack unwinds.
+      const request = layer.onMessage(
+        connection,
+        '{"id":"r1","method":"work"}',
+      );
+      if (timing === 'after') await entered.promise;
+      const stopping = layer.stop();
+      try {
+        if (timing === 'before') {
+          expect(order).toEqual(['transport.start']);
+        } else {
+          await nextTurn();
+          expect(Bun.peek.status(stopping)).toBe('pending');
+          expect(order).toEqual(['transport.start', 'execute.start']);
+        }
+      } finally {
+        gate.resolve();
+        await Promise.all([request, stopping]);
+      }
 
-    // The request settles before storage closes, so no write lands after it.
-    expect(order).toEqual([
-      'transport.start',
-      'execute.start',
-      'execute.end',
-      'executor.close',
-      'transport.stop',
-    ]);
-    expect(JSON.parse(sent[0] ?? '{}')).toEqual({
-      id: 'r1',
-      ok: true,
-      result: 'done',
-    });
-  });
+      expect(sent.map(parseFrame)).toEqual([
+        { id: 'r1', ok: true, result: 'done' },
+      ]);
+      expect(order).toEqual([
+        'transport.start',
+        'execute.start',
+        'execute.end',
+        'executor.close',
+        'transport.stop',
+      ]);
+    },
+  );
 
   test('a stop re-entered from the stopping signal shares one synchronous drain', async () => {
     const gate = Promise.withResolvers<void>();
@@ -368,6 +376,8 @@ describe('ConnectionLayer shutdown', () => {
     await layer.start();
 
     const stopping = layer.stop();
+    const settled = Promise.allSettled([stopping]);
+    let outcome: PromiseSettledResult<void>;
     try {
       await closeEntered.promise;
       await advanceTimersByTime(closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS - 1);
@@ -382,9 +392,10 @@ describe('ConnectionLayer shutdown', () => {
       ).toEqual([]);
     } finally {
       closeGate.resolve();
-      await stopping;
+      [outcome] = await settled;
     }
 
+    expect(outcome).toEqual({ status: 'fulfilled', value: undefined });
     expect(serverStopped).toEqual(['terminated']);
     expect(order).toEqual([
       'transport.start',

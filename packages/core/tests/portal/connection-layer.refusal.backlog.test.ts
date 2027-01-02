@@ -42,11 +42,13 @@ function refusalCloseFailures(
   );
 }
 
-async function fillInputQueue(h: ReturnType<typeof sessionHarness>) {
+async function startHangingRequest(h: ReturnType<typeof sessionHarness>) {
   const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
   await h.executing;
-  const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
-  return [running, queued];
+  // Don't yield between queuing `wait` and the first refusal or event backlog close.
+  const queueWait = () =>
+    h.transport.receive('c1', '{"id":"wait","method":"work"}');
+  return { running, queueWait };
 }
 
 describe('ConnectionLayer refusal writes', () => {
@@ -59,7 +61,8 @@ describe('ConnectionLayer refusal writes', () => {
       closes.push(reason);
       throw new Error('close threw');
     };
-    const replies = await fillInputQueue(h);
+    const { running, queueWait } = await startHangingRequest(h);
+    const replies = [running, queueWait()];
     const held: HeldSends[] = [];
     try {
       await holdRefusals(
@@ -172,7 +175,8 @@ describe('ConnectionLayer refusal writes', () => {
       if (defer) {
         h.transport.deferCloseReport('c1');
       }
-      const replies = await fillInputQueue(h);
+      const { running, queueWait } = await startHangingRequest(h);
+      const replies = [running, queueWait()];
       const held: HeldSends[] = [];
 
       try {
@@ -296,7 +300,8 @@ describe('ConnectionLayer refusal writes', () => {
     // The event backlog close fails, so input keeps arriving on a connection
     // the layer is already closing, and any later close attempt is logged.
     h.transport.failClose('c1', new Error('socket already gone'));
-    const replies = await fillInputQueue(h);
+    const { running, queueWait } = await startHangingRequest(h);
+    const replies = [running, queueWait()];
     h.deliver(connectionEvent('e:0'));
     h.deliver(connectionEvent('e:1'));
     expect(eventBacklogDisconnects(h.logs())).toHaveLength(1);
@@ -352,7 +357,8 @@ describe('ConnectionLayer refusal writes', () => {
     // The close fails, so input keeps arriving after the bound closed the
     // connection, and a second close attempt would be logged.
     h.transport.failClose('c1', new Error('socket already gone'));
-    const requests = await fillInputQueue(h);
+    const { running, queueWait } = await startHangingRequest(h);
+    const requests = [running, queueWait()];
     const held: HeldSends[] = [];
     const refusals: Promise<void>[] = [];
 

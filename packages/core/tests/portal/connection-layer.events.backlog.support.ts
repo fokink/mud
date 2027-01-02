@@ -83,13 +83,19 @@ export async function overflowConnectionQueue(
 }
 
 /** Only e:1 and e:2 fill the Session queue: e:0 already owns the writer. */
-export async function fillSessionQueue(h: BoundHarness, payload: unknown) {
+export async function prepareSessionQueue(h: BoundHarness, payload: unknown) {
   const held = h.holdWriter();
   void h.deliver(sessionEvent('e:0', payload));
   await held.waitForWrite();
-  void h.deliver(sessionEvent('e:1', payload));
-  void h.deliver(sessionEvent('e:2', payload));
-  return held;
+  return {
+    held,
+    // Keep the fill synchronous so health() or e:3 observes the charge
+    // before a microtask can make delayed accounting look correct.
+    fillSessionQueue: () => {
+      void h.deliver(sessionEvent('e:1', payload));
+      void h.deliver(sessionEvent('e:2', payload));
+    },
+  };
 }
 
 export function connectionEvent(

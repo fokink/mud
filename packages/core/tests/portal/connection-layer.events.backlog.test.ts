@@ -8,9 +8,9 @@ import {
   connectionEvent,
   disconnectLines,
   eventBytes,
-  fillSessionQueue,
   frameLabels,
   overflowConnectionQueue,
+  prepareSessionQueue,
   sessionEvent,
   sessionHarness,
   twoFrameBounds,
@@ -113,7 +113,8 @@ describe('ConnectionLayer event backlog bounds', () => {
       const limits = bounds(frameBytes);
       await using resources = new AsyncDisposableStack();
       const h = await boundBacklogHarness(resources, limits);
-      const held = await fillSessionQueue(h, payload);
+      const { held, fillSessionQueue } = await prepareSessionQueue(h, payload);
+      fillSessionQueue();
       await h.deliver(sessionEvent('e:3', payload));
 
       // The Session queue has no connection of its own, so the holder is the

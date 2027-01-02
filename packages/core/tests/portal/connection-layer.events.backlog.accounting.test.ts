@@ -10,7 +10,7 @@ import {
   boundBacklogHarness,
   connectionEvent,
   eventBytes,
-  fillSessionQueue,
+  prepareSessionQueue,
   sessionEvent,
   sessionHarness,
   twoFrameBounds,
@@ -24,7 +24,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     const h = await boundBacklogHarness(resources, twoFrameBounds);
     expect(h.layer.health().eventBacklog).toEqual(EMPTY_BACKLOG);
 
-    const held = await fillSessionQueue(h, payload);
+    const { held, fillSessionQueue } = await prepareSessionQueue(h, payload);
+    fillSessionQueue();
 
     // e:0 is in c1's connection queue (one writing frame), e:1 and e:2 are
     // still in the Session's own queue: the Session contributes frames and

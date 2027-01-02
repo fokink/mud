@@ -204,11 +204,11 @@ function assertInvariants(router: SessionRouter, model: RoutingModel): void {
 
 function assertPendingCounts(
   router: SessionRouter,
-  runningSession?: string,
+  expected?: ReadonlyMap<string, number>,
 ): void {
   for (const sessionId of SESSIONS) {
     expect(router.pendingCount(sessionId), `barriers for ${sessionId}`).toBe(
-      sessionId === runningSession ? 1 : 0,
+      expected?.get(sessionId) ?? 0,
     );
   }
 }
@@ -227,25 +227,59 @@ function failWithSequence(
 
 describe('SessionRouter model', () => {
   test('100 random bind/unbind/release sequences match the inverse maps', async () => {
+    const completed = [];
     for (let sequence = 0; sequence < 100; sequence += 1) {
       const seed = Math.imul(sequence + 1, 0x9e3779b1) >>> 0;
       const random = mulberry32(seed);
       const router = createRouter();
       const model = new RoutingModel();
-      const events: string[] = [];
-      for (let step = 0; step < 200; step += 1) {
-        const event = randomEvent(random);
-        events.push(describeEvent(event));
-        try {
+      const events: Event[] = [];
+      const pending = new Map<string, number>();
+      // Each bind adds a distinct terminal. Yielding here would clear it before the next event.
+      try {
+        for (let step = 0; step < 200; step += 1) {
+          const event = randomEvent(random);
+          events.push(event);
           applyEvent(router, model, event);
           assertMatches(router, model);
           assertInvariants(router, model);
-          // Routes change synchronously; bind's resolved terminal clears in a microtask.
-          await Promise.resolve();
-          assertPendingCounts(router);
-        } catch (error) {
-          failWithSequence(error, seed, events);
+          if (event.kind === 'bind') {
+            const { sessionId } = event;
+            pending.set(sessionId, (pending.get(sessionId) ?? 0) + 1);
+          }
+          assertPendingCounts(router, pending);
         }
+      } catch (error) {
+        failWithSequence(error, seed, events.map(describeEvent));
+      }
+      completed.push({ router, seed, events });
+    }
+
+    await Promise.resolve();
+    for (const { router, seed, events } of completed) {
+      try {
+        assertPendingCounts(router);
+      } catch (error) {
+        failWithSequence(error, seed, events.map(describeEvent));
+      }
+    }
+
+    // Replay separately so per-step cleanup cannot mask overlapping terminals.
+    for (const { seed, events } of completed) {
+      const replay = createRouter();
+      const model = new RoutingModel();
+      const trace: string[] = [];
+      try {
+        for (const event of events) {
+          trace.push(describeEvent(event));
+          applyEvent(replay, model, event);
+          assertMatches(replay, model);
+          assertInvariants(replay, model);
+          await Promise.resolve();
+          assertPendingCounts(replay);
+        }
+      } catch (error) {
+        failWithSequence(error, seed, trace);
       }
     }
   });
@@ -264,6 +298,7 @@ describe('SessionRouter model', () => {
       await Promise.resolve();
       await Promise.resolve();
 
+      const runningBarrier = new Map([[sessionId, 1]]);
       const gate = Promise.withResolvers<void>();
       let startedSession: string | undefined;
       const running = router.run(
@@ -277,7 +312,7 @@ describe('SessionRouter model', () => {
 
       try {
         expect(startedSession).toBe(sessionId);
-        assertPendingCounts(router, sessionId);
+        assertPendingCounts(router, runningBarrier);
         for (let step = 0; step < 80; step += 1) {
           const event = randomEvent(random);
           events.push(describeEvent(event));
@@ -286,7 +321,7 @@ describe('SessionRouter model', () => {
           await Promise.resolve();
           assertMatches(router, model);
           assertInvariants(router, model);
-          assertPendingCounts(router, sessionId);
+          assertPendingCounts(router, runningBarrier);
         }
         gate.resolve();
         await running;
