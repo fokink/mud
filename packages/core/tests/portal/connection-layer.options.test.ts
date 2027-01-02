@@ -6,10 +6,12 @@ import {
 } from '../../src/portal/connection-layer-options.ts';
 import type { ConnectionLayerOptions } from '../../src/portal/connection-layer-options.ts';
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
-import { MAX_TIMER_DELAY_MS } from '../../src/shared/validation.ts';
 import type { Transport } from '../../src/transport/types.ts';
 import { FakeTransport } from '../fixtures/fake-transport.ts';
 import { scriptedExecutor } from '../support/connection-layer.ts';
+
+// Keep Bun's signed 32-bit timer limit independent of the validator under test.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 function createLayer(
   options: Partial<ConnectionLayerOptions> = {},
@@ -87,7 +89,7 @@ describe('ConnectionLayer option validation', () => {
       for (const [value, Expected] of invalid) {
         const call = () => layerWith(option, value as number);
         expect(call).toThrow(Expected);
-        expect(call).toThrow(new RegExp(option));
+        expect(call).toThrow(new RegExp(`^${option}\\b`));
         const expectedValue =
           typeof value === 'string'
             ? `string ${JSON.stringify(value)}`
@@ -123,7 +125,9 @@ describe('ConnectionLayer option validation', () => {
     ] as const) {
       const call = () => build(aboveCeiling);
       expect(call).toThrow(RangeError);
-      expect(call).toThrow(`${name} must not exceed ${MAX_TIMER_DELAY_MS}ms`);
+      expect(call).toThrow(
+        new RegExp(`^${name} must not exceed ${MAX_TIMER_DELAY_MS}ms`),
+      );
       expect(call).toThrow(new RegExp(`, got ${aboveCeiling}$`));
     }
     // The largest usable delay is still accepted.
