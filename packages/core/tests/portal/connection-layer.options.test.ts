@@ -89,7 +89,7 @@ describe('ConnectionLayer option validation', () => {
       for (const [value, Expected] of invalid) {
         const call = () => layerWith(option, value as number);
         expect(call).toThrow(Expected);
-        expect(call).toThrow(new RegExp(`^${option}\\b`));
+        expect(call).toThrow(new RegExp(`^${RegExp.escape(option)}\\s`));
         const expectedValue =
           typeof value === 'string'
             ? `string ${JSON.stringify(value)}`
@@ -126,7 +126,9 @@ describe('ConnectionLayer option validation', () => {
       const call = () => build(aboveCeiling);
       expect(call).toThrow(RangeError);
       expect(call).toThrow(
-        new RegExp(`^${name} must not exceed ${MAX_TIMER_DELAY_MS}ms`),
+        new RegExp(
+          `^${RegExp.escape(name)} must not exceed ${MAX_TIMER_DELAY_MS}ms[\\s,]`,
+        ),
       );
       expect(call).toThrow(new RegExp(`, got ${aboveCeiling}$`));
     }

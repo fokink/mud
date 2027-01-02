@@ -41,7 +41,7 @@ describe('TelnetTransport options', () => {
         expect(create).toThrow(
           typeof value === 'number' ? RangeError : TypeError,
         );
-        expect(create).toThrow(new RegExp(`^${name}\\b`));
+        expect(create).toThrow(new RegExp(`^${RegExp.escape(name)}\\s`));
         expect(create).toThrow(
           new RegExp(`, got ${RegExp.escape(String(value))}$`),
         );
@@ -50,9 +50,16 @@ describe('TelnetTransport options', () => {
   );
 
   test('requires a nonempty string hostname', () => {
-    expect(() => new TelnetTransport({ hostname: '' })).toThrow(RangeError);
-    // @ts-expect-error JavaScript callers can pass a non-string hostname.
-    expect(() => new TelnetTransport({ hostname: 0 })).toThrow(TypeError);
+    for (const [hostname, Expected, suffix] of [
+      ['', RangeError, /, got ""$/],
+      [0, TypeError, /, got 0$/],
+    ] as const) {
+      // @ts-expect-error JavaScript callers can pass a non-string hostname.
+      const create = () => new TelnetTransport({ hostname });
+      expect(create).toThrow(Expected);
+      expect(create).toThrow(/^hostname\s/);
+      expect(create).toThrow(suffix);
+    }
   });
 
   test.each([0.25, 2 ** 31 - 1, Number.POSITIVE_INFINITY])(
@@ -77,11 +84,12 @@ describe('TelnetTransport options', () => {
       resolveTelnetTransportSettings({ maxMessageBytes }).maxQueuedBytes,
     ).toBe(maxMessageBytes);
     const maxQueuedBytes = maxMessageBytes - 1;
-    expect(
-      () => new TelnetTransport({ maxMessageBytes, maxQueuedBytes }),
-    ).toThrow(
+    const tooSmall = () =>
+      new TelnetTransport({ maxMessageBytes, maxQueuedBytes });
+    expect(tooSmall).toThrow(RangeError);
+    expect(tooSmall).toThrow(
       new RegExp(
-        String.raw`^maxQueuedBytes \(${maxQueuedBytes}\) .*\bmaxMessageBytes \(${maxMessageBytes}\)$`,
+        String.raw`^maxQueuedBytes \(${maxQueuedBytes}\) .*\smaxMessageBytes \(${maxMessageBytes}\)$`,
       ),
     );
   });
