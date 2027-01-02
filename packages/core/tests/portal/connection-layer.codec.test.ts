@@ -13,6 +13,14 @@ import {
   sessionHarness,
 } from '../support/connection-layer.ts';
 
+async function receiveInvalidJson(resources: AsyncDisposableStack) {
+  const h = await harness();
+  resources.defer(() => h.layer.stop());
+  h.transport.connect('c1');
+  await h.transport.receive('c1', 'not json');
+  return h;
+}
+
 describe('ConnectionLayer codec', () => {
   test('uses an injected codec instead of JSON', async () => {
     const { transport, dispatcher } = await harness({
@@ -70,10 +78,8 @@ describe('ConnectionLayer codec', () => {
   });
 
   test('answers invalid JSON with INVALID_ENVELOPE and an empty id', async () => {
-    const { transport } = await harness();
-    transport.connect('c1');
-
-    await transport.receive('c1', 'not json');
+    await using resources = new AsyncDisposableStack();
+    const { transport } = await receiveInvalidJson(resources);
 
     const frame = lastFrame(transport, 'c1');
     expect(frame.id).toBe('');
@@ -162,7 +168,12 @@ describe('ConnectionLayer codec', () => {
       ]);
       expect(minted).toBe(0);
       expect(controlled.requests).toEqual([]);
-      for (const line of logs()) {
+      const entries = logs();
+      const codes = entries.map((entry) => entry.code);
+      expect(codes).toContain('FRAMEWORK_QUEUE_FULL');
+      expect(codes).toContain('INVALID_ENVELOPE');
+      expect(codes).toContain('FRAMEWORK_SHUTDOWN');
+      for (const line of entries) {
         expect(line).not.toHaveProperty('clientRequestId');
         expect(line).not.toHaveProperty('requestId');
       }
@@ -187,10 +198,8 @@ describe('ConnectionLayer codec', () => {
   });
 
   test('logs a rejected envelope at warn with its length', async () => {
-    const { transport, logs } = await harness();
-    transport.connect('c1');
-
-    await transport.receive('c1', 'not json');
+    await using resources = new AsyncDisposableStack();
+    const { logs } = await receiveInvalidJson(resources);
 
     const rejected = logs().filter(
       (entry) => entry.code === 'INVALID_ENVELOPE',

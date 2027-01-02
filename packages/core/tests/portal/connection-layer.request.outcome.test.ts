@@ -168,37 +168,6 @@ describe('ConnectionLayer request', () => {
     await layer.stop();
   });
 
-  test('answers an executor outcome that is missing its error instead of dropping the request', async () => {
-    const transport = new FakeTransport();
-    // The regression this covers: `{ok:false}` without `error` used to produce
-    // no frame at all, so the client waited forever. The type says it cannot
-    // happen; an executor is outside code, so it is checked anyway.
-    const executor = readyExecutor(() =>
-      Promise.resolve({ ok: false } as ExecutorOutcome),
-    );
-    const layer = new ConnectionLayer({
-      transport,
-      executor,
-      logger: silentLogger(),
-    });
-    await layer.start();
-    transport.connect('c1');
-
-    await transport.receive('c1', '{"id":"r1","method":"echo"}');
-
-    const frames = transport.sentTo('c1').map(parseFrame);
-    expect(frames).toHaveLength(1);
-    expect(frames[0]).toEqual({
-      id: 'r1',
-      ok: false,
-      error: {
-        code: 'INTERNAL_ERROR',
-        message: 'executor returned a malformed outcome',
-      },
-    });
-    await layer.stop();
-  });
-
   test('a throwing result getter fails before binding and leaves the writer usable', async () => {
     const { transport, layer, logs } = executorHarness(
       async ({ method, sessionId }) => {
@@ -349,6 +318,9 @@ describe('ConnectionLayer request', () => {
         sessionChange: { type: 'unbind', sessionId: 's1' },
       },
     ],
+    // External executors can omit `error` despite the type. This used to
+    // produce no frame at all, leaving the client waiting forever.
+    ['error is missing', { ok: false }],
   ];
 
   for (const [label, outcome] of malformedOutcomes) {

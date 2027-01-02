@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test';
-import { Buffer } from 'node:buffer';
 
 import { parseFrame } from '@fokink/mud-test-support';
 
@@ -8,38 +7,25 @@ import {
   dropLines,
 } from '../support/connection-layer.events.ts';
 import {
+  boundBacklogHarness,
   connectionEvent,
+  eventBytes,
+  prepareSessionQueue,
   sessionEvent,
   sessionHarness,
+  twoFrameBounds,
 } from './connection-layer.events.backlog.support.ts';
 
 describe('ConnectionLayer event backlog bounds', () => {
   test('reports every event buffer and counts only backlog disconnects', async () => {
     const payload = { text: 'held' };
-    const frameBytes = Buffer.byteLength(
-      JSON.stringify({
-        kind: 'event',
-        eventId: 'e:0',
-        event: 'note',
-        payload,
-      }),
-      'utf8',
-    );
-    const h = sessionHarness({
-      maxQueuedEvents: 2,
-      maxQueuedEventBytes: 1_000_000,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
+    const frameBytes = eventBytes('e:0', payload);
+    await using resources = new AsyncDisposableStack();
+    const h = await boundBacklogHarness(resources, twoFrameBounds);
     expect(h.layer.health().eventBacklog).toEqual(EMPTY_BACKLOG);
 
-    const held = h.transport.holdSends('c1');
-    void h.deliver(sessionEvent('e:0', payload));
-    await held.entered;
-    void h.deliver(sessionEvent('e:1', payload));
-    void h.deliver(sessionEvent('e:2', payload));
+    const { held, fillSessionQueue } = await prepareSessionQueue(h, payload);
+    fillSessionQueue();
 
     // e:0 is in c1's connection queue (one writing frame), e:1 and e:2 are
     // still in the Session's own queue: the Session contributes frames and
@@ -103,10 +89,7 @@ describe('ConnectionLayer event backlog bounds', () => {
 
   test('reports one discard summary at shutdown without counting backlog disconnects', async () => {
     const payload = { text: 'held' };
-    const frameBytes = Buffer.byteLength(
-      JSON.stringify({ kind: 'event', eventId: 'e:1', event: 'note', payload }),
-      'utf8',
-    );
+    const frameBytes = eventBytes('e:1', payload);
     const h = sessionHarness({ maxQueuedEvents: 100 });
     await h.layer.start();
     h.transport.connect('c1');

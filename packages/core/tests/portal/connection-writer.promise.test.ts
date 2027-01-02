@@ -10,8 +10,26 @@ import { sessionHarness } from '../support/connection-layer.ts';
 // neither this lookup nor the VM dependency belongs in core production code.
 const vm = process.getBuiltinModule('node:vm');
 
-function crossRealmPromise(source: string): Promise<void> {
-  return vm.runInContext(source, vm.createContext()) as Promise<void>;
+function crossRealmPromise(
+  source: string,
+  context = vm.createContext(),
+): Promise<void> {
+  return vm.runInContext(source, context) as Promise<void>;
+}
+
+function foreignPromiseFixture() {
+  const context = vm.createContext();
+  const send = crossRealmPromise('Promise.resolve()', context);
+  const owner = vm.runInContext('Promise.prototype', context) as object;
+  const constructorDescriptor = Object.getOwnPropertyDescriptor(
+    owner,
+    'constructor',
+  );
+  const ctor = constructorDescriptor?.value;
+  if (constructorDescriptor === undefined || typeof ctor !== 'function') {
+    throw new Error('missing foreign Promise constructor');
+  }
+  return { context, send, owner, ctor, constructorDescriptor };
 }
 
 interface SendCase {
@@ -304,29 +322,24 @@ async function expectOrderedFailure({
 }
 
 describe('connection writer promise status', () => {
-  test('recognizes settled native promises from another realm', () => {
-    const fulfilled = crossRealmPromise('Promise.resolve()');
-    const rejected = crossRealmPromise(
-      'Promise.reject(new Error("cross realm rejection"))',
-    );
-    void rejected.catch(() => undefined);
+  for (const { kind, source } of [
+    { kind: 'native promises', source: 'Promise' },
+    {
+      kind: 'Promise subclasses',
+      source: 'class SendPromise extends Promise {}\nSendPromise',
+    },
+  ]) {
+    test(`recognizes settled ${kind} from another realm`, () => {
+      const fulfilled = crossRealmPromise(`${source}.resolve()`);
+      const rejected = crossRealmPromise(
+        `${source}.reject(new Error("cross realm rejection"))`,
+      );
+      void rejected.catch(() => undefined);
 
-    expect(sendStatus(fulfilled)).toBe('fulfilled');
-    expect(sendStatus(rejected)).toBe('rejected');
-  });
-
-  test('recognizes settled Promise subclasses from another realm', () => {
-    const fulfilled = crossRealmPromise(
-      'class SendPromise extends Promise {}\nSendPromise.resolve()',
-    );
-    const rejected = crossRealmPromise(
-      'class SendPromise extends Promise {}\nSendPromise.reject(new Error("cross realm rejection"))',
-    );
-    void rejected.catch(() => undefined);
-
-    expect(sendStatus(fulfilled)).toBe('fulfilled');
-    expect(sendStatus(rejected)).toBe('rejected');
-  });
+      expect(sendStatus(fulfilled)).toBe('fulfilled');
+      expect(sendStatus(rejected)).toBe('rejected');
+    });
+  }
 
   for (const kind of ['instance', 'subclass'] as const) {
     for (const state of ['fulfilled', 'rejected'] as const) {
@@ -604,11 +617,7 @@ describe('connection writer promise status', () => {
   }
 
   test('identity probing does not read constructor name or length accessors', () => {
-    const context = vm.createContext({});
-    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
-    const owner = vm.runInContext('Promise.prototype', context) as object;
-    const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
-    if (typeof ctor !== 'function') throw new Error('missing foreign Promise');
+    const { send, ctor } = foreignPromiseFixture();
     const originals = new Map<PropertyKey, PropertyDescriptor | undefined>();
     let reads = 0;
     for (const key of ['name', 'length'] as const) {
@@ -636,15 +645,7 @@ describe('connection writer promise status', () => {
   test.each(['getter', 'method'] as const)(
     'identity probing ignores a throwing bind %s on the foreign constructor',
     (kind) => {
-      const context = vm.createContext({});
-      const send = vm.runInContext(
-        'Promise.resolve()',
-        context,
-      ) as Promise<void>;
-      const owner = vm.runInContext('Promise.prototype', context) as object;
-      const ctor = Object.getOwnPropertyDescriptor(owner, 'constructor')?.value;
-      if (typeof ctor !== 'function')
-        throw new Error('missing foreign Promise');
+      const { send, ctor } = foreignPromiseFixture();
       const originalBind = Object.getOwnPropertyDescriptor(ctor, 'bind');
       let calls = 0;
       function trap(): never {
@@ -696,9 +697,7 @@ describe('connection writer promise status', () => {
   });
 
   test('rechecks a foreign intrinsic across getter and bound-then replacements', () => {
-    const context = vm.createContext({});
-    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
-    const owner = vm.runInContext('Promise.prototype', context) as object;
+    const { send, owner } = foreignPromiseFixture();
     const original = Object.getOwnPropertyDescriptor(owner, 'then');
     if (original === undefined || !Object.hasOwn(original, 'value')) {
       throw new Error('missing foreign then');
@@ -762,13 +761,11 @@ describe('connection writer promise status', () => {
   });
 
   test('does not cache identity after replacing a foreign constructor', () => {
-    const context = vm.createContext({});
-    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
-    const owner = vm.runInContext('Promise.prototype', context) as object;
-    const original = Object.getOwnPropertyDescriptor(owner, 'constructor');
-    if (original === undefined || typeof original.value !== 'function') {
-      throw new Error('missing foreign Promise constructor');
-    }
+    const {
+      send,
+      owner,
+      constructorDescriptor: original,
+    } = foreignPromiseFixture();
     const replacement = Promise.bind(null);
     Object.defineProperty(replacement, 'name', {
       configurable: true,
@@ -809,17 +806,12 @@ describe('connection writer promise status', () => {
   test.each(['direct', 'indirect', 'revoked'] as const)(
     'rejects a %s constructor proxy without invoking its traps',
     (kind) => {
-      const context = vm.createContext({});
-      const send = vm.runInContext(
-        'Promise.resolve()',
-        context,
-      ) as Promise<void>;
-      const owner = vm.runInContext('Promise.prototype', context) as object;
-      const original = Object.getOwnPropertyDescriptor(owner, 'constructor');
-      const ctor = original?.value;
-      if (original === undefined || typeof ctor !== 'function') {
-        throw new Error('missing foreign Promise constructor');
-      }
+      const {
+        send,
+        owner,
+        ctor,
+        constructorDescriptor: original,
+      } = foreignPromiseFixture();
       let traps = 0;
       const trap = () => {
         traps += 1;
@@ -859,11 +851,12 @@ describe('connection writer promise status', () => {
   );
 
   test('returns pending for a non-constructible native-looking constructor', () => {
-    const context = vm.createContext({});
-    const send = vm.runInContext('Promise.resolve()', context) as Promise<void>;
-    const owner = vm.runInContext('Promise.prototype', context) as object;
-    const original = Object.getOwnPropertyDescriptor(owner, 'constructor');
-    if (original === undefined) throw new Error('missing foreign constructor');
+    const {
+      context,
+      send,
+      owner,
+      constructorDescriptor: original,
+    } = foreignPromiseFixture();
     const arrow = vm.runInContext('(() => {})', context) as Function;
     Object.defineProperty(arrow, 'name', {
       configurable: true,

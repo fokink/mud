@@ -5,11 +5,14 @@ import { nextTurn, withDeadline } from '@fokink/mud-test-support';
 import { BACKLOG_CLOSED_REASON } from '../../src/portal/connection-state.ts';
 import { dropLines } from '../support/connection-layer.events.ts';
 import {
+  boundBacklogHarness,
   connectionEvent,
   disconnectLines,
   frameLabels,
+  overflowConnectionQueue,
   sessionEvent,
   sessionHarness,
+  twoFrameBounds,
 } from './connection-layer.events.backlog.support.ts';
 
 describe('ConnectionLayer event backlog bounds', () => {
@@ -223,22 +226,15 @@ describe('ConnectionLayer event backlog bounds', () => {
   });
 
   test('drops the frames still queued behind the overflow with a backlog reason', async () => {
-    const h = sessionHarness({
-      maxQueuedEvents: 2,
-      maxQueuedEventBytes: 1_000_000,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
-    // e:0 is held on the wire, e:1 fills the queue, e:2 overflows it. The close
-    // then aborts the queue, so e:1 is dropped unwritten.
-    const held = h.transport.holdSends('c1');
-    void h.deliver(connectionEvent('e:0'));
-    const queued = h.deliver(connectionEvent('e:1'));
-    await held.entered;
-    await h.deliver(connectionEvent('e:2'));
-    await queued;
+    await using resources = new AsyncDisposableStack();
+    const h = await boundBacklogHarness(resources, twoFrameBounds);
+    const { held, queued } = await overflowConnectionQueue(h, 'x');
+    // Closing must drop e:1 even while e:0 is still on the wire.
+    await withDeadline(
+      queued,
+      1000,
+      'overflow did not settle the queued event',
+    );
 
     const drops = dropLines(h.logs());
     expect(drops).toHaveLength(1);

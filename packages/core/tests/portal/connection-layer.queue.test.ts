@@ -10,6 +10,39 @@ import {
   sessionWaitEntered,
 } from './connection-layer.queue.support.ts';
 
+async function overflowInputQueue() {
+  const { transport, dispatcher, layer } = await harness({
+    maxQueuedPerConnection: 2,
+    timeoutMs: 5000,
+  });
+  const gate = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  try {
+    dispatcher.register(
+      'work',
+      async (_ctx, payload) => {
+        calls.push(String(payload));
+        await gate.promise;
+        return payload;
+      },
+      { access: 'public' },
+    );
+    transport.connect('c1');
+
+    const pending = [
+      transport.receive('c1', '{"id":"r0","method":"work","payload":"a"}'),
+      transport.receive('c1', '{"id":"r1","method":"work","payload":"b"}'),
+      transport.receive('c1', '{"id":"r2","method":"work","payload":"c"}'),
+    ];
+    gate.resolve();
+    await Promise.all(pending);
+    return { frames: transport.sentTo('c1').map(parseFrame), calls };
+  } finally {
+    gate.resolve();
+    await layer.stop();
+  }
+}
+
 describe('ConnectionLayer bounded input queue', () => {
   test('malformed frames consume the same bounded backlog without changing reply order or session binding', async () => {
     const { transport, dispatcher, layer, logs } = await harness({
@@ -138,32 +171,7 @@ describe('ConnectionLayer bounded input queue', () => {
   });
 
   test('refuses a request with FRAMEWORK_QUEUE_FULL instead of executing it', async () => {
-    const { transport, dispatcher } = await harness({
-      maxQueuedPerConnection: 2,
-      timeoutMs: 5000,
-    });
-    const gate = Promise.withResolvers<void>();
-    const calls: string[] = [];
-    dispatcher.register(
-      'work',
-      async (_ctx, payload) => {
-        calls.push(String(payload));
-        await gate.promise;
-        return payload;
-      },
-      { access: 'public' },
-    );
-    transport.connect('c1');
-
-    const pending = [
-      transport.receive('c1', '{"id":"r0","method":"work","payload":"a"}'),
-      transport.receive('c1', '{"id":"r1","method":"work","payload":"b"}'),
-      transport.receive('c1', '{"id":"r2","method":"work","payload":"c"}'),
-    ];
-    gate.resolve();
-    await Promise.all(pending);
-
-    const frames = transport.sentTo('c1').map(parseFrame);
+    const { frames, calls } = await overflowInputQueue();
     const refused = frames.find((frame) => frame.id === 'r2');
     expect(refused?.ok).toBe(false);
     expect(refused?.error).toMatchObject({ code: 'FRAMEWORK_QUEUE_FULL' });
@@ -173,30 +181,7 @@ describe('ConnectionLayer bounded input queue', () => {
   });
 
   test('still executes the requests that were already queued', async () => {
-    const { transport, dispatcher } = await harness({
-      maxQueuedPerConnection: 2,
-      timeoutMs: 5000,
-    });
-    const gate = Promise.withResolvers<void>();
-    dispatcher.register(
-      'work',
-      async (_ctx, payload) => {
-        await gate.promise;
-        return payload;
-      },
-      { access: 'public' },
-    );
-    transport.connect('c1');
-
-    const pending = [
-      transport.receive('c1', '{"id":"r0","method":"work","payload":"a"}'),
-      transport.receive('c1', '{"id":"r1","method":"work","payload":"b"}'),
-      transport.receive('c1', '{"id":"r2","method":"work","payload":"c"}'),
-    ];
-    gate.resolve();
-    await Promise.all(pending);
-
-    const frames = transport.sentTo('c1').map(parseFrame);
+    const { frames } = await overflowInputQueue();
     expect(frames.find((frame) => frame.id === 'r0')).toEqual({
       id: 'r0',
       ok: true,
@@ -303,8 +288,8 @@ describe('ConnectionLayer bounded input queue', () => {
     );
     transport.connect('c1');
 
-    // One executing plus a thousand waiting fills the documented default;
-    // the requests after that must be refused, not queued without bound.
+    // All 1,002 requests arrive before the writer's first microtask. The first
+    // 1,000 fill the waiting queue, so the last two must be refused.
     const pending: Promise<void>[] = [];
     for (let index = 0; index < 1002; index += 1) {
       pending.push(

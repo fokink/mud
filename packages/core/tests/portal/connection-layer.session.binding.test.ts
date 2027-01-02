@@ -5,6 +5,75 @@ import { withFakeTimers } from '@fokink/mud-test-support';
 import { harness, lastFrame } from '../support/connection-layer.ts';
 import { registerSessionBinding } from '../support/dispatcher.ts';
 
+const failureModes = ['failed', 'timed-out'] as const;
+
+function protectedAfterFailedChange(
+  method: 'login' | 'logout',
+  mode: (typeof failureModes)[number],
+) {
+  const unbind = method === 'logout';
+  return withFakeTimers(async () => {
+    const timeoutMs = 20;
+    const { transport, dispatcher, layer } = await harness(
+      mode === 'timed-out' ? { timeoutMs } : {},
+    );
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const handlerDone = Promise.withResolvers<void>();
+    try {
+      if (unbind) registerSessionBinding(dispatcher, 'login', 's1');
+      dispatcher.register(
+        method,
+        async (ctx) => {
+          if (unbind) ctx.unbindSession();
+          else ctx.bindSession(mode === 'failed' ? 'half-made' : 'too-late');
+          if (mode === 'failed') throw new Error(`${method} refused`);
+          entered.resolve();
+          await release.promise;
+          handlerDone.resolve();
+          return unbind ? 'bye' : 'late';
+        },
+        { access: 'public', mayChangeSession: true },
+      );
+      dispatcher.register('protected', async (ctx) => ctx.sessionId ?? null);
+      transport.connect('c1');
+
+      if (unbind) {
+        await transport.receive('c1', '{"id":"1","method":"login"}');
+      }
+      const id = unbind ? '2' : '1';
+      const change = transport.receive('c1', JSON.stringify({ id, method }));
+      if (mode === 'timed-out') {
+        await entered.promise;
+        vi.advanceTimersByTime(timeoutMs);
+      }
+      await change;
+      if (mode === 'timed-out') {
+        // Check the route only after the handler has returned past its deadline.
+        release.resolve();
+        await handlerDone.promise;
+      }
+      expect(lastFrame(transport, 'c1')).toMatchObject({
+        id,
+        ok: false,
+        error: {
+          code: mode === 'failed' ? 'INTERNAL_ERROR' : 'FRAMEWORK_TIMEOUT',
+        },
+      });
+
+      const protectedId = unbind ? '3' : '2';
+      await transport.receive(
+        'c1',
+        JSON.stringify({ id: protectedId, method: 'protected' }),
+      );
+      return lastFrame(transport, 'c1');
+    } finally {
+      release.resolve();
+      await layer.stop();
+    }
+  });
+}
+
 describe('ConnectionLayer session routing', () => {
   test('a successful unbind removes the route before the next request', async () => {
     const { transport, dispatcher, layer } = await harness();
@@ -46,122 +115,21 @@ describe('ConnectionLayer session routing', () => {
     await layer.stop();
   });
 
-  test.each(['failed', 'timed-out'] as const)(
-    'a %s unbind keeps the route',
-    async (mode) => {
-      await withFakeTimers(async () => {
-        const { transport, dispatcher, layer } =
-          mode === 'timed-out'
-            ? await harness({ timeoutMs: 20 })
-            : await harness();
-        const entered = Promise.withResolvers<void>();
-        const release = Promise.withResolvers<void>();
-        const handlerDone = Promise.withResolvers<void>();
-        registerSessionBinding(dispatcher, 'login', 's1');
-        dispatcher.register(
-          'logout',
-          async (ctx) => {
-            ctx.unbindSession();
-            if (mode === 'failed') {
-              throw new Error('logout refused');
-            }
-            entered.resolve();
-            await release.promise;
-            handlerDone.resolve();
-            return 'bye';
-          },
-          { access: 'public', mayChangeSession: true },
-        );
-        dispatcher.register('protected', async (ctx) => ctx.sessionId ?? null);
-        transport.connect('c1');
+  test.each(failureModes)('a %s unbind keeps the route', async (mode) => {
+    expect(await protectedAfterFailedChange('logout', mode)).toEqual({
+      id: '3',
+      ok: true,
+      result: 's1',
+    });
+  });
 
-        await transport.receive('c1', '{"id":"1","method":"login"}');
-        const logout = transport.receive('c1', '{"id":"2","method":"logout"}');
-        if (mode === 'timed-out') {
-          await entered.promise;
-          vi.advanceTimersByTime(20);
-        }
-        await logout;
-        if (mode === 'timed-out') {
-          // The handler returns after the deadline; only successful requests
-          // apply their session changes.
-          release.resolve();
-          await handlerDone.promise;
-        }
-        expect(lastFrame(transport, 'c1')).toMatchObject({
-          id: '2',
-          ok: false,
-          error: {
-            code: mode === 'failed' ? 'INTERNAL_ERROR' : 'FRAMEWORK_TIMEOUT',
-          },
-        });
-
-        await transport.receive('c1', '{"id":"3","method":"protected"}');
-        expect(lastFrame(transport, 'c1')).toEqual({
-          id: '3',
-          ok: true,
-          result: 's1',
-        });
-        await layer.stop();
-      });
-    },
-  );
-
-  test.each(['failed', 'timed-out'] as const)(
+  test.each(failureModes)(
     'a %s bind leaves the connection unbound',
     async (mode) => {
-      await withFakeTimers(async () => {
-        const { transport, dispatcher, layer } =
-          mode === 'timed-out'
-            ? await harness({ timeoutMs: 20 })
-            : await harness();
-        const entered = Promise.withResolvers<void>();
-        const release = Promise.withResolvers<void>();
-        const handlerDone = Promise.withResolvers<void>();
-        dispatcher.register(
-          'login',
-          async (ctx) => {
-            ctx.bindSession(mode === 'failed' ? 'half-made' : 'too-late');
-            if (mode === 'failed') {
-              throw new Error('login refused');
-            }
-            entered.resolve();
-            await release.promise;
-            handlerDone.resolve();
-            return 'late';
-          },
-          { access: 'public', mayChangeSession: true },
-        );
-        dispatcher.register('protected', async (ctx) => ctx.sessionId ?? null);
-        transport.connect('c1');
-
-        const login = transport.receive('c1', '{"id":"1","method":"login"}');
-        if (mode === 'timed-out') {
-          await entered.promise;
-          vi.advanceTimersByTime(20);
-        }
-        await login;
-        if (mode === 'timed-out') {
-          release.resolve();
-          await handlerDone.promise;
-        }
-        expect(lastFrame(transport, 'c1')).toMatchObject({
-          id: '1',
-          ok: false,
-          error: {
-            code: mode === 'failed' ? 'INTERNAL_ERROR' : 'FRAMEWORK_TIMEOUT',
-          },
-        });
-
-        await transport.receive('c1', '{"id":"2","method":"protected"}');
-        // The failure is reported, and no route outlived it: the later request
-        // entered without a Session and the gate refused it.
-        expect(lastFrame(transport, 'c1')).toMatchObject({
-          id: '2',
-          ok: false,
-          error: { code: 'AUTH_REQUIRED' },
-        });
-        await layer.stop();
+      expect(await protectedAfterFailedChange('login', mode)).toMatchObject({
+        id: '2',
+        ok: false,
+        error: { code: 'AUTH_REQUIRED' },
       });
     },
   );
@@ -202,6 +170,11 @@ describe('ConnectionLayer session routing', () => {
 
     await transport.receive('c1', '{"id":"1","method":"login"}');
     await transport.receive('c1', '{"id":"2","method":"sneaky-bind"}');
+    expect(lastFrame(transport, 'c1')).toEqual({
+      id: '2',
+      ok: true,
+      result: 'swallowed',
+    });
     await transport.receive('c1', '{"id":"3","method":"protected"}');
     expect(lastFrame(transport, 'c1')).toEqual({
       id: '3',
@@ -210,6 +183,11 @@ describe('ConnectionLayer session routing', () => {
     });
 
     await transport.receive('c1', '{"id":"4","method":"sneaky-unbind"}');
+    expect(lastFrame(transport, 'c1')).toEqual({
+      id: '4',
+      ok: true,
+      result: 'swallowed',
+    });
     await transport.receive('c1', '{"id":"5","method":"protected"}');
     expect(lastFrame(transport, 'c1')).toEqual({
       id: '5',

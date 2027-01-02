@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn, rejectionOf, silentLogger } from '@fokink/mud-test-support';
+import {
+  advanceTimersByTime,
+  nextTurn,
+  parseFrame,
+  rejectionOf,
+  silentLogger,
+} from '@fokink/mud-test-support';
 
+import type { Logger } from '../../src/logging/types.ts';
+import { EXECUTOR_CLOSE_SLACK_MS } from '../../src/portal/connection-layer-options.ts';
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import { closeBudget } from '../../src/shared/budget.ts';
 import type { RequestExecutor } from '../../src/shared/executor.ts';
@@ -39,6 +47,24 @@ function shutdownLayer(
     logger,
   });
   return { layer, logs, stopCalls };
+}
+
+function rejectingShutdownLayer(
+  logger: Logger,
+  executorFailure: Error,
+  transportFailure: Error,
+) {
+  let closes = 0;
+  const executor = shutdownExecutor({
+    close: () => {
+      closes += 1;
+      return Promise.reject(executorFailure);
+    },
+  });
+  const { transport, failStop, stopCalls } = scriptedTransport([]);
+  failStop(transportFailure);
+  const layer = new ConnectionLayer({ transport, executor, logger });
+  return { layer, closeCalls: () => closes, stopCalls };
 }
 
 function heldTransport() {
@@ -95,11 +121,23 @@ describe('ConnectionLayer shutdown', () => {
       logger: silentLogger(),
     });
     await layer.start();
-    const { connection } = fakeConnection('c1');
+    const { connection, sent } = fakeConnection('c1');
     await layer.onConnect(connection);
 
-    await layer.stop();
+    const stopping = layer.stop();
+    await layer.onMessage(connection, '{"id":"late","method":"work"}');
+    await stopping;
 
+    expect(sent.map(parseFrame)).toEqual([
+      {
+        id: 'late',
+        ok: false,
+        error: {
+          code: 'FRAMEWORK_SHUTDOWN',
+          message: 'connection layer is shutting down',
+        },
+      },
+    ]);
     expect(order).toEqual([
       'executor.start',
       'transport.start',
@@ -108,46 +146,67 @@ describe('ConnectionLayer shutdown', () => {
     ]);
   });
 
-  test('drains an in-flight request before closing the executor', async () => {
-    const order: string[] = [];
-    const gate = Promise.withResolvers<void>();
-    const executor = shutdownExecutor({
-      execute: async () => {
-        order.push('execute.start');
-        await gate.promise;
-        order.push('execute.end');
-        return { ok: true, result: 'done' };
-      },
-      close: () => {
-        order.push('executor.close');
-        return Promise.resolve();
-      },
-    });
-    const scripted = scriptedTransport(order);
-    const layer = new ConnectionLayer({
-      transport: scripted.transport,
-      executor,
-      logger: silentLogger(),
-    });
-    await layer.start();
-    const { connection, sent } = fakeConnection('c1');
-    await layer.onConnect(connection);
+  test.each(['before', 'after'] as const)(
+    'drains the first request when stop is called %s execution starts',
+    async (timing) => {
+      const order: string[] = [];
+      const gate = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const executor = shutdownExecutor({
+        execute: async () => {
+          order.push('execute.start');
+          entered.resolve();
+          await gate.promise;
+          order.push('execute.end');
+          return { ok: true, result: 'done' };
+        },
+        close: () => {
+          order.push('executor.close');
+          return Promise.resolve();
+        },
+      });
+      const scripted = scriptedTransport(order);
+      const layer = new ConnectionLayer({
+        transport: scripted.transport,
+        executor,
+        logger: silentLogger(),
+      });
+      await layer.start();
+      const { connection, sent } = fakeConnection('c1');
+      await layer.onConnect(connection);
 
-    const request = layer.onMessage(connection, '{"id":"r1","method":"work"}');
-    const stopping = layer.stop();
-    gate.resolve();
-    await Promise.all([request, stopping]);
+      // The first request stays queued until this stack unwinds.
+      const request = layer.onMessage(
+        connection,
+        '{"id":"r1","method":"work"}',
+      );
+      if (timing === 'after') await entered.promise;
+      const stopping = layer.stop();
+      try {
+        if (timing === 'before') {
+          expect(order).toEqual(['transport.start']);
+        } else {
+          await nextTurn();
+          expect(Bun.peek.status(stopping)).toBe('pending');
+          expect(order).toEqual(['transport.start', 'execute.start']);
+        }
+      } finally {
+        gate.resolve();
+        await Promise.all([request, stopping]);
+      }
 
-    // The request settles before storage closes, so no write lands after it.
-    expect(order.indexOf('execute.end')).toBeLessThan(
-      order.indexOf('executor.close'),
-    );
-    expect(JSON.parse(sent[0] ?? '{}')).toEqual({
-      id: 'r1',
-      ok: true,
-      result: 'done',
-    });
-  });
+      expect(sent.map(parseFrame)).toEqual([
+        { id: 'r1', ok: true, result: 'done' },
+      ]);
+      expect(order).toEqual([
+        'transport.start',
+        'execute.start',
+        'execute.end',
+        'executor.close',
+        'transport.stop',
+      ]);
+    },
+  );
 
   test('a stop re-entered from the stopping signal shares one synchronous drain', async () => {
     const gate = Promise.withResolvers<void>();
@@ -302,8 +361,9 @@ describe('ConnectionLayer shutdown', () => {
     const serverStopped: string[] = [];
     const closeEntered = Promise.withResolvers<void>();
     const closeGate = Promise.withResolvers<void>();
+    const closeBudgetMs = 200;
     const executor = shutdownExecutor({
-      closeBudgetMs: 200,
+      closeBudgetMs,
       close: async () => {
         order.push('executor.close.start');
         closeEntered.resolve();
@@ -316,10 +376,12 @@ describe('ConnectionLayer shutdown', () => {
     await layer.start();
 
     const stopping = layer.stop();
+    const settled = Promise.allSettled([stopping]);
+    let outcome: PromiseSettledResult<void>;
     try {
       await closeEntered.promise;
-      vi.advanceTimersByTime(120);
-      await nextTurn();
+      await advanceTimersByTime(closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS - 1);
+      expect(Bun.peek.status(stopping)).toBe('pending');
       expect(order).toEqual(['transport.start', 'executor.close.start']);
       expect(
         logs().filter(
@@ -330,9 +392,10 @@ describe('ConnectionLayer shutdown', () => {
       ).toEqual([]);
     } finally {
       closeGate.resolve();
-      await stopping;
+      [outcome] = await settled;
     }
 
+    expect(outcome).toEqual({ status: 'fulfilled', value: undefined });
     expect(serverStopped).toEqual(['terminated']);
     expect(order).toEqual([
       'transport.start',
@@ -390,18 +453,41 @@ describe('ConnectionLayer shutdown', () => {
 
   test('propagates executor close failure only after the transport is stopped', async () => {
     const failure = new Error('server refused to die');
+    const closeEntered = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
     const executor = shutdownExecutor({
       closeBudgetMs: 30,
-      close: () => Promise.reject(failure),
+      close: () => {
+        closeEntered.resolve();
+        return closing.promise;
+      },
     });
     const { layer, logs, stopCalls } = shutdownLayer(executor, 20);
     await layer.start();
 
-    const error = await rejectionOf(layer.stop());
+    const stopping = layer.stop();
+    const rejected = rejectionOf(stopping);
+    let error: Error;
+    try {
+      await closeEntered.promise;
+      // The layer's 20ms timeout must not truncate the executor's 30ms budget.
+      await advanceTimersByTime(20);
+      expect(Bun.peek.status(stopping)).toBe('pending');
+      expect(stopCalls()).toBe(0);
+      expect(
+        logs().filter(
+          (entry) =>
+            entry.msg ===
+            'executor close did not settle before the shutdown timeout',
+        ),
+      ).toEqual([]);
+    } finally {
+      closing.reject(failure);
+      error = await rejected;
+    }
     expect(error).toBe(failure);
     expect(stopCalls()).toBe(1);
 
-    // 20ms own timeout is below the 30ms budget, so the budget wins.
     const failed = logs().find(
       (entry) => entry.msg === 'executor close failed',
     );
@@ -411,20 +497,11 @@ describe('ConnectionLayer shutdown', () => {
   test('preserves both close failures and repeats the same failed shutdown without closing again', async () => {
     const executorFailure = new Error('server refused to die');
     const transportFailure = new Error('socket refused to close');
-    let closes = 0;
-    const executor = shutdownExecutor({
-      close: () => {
-        closes += 1;
-        return Promise.reject(executorFailure);
-      },
-    });
-    const scripted = scriptedTransport([]);
-    scripted.failStop(transportFailure);
-    const layer = new ConnectionLayer({
-      transport: scripted.transport,
-      executor,
-      logger: silentLogger(),
-    });
+    const { layer, closeCalls, stopCalls } = rejectingShutdownLayer(
+      silentLogger(),
+      executorFailure,
+      transportFailure,
+    );
     await layer.start();
 
     const failure = await rejectionOf(layer.stop());
@@ -433,23 +510,18 @@ describe('ConnectionLayer shutdown', () => {
       errors: [executorFailure, transportFailure],
     });
     expect(await rejectionOf(layer.stop())).toBe(failure);
-    expect(closes).toBe(1);
-    expect(scripted.stopCalls()).toBe(1);
+    expect(closeCalls()).toBe(1);
+    expect(stopCalls()).toBe(1);
   });
 
   test('keeps the original executor and transport errors in order when both reject', async () => {
     const executorFailure = new Error('executor close failed');
     const transportFailure = new Error('transport stop failed');
-    const executor = shutdownExecutor({
-      close: () => Promise.reject(executorFailure),
-    });
-    const { transport, failStop } = scriptedTransport([]);
-    failStop(transportFailure);
-    const layer = new ConnectionLayer({
-      transport,
-      executor,
-      logger: layerLogs().logger,
-    });
+    const { layer } = rejectingShutdownLayer(
+      layerLogs().logger,
+      executorFailure,
+      transportFailure,
+    );
     await layer.start();
 
     const failure = await rejectionOf(layer.stop());

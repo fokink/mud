@@ -18,6 +18,16 @@ function manualClock(start = 0): {
   };
 }
 
+function sessionDropHarness() {
+  const { logger, lines } = recordingLogger();
+  const clock = manualClock();
+  const log = new EventDropLog({ logger, now: clock.now });
+  const drop = (eventId: string): void => {
+    log.record({ eventId }, 'no connection holds the session', 'session', 's1');
+  };
+  return { lines, clock, log, drop };
+}
+
 describe('EventDropLog', () => {
   test('logs the first drop at once with the event that was dropped', () => {
     const { logger, lines } = recordingLogger();
@@ -92,9 +102,22 @@ describe('EventDropLog', () => {
       'connection',
       'c1',
     );
+    // Same kind and id as a, same reason and id as c.
+    log.record(
+      { eventId: 'd' },
+      'target connection is not available',
+      'session',
+      'c1',
+    );
 
-    expect(lines).toHaveLength(3);
-    expect(lines.map((line) => line.fields.eventId)).toEqual(['a', 'b', 'c']);
+    expect(lines).toHaveLength(4);
+    expect(lines.map((line) => line.fields.eventId)).toEqual([
+      'a',
+      'b',
+      'c',
+      'd',
+    ]);
+    expect(lines.map((line) => line.fields.droppedTotal)).toEqual([1, 1, 1, 1]);
   });
 
   test('reports the next drop at once after a quiet interval', () => {
@@ -133,17 +156,7 @@ describe('EventDropLog', () => {
   });
 
   test('resets after log silence even when unlogged drops keep arriving', () => {
-    const { logger, lines } = recordingLogger();
-    const clock = manualClock();
-    const log = new EventDropLog({ logger, now: clock.now });
-    const drop = (eventId: string): void => {
-      log.record(
-        { eventId },
-        'no connection holds the session',
-        'session',
-        's1',
-      );
-    };
+    const { lines, clock, drop } = sessionDropHarness();
     for (let i = 0; i < 8; i += 1) {
       drop(`initial:${i}`);
     }
@@ -226,17 +239,7 @@ describe('EventDropLog', () => {
   test('writes a folded batch QUIET_RESET_MS after drops stop', () => {
     vi.useFakeTimers();
     try {
-      const { logger, lines } = recordingLogger();
-      const clock = manualClock();
-      const log = new EventDropLog({ logger, now: clock.now });
-      const drop = (eventId: string): void => {
-        log.record(
-          { eventId },
-          'no connection holds the session',
-          'session',
-          's1',
-        );
-      };
+      const { lines, clock, log, drop } = sessionDropHarness();
       for (let i = 0; i < 3; i += 1) {
         drop(`e:${i}`);
       }

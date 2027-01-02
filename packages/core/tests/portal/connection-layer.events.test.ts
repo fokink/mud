@@ -15,6 +15,7 @@ import {
   sessionEvent,
 } from '../support/connection-layer.events.ts';
 import type { FrameSource } from '../support/connection-layer.events.ts';
+import type { SessionHarness } from '../support/connection-layer.ts';
 import { sessionHarness } from '../support/connection-layer.ts';
 import {
   flushMicrotasks,
@@ -186,19 +187,23 @@ function frameLabels(source: FrameSource, connectionId: string): string[] {
   });
 }
 
+async function holdFirstOfTwoEvents(h: SessionHarness) {
+  await h.layer.start();
+  h.transport.connect('c1');
+  await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
+
+  // The transport holds e:0 while e:1 waits in the connection's event queue.
+  const held = h.transport.holdSends('c1');
+  h.deliver(roomEvent('e:0'));
+  h.deliver(roomEvent('e:1'));
+  await held.entered;
+  return held;
+}
+
 describe('ConnectionLayer event write scheduling', () => {
   test('a request result overtakes an event still waiting and the event follows', async () => {
     const h = sessionHarness();
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
-    // The first event is handed to the transport and held there; the second
-    // stays in the connection's event queue.
-    const held = h.transport.holdSends('c1');
-    h.deliver(roomEvent('e:0'));
-    h.deliver(roomEvent('e:1'));
-    await held.entered;
+    const held = await holdFirstOfTwoEvents(h);
 
     const request = h.transport.receive('c1', '{"id":"r1","method":"work"}');
     await flushMicrotasks();
@@ -220,14 +225,7 @@ describe('ConnectionLayer event write scheduling', () => {
 
   test('gives the event queue one turn between request completions', async () => {
     const h = sessionHarness();
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
-    const held = h.transport.holdSends('c1');
-    h.deliver(roomEvent('e:0'));
-    h.deliver(roomEvent('e:1'));
-    await held.entered;
+    const held = await holdFirstOfTwoEvents(h);
 
     const first = h.transport.receive('c1', '{"id":"r1","method":"work"}');
     const second = h.transport.receive('c1', '{"id":"r2","method":"work"}');
@@ -254,14 +252,7 @@ describe('ConnectionLayer event write scheduling', () => {
     // A budget far beyond the test deadline: only an implementation that
     // drained events at shutdown could take this long.
     const h = sessionHarness({ shutdownTimeoutMs: 60_000 });
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
-    const held = h.transport.holdSends('c1');
-    h.deliver(roomEvent('e:0'));
-    h.deliver(roomEvent('e:1'));
-    await held.entered;
+    const held = await holdFirstOfTwoEvents(h);
     // The transport cannot be read once stopped, so the frames written so far
     // are captured here: e:0 is on the wire, e:1 is still in the queue.
     expect(frameLabels(h.transport, 'c1')).toEqual(['bind', 'e:0']);

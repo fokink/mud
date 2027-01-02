@@ -15,7 +15,7 @@ import { sessionHarness } from '../support/layer-harness.ts';
 
 function broadcast(
   eventId: string,
-  sessionIds: string[],
+  sessionIds: readonly string[],
   payload: unknown = 'hi',
 ): ServerEvent {
   return {
@@ -43,19 +43,29 @@ class CountingEventCodec implements Codec {
   }
 }
 
+async function bindBroadcastTargets(
+  resources: AsyncDisposableStack,
+  codec?: Codec,
+) {
+  const h = sessionHarness({
+    sessionOf: (method) =>
+      method === 'bind1' ? 's1' : method === 'bind2' ? 's2' : undefined,
+    codec,
+  });
+  await h.layer.start();
+  resources.defer(() => h.layer.stop());
+  h.transport.connect('c1');
+  h.transport.connect('c2');
+  await h.transport.receive('c1', '{"id":"1","method":"bind1"}');
+  await h.transport.receive('c2', '{"id":"2","method":"bind2"}');
+  return h;
+}
+
 describe('ConnectionLayer broadcast delivery', () => {
   test('encodes one shared frame for a broadcast across its targets', async () => {
+    await using resources = new AsyncDisposableStack();
     const codec = new CountingEventCodec();
-    const h = sessionHarness({
-      sessionOf: (method) =>
-        method === 'bind1' ? 's1' : method === 'bind2' ? 's2' : undefined,
-      codec,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    h.transport.connect('c2');
-    await h.transport.receive('c1', '{"id":"1","method":"bind1"}');
-    await h.transport.receive('c2', '{"id":"2","method":"bind2"}');
+    const h = await bindBroadcastTargets(resources, codec);
     await tick();
     const before = codec.eventEncodes;
 
@@ -75,15 +85,8 @@ describe('ConnectionLayer broadcast delivery', () => {
   });
 
   test('keeps emission order per connection across successive broadcasts', async () => {
-    const h = sessionHarness({
-      sessionOf: (method) =>
-        method === 'bind1' ? 's1' : method === 'bind2' ? 's2' : undefined,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    h.transport.connect('c2');
-    await h.transport.receive('c1', '{"id":"1","method":"bind1"}');
-    await h.transport.receive('c2', '{"id":"2","method":"bind2"}');
+    await using resources = new AsyncDisposableStack();
+    const h = await bindBroadcastTargets(resources);
 
     h.deliver(broadcast('b:0', ['s1', 's2'], 'first'));
     h.deliver(broadcast('b:1', ['s1', 's2'], 'second'));
@@ -111,51 +114,48 @@ describe('ConnectionLayer broadcast delivery', () => {
     ).toEqual(['b:0', 'b:0']);
   });
 
-  test('drops a broadcast per target when no holder exists', async () => {
+  test.each([
+    {
+      title: 'drops a broadcast per target when no holder exists',
+      targets: ['s9', 's10'],
+      secondTotal: 1,
+    },
+    {
+      title:
+        'folds duplicate unheld targets into one drop bucket in arrival order',
+      targets: ['s9', 's9'],
+      secondTotal: 2,
+    },
+  ])('$title', async ({ targets, secondTotal }) => {
     const h = sessionHarness();
     await h.layer.start();
-    h.transport.connect('c1');
+    try {
+      h.transport.connect('c1');
+      h.deliver(broadcast('b:0', targets));
+      await tick();
 
-    h.deliver(broadcast('b:0', ['s9', 's10']));
-    await tick();
-
-    const drops = dropLines(h.logs());
-    expect(drops).toHaveLength(2);
-    expect(drops[0]).toMatchObject({
-      eventId: 'b:0',
-      event: 'room.say',
-      targetKind: 'session',
-      sessionId: 's9',
-      reason: 'no connection holds the session',
-    });
-    expect(drops[1]).toMatchObject({
-      eventId: 'b:0',
-      targetKind: 'session',
-      sessionId: 's10',
-      reason: 'no connection holds the session',
-    });
-  });
-
-  test('folds duplicate unheld targets into one drop bucket in arrival order', async () => {
-    const h = sessionHarness();
-    await h.layer.start();
-    h.transport.connect('c1');
-
-    h.deliver(broadcast('b:0', ['s9', 's9']));
-    await tick();
-
-    const drops = dropLines(h.logs());
-    expect(drops).toHaveLength(2);
-    expect(drops[0]).toMatchObject({
-      sessionId: 's9',
-      count: 1,
-      droppedTotal: 1,
-    });
-    expect(drops[1]).toMatchObject({
-      sessionId: 's9',
-      count: 1,
-      droppedTotal: 2,
-    });
+      const drops = dropLines(h.logs());
+      const drop = {
+        eventId: 'b:0',
+        event: 'room.say',
+        targetKind: 'session',
+        reason: 'no connection holds the session',
+        count: 1,
+      };
+      expect(drops).toHaveLength(2);
+      expect(drops[0]).toMatchObject({
+        ...drop,
+        sessionId: targets[0],
+        droppedTotal: 1,
+      });
+      expect(drops[1]).toMatchObject({
+        ...drop,
+        sessionId: targets[1],
+        droppedTotal: secondTotal,
+      });
+    } finally {
+      await h.layer.stop();
+    }
   });
 
   test('names the shared frame and the first target when a broadcast cannot encode', async () => {

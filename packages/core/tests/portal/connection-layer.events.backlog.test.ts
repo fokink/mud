@@ -1,34 +1,25 @@
 import { describe, expect, test } from 'bun:test';
-import { Buffer } from 'node:buffer';
 
 import { parseFrame } from '@fokink/mud-test-support';
 
 import { dropLines } from '../support/connection-layer.events.ts';
 import {
+  boundBacklogHarness,
   connectionEvent,
   disconnectLines,
+  eventBytes,
   frameLabels,
+  overflowConnectionQueue,
+  prepareSessionQueue,
   sessionEvent,
   sessionHarness,
+  twoFrameBounds,
 } from './connection-layer.events.backlog.support.ts';
 
 function highLines(
   lines: Record<string, unknown>[],
 ): Record<string, unknown>[] {
   return lines.filter((line) => line.code === 'EVENT_BACKLOG_HIGH');
-}
-
-/** Wire size of the event frame a test emits with payload `'x'`. */
-function eventBytes(eventId: string): number {
-  return Buffer.byteLength(
-    JSON.stringify({
-      kind: 'event',
-      eventId,
-      event: 'note',
-      payload: 'x',
-    }),
-    'utf8',
-  );
 }
 
 interface BoundCase {
@@ -44,7 +35,7 @@ const connectionBoundCases: readonly BoundCase[] = [
   {
     bound: 'frame',
     payload: 'x',
-    bounds: () => ({ maxQueuedEvents: 2, maxQueuedEventBytes: 1_000_000 }),
+    bounds: () => twoFrameBounds,
   },
   {
     bound: 'byte',
@@ -62,7 +53,7 @@ const sessionBoundCases: readonly BoundCase[] = [
   {
     bound: 'frame',
     payload: { text: 'held' },
-    bounds: () => ({ maxQueuedEvents: 2, maxQueuedEventBytes: 1_000_000 }),
+    bounds: () => twoFrameBounds,
   },
   {
     bound: 'byte',
@@ -80,28 +71,11 @@ describe('ConnectionLayer event backlog bounds', () => {
   test.each(connectionBoundCases)(
     'closes the connection at the $bound bound instead of dropping the event',
     async ({ payload, bounds }) => {
-      const frameBytes = Buffer.byteLength(
-        JSON.stringify({
-          kind: 'event',
-          eventId: 'e:0',
-          event: 'note',
-          payload,
-        }),
-        'utf8',
-      );
-      const { maxQueuedEvents, maxQueuedEventBytes } = bounds(frameBytes);
-      const h = sessionHarness({ maxQueuedEvents, maxQueuedEventBytes });
-      await h.layer.start();
-      h.transport.connect('c1');
-      await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
-      // The first event is on the wire but not settled (counted until it is);
-      // the second fills the queue, so the third is the one that overflows.
-      const held = h.transport.holdSends('c1');
-      void h.deliver(connectionEvent('e:0', payload));
-      void h.deliver(connectionEvent('e:1', payload));
-      await held.entered;
-      await h.deliver(connectionEvent('e:2', payload));
+      const frameBytes = eventBytes('e:0', payload);
+      const limits = bounds(frameBytes);
+      await using resources = new AsyncDisposableStack();
+      const h = await boundBacklogHarness(resources, limits);
+      const { held } = await overflowConnectionQueue(h, payload);
 
       // The frame is not discarded: the connection that could not accept it is
       // closed with the event-backlog reason so the client learns and reconnects.
@@ -118,8 +92,7 @@ describe('ConnectionLayer event backlog bounds', () => {
         event: 'note',
         queuedEvents: 2,
         queuedEventBytes: frameBytes * 2,
-        maxQueuedEvents,
-        maxQueuedEventBytes,
+        ...limits,
         closeReason: 'event-backlog',
       });
       expect(disconnects[0]).not.toHaveProperty('closeCode');
@@ -136,28 +109,12 @@ describe('ConnectionLayer event backlog bounds', () => {
   test.each(sessionBoundCases)(
     'closes the Session holder at the Session $bound bound',
     async ({ payload, bounds }) => {
-      const frameBytes = Buffer.byteLength(
-        JSON.stringify({
-          kind: 'event',
-          eventId: 'e:1',
-          event: 'note',
-          payload,
-        }),
-        'utf8',
-      );
-      const { maxQueuedEvents, maxQueuedEventBytes } = bounds(frameBytes);
-      const h = sessionHarness({ maxQueuedEvents, maxQueuedEventBytes });
-      await h.layer.start();
-      h.transport.connect('c1');
-      await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-
-      // e:0 is handed to c1's connection queue and held there; e:1 and e:2 fill
-      // the Session's own queue, so e:3 is the one the Session bound refuses.
-      const held = h.transport.holdSends('c1');
-      void h.deliver(sessionEvent('e:0', payload));
-      await held.entered;
-      void h.deliver(sessionEvent('e:1', payload));
-      void h.deliver(sessionEvent('e:2', payload));
+      const frameBytes = eventBytes('e:1', payload);
+      const limits = bounds(frameBytes);
+      await using resources = new AsyncDisposableStack();
+      const h = await boundBacklogHarness(resources, limits);
+      const { held, fillSessionQueue } = await prepareSessionQueue(h, payload);
+      fillSessionQueue();
       await h.deliver(sessionEvent('e:3', payload));
 
       // The Session queue has no connection of its own, so the holder is the
@@ -174,8 +131,7 @@ describe('ConnectionLayer event backlog bounds', () => {
         eventId: 'e:3',
         queuedEvents: 2,
         queuedEventBytes: frameBytes * 2,
-        maxQueuedEvents,
-        maxQueuedEventBytes,
+        ...limits,
       });
       expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
@@ -271,34 +227,40 @@ describe('ConnectionLayer event backlog bounds', () => {
   });
 });
 
+const warningFrameBytes = eventBytes('e:0', 'x');
+
+function warningHarness(
+  resources: AsyncDisposableStack,
+  thresholdFrames: number,
+) {
+  return boundBacklogHarness(resources, {
+    maxQueuedEvents: 100,
+    maxQueuedEventBytes: 1_000_000,
+    eventBacklogWarnBytes: warningFrameBytes * thresholdFrames,
+  });
+}
+
 describe('ConnectionLayer aggregate backlog warning', () => {
   test('warns once when the aggregate crosses the threshold and stays crossed', async () => {
-    const bytes = eventBytes('e:0');
-    const h = sessionHarness({
-      maxQueuedEvents: 100,
-      maxQueuedEventBytes: 1_000_000,
-      eventBacklogWarnBytes: bytes * 2,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
+    await using resources = new AsyncDisposableStack();
+    const h = await warningHarness(resources, 2);
 
     // e:0 is on the wire and held; e:1 and e:2 pile up behind it. The second
     // accepted frame is what reaches the threshold, and the third must not
     // report again.
-    const held = h.transport.holdSends('c1');
+    const held = h.holdWriter();
     void h.deliver(sessionEvent('e:0', 'x'));
     void h.deliver(sessionEvent('e:1', 'x'));
     void h.deliver(sessionEvent('e:2', 'x'));
-    await held.entered;
+    await held.waitForWrite();
 
     const warnings = highLines(h.logs());
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatchObject({
-      bytes: bytes * 2,
+      bytes: warningFrameBytes * 2,
       frames: 2,
       activeConnections: 1,
-      warnBytes: bytes * 2,
+      warnBytes: warningFrameBytes * 2,
     });
 
     // The warning is an observation: every accepted event is still written.
@@ -315,20 +277,13 @@ describe('ConnectionLayer aggregate backlog warning', () => {
   });
 
   test('rearms only after the aggregate drains to empty', async () => {
-    const bytes = eventBytes('e:0');
-    const h = sessionHarness({
-      maxQueuedEvents: 100,
-      maxQueuedEventBytes: 1_000_000,
-      eventBacklogWarnBytes: bytes * 2,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
+    await using resources = new AsyncDisposableStack();
+    const h = await warningHarness(resources, 2);
 
-    const held = h.transport.holdSends('c1');
+    const held = h.holdWriter();
     void h.deliver(sessionEvent('e:0', 'x'));
     void h.deliver(sessionEvent('e:1', 'x'));
-    await held.entered;
+    await held.waitForWrite();
     expect(highLines(h.logs())).toHaveLength(1);
 
     // Draining everything ends the episode; nothing is logged for the recovery
@@ -338,10 +293,10 @@ describe('ConnectionLayer aggregate backlog warning', () => {
     expect(h.layer.health().eventBacklog.frames).toBe(0);
     expect(highLines(h.logs())).toHaveLength(1);
 
-    const again = h.transport.holdSends('c1');
+    const again = h.holdWriter();
     void h.deliver(sessionEvent('e:2', 'x'));
     void h.deliver(sessionEvent('e:3', 'x'));
-    await again.entered;
+    await again.waitForWrite();
     expect(highLines(h.logs())).toHaveLength(2);
 
     again.release();
@@ -356,25 +311,18 @@ describe('ConnectionLayer aggregate backlog warning', () => {
   ] as const)(
     'a backlog that stays above the threshold logs once across $frames frame(s)',
     async ({ frames, thresholdFrames }) => {
-      const bytes = eventBytes('e:0');
-      const h = sessionHarness({
-        maxQueuedEvents: 100,
-        maxQueuedEventBytes: 1_000_000,
-        eventBacklogWarnBytes: bytes * thresholdFrames,
-      });
-      await h.layer.start();
-      h.transport.connect('c1');
-      await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
+      await using resources = new AsyncDisposableStack();
+      const h = await warningHarness(resources, thresholdFrames);
 
       // Every Session frame is charged to the Session queue and then to the
       // connection queue, so the total dips by one between the two calls. With a
       // rearm rule of "below the threshold" that dip would re-arm and the next add
       // would warn again, once per frame. Only draining to empty may re-arm.
-      const held = h.transport.holdSends('c1');
+      const held = h.holdWriter();
       for (let i = 0; i < frames; i += 1) {
         void h.deliver(sessionEvent(`e:${i}`, 'x'));
       }
-      await held.entered;
+      await held.waitForWrite();
       expect(highLines(h.logs())).toHaveLength(1);
 
       held.release();
@@ -387,21 +335,14 @@ describe('ConnectionLayer aggregate backlog warning', () => {
   );
 
   test('does not warn while the aggregate stays below the threshold', async () => {
-    const bytes = eventBytes('e:0');
-    const h = sessionHarness({
-      maxQueuedEvents: 100,
-      maxQueuedEventBytes: 1_000_000,
-      eventBacklogWarnBytes: bytes * 10,
-    });
-    await h.layer.start();
-    h.transport.connect('c1');
-    await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
+    await using resources = new AsyncDisposableStack();
+    const h = await warningHarness(resources, 10);
 
-    const held = h.transport.holdSends('c1');
+    const held = h.holdWriter();
     for (let i = 0; i < 5; i += 1) {
       void h.deliver(sessionEvent(`e:${i}`, 'x'));
     }
-    await held.entered;
+    await held.waitForWrite();
 
     expect(highLines(h.logs())).toEqual([]);
     held.release();

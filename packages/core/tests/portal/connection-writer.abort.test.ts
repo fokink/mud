@@ -12,18 +12,11 @@ import type { EventDeliveryHost } from '../../src/portal/event-frame.ts';
 import { EventWrite } from '../../src/portal/event-write.ts';
 import { SessionRouter } from '../../src/portal/session-router.ts';
 import { JsonCodec } from '../../src/shared/codec.ts';
-import type { ServerEvent } from '../../src/shared/events.ts';
 import type { TransportConnection } from '../../src/transport/types.ts';
-import { EMPTY_BACKLOG } from '../support/connection-layer.events.ts';
-
-function event(eventId: string): ServerEvent {
-  return {
-    eventId,
-    targets: [{ kind: 'connection', connectionId: 'c1' }],
-    event: 'room.description',
-    payload: { text: 'a cave' },
-  };
-}
+import {
+  EMPTY_BACKLOG,
+  roomEvent,
+} from '../support/connection-layer.events.ts';
 
 /**
  * A writer wired the way delivery uses it: one connection state, one writer,
@@ -115,10 +108,12 @@ describe('ConnectionWriter abort dispatch', () => {
 
     try {
       for (let index = 0; index < 20; index += 1) {
-        await deliverServerEvent(deliveryHost, {
-          ...event(`e:${index}`),
-          targets: [{ kind: 'session', sessionId: 's1' }],
-        });
+        await deliverServerEvent(
+          deliveryHost,
+          roomEvent(`e:${index}`, {
+            targets: [{ kind: 'session', sessionId: 's1' }],
+          }),
+        );
       }
       expect(offered).toHaveLength(20);
       expect(offered.every((write) => write.settledAs === 'aborted')).toBe(
@@ -149,14 +144,14 @@ describe('ConnectionWriter abort dispatch', () => {
     const queued = state.writer.enqueue(write);
     expect(queued.accepted).toBe(true);
 
-    const outcome = watchQueuedWrite(host, state, write, event('e:0'), {
+    const outcome = watchQueuedWrite(host, state, write, roomEvent('e:0'), {
       targetKind: 'connection',
       connectionId: 'c1',
     });
     expect(await outcome).toBe('aborted');
     expect(write.settledAs).toBe('aborted');
     expect(writes).toBe(0);
-    // The frame was accepted and cancelled, so the bound it charged is back.
+    // An already-aborted writer settles the frame before charging the backlog.
     expect(backlog.snapshot()).toEqual(EMPTY_BACKLOG);
   });
 
@@ -196,16 +191,22 @@ describe('ConnectionWriter abort dispatch', () => {
     });
 
     state.writer.enqueue(writing);
-    const writingWatch = watchQueuedWrite(host, state, writing, event('e:0'), {
-      targetKind: 'connection',
-      connectionId: 'c1',
-    });
+    const writingWatch = watchQueuedWrite(
+      host,
+      state,
+      writing,
+      roomEvent('e:0'),
+      {
+        targetKind: 'connection',
+        connectionId: 'c1',
+      },
+    );
     state.writer.enqueue(queuedFirst);
     const firstWatch = watchQueuedWrite(
       host,
       state,
       queuedFirst,
-      event('e:1'),
+      roomEvent('e:1'),
       { targetKind: 'connection', connectionId: 'c1' },
     );
     state.writer.enqueue(queuedSecond);
@@ -213,7 +214,7 @@ describe('ConnectionWriter abort dispatch', () => {
       host,
       state,
       queuedSecond,
-      event('e:2'),
+      roomEvent('e:2'),
       { targetKind: 'connection', connectionId: 'c1' },
     );
     await tick();

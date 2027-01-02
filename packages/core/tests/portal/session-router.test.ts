@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
+import { nextTurn } from '@fokink/mud-test-support';
+
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { SessionRouter } from '../../src/portal/session-router.ts';
 import { parseLine } from '../support/server-process.ts';
@@ -26,24 +28,56 @@ function harness(): {
   };
 }
 
+async function checkRunningBarrier(scenario: {
+  bindings: [connectionId: string, sessionId: string][];
+  whileRunning?: (router: SessionRouter) => void;
+  afterCompletion?: (router: SessionRouter) => void;
+}): Promise<void> {
+  const { router, bind } = harness();
+  bind('c1', 's1');
+  await Promise.resolve();
+  await Promise.resolve();
+  const gate = Promise.withResolvers<void>();
+  const running = router.run('c1', new AbortController().signal, async () => {
+    await gate.promise;
+  });
+  try {
+    expect(router.pendingCount('s1')).toBe(1);
+    for (const [connectionId, sessionId] of scenario.bindings) {
+      bind(connectionId, sessionId);
+    }
+    // Let the binding terminals clear without releasing the original request.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(router.pendingCount('s1')).toBe(1);
+    scenario.whileRunning?.(router);
+  } finally {
+    gate.resolve();
+    await running;
+  }
+  await Promise.resolve();
+  expect(router.pendingCount('s1')).toBe(0);
+  scenario.afterCompletion?.(router);
+}
+
 describe('SessionRouter ownership', () => {
-  test('the first binding establishes ownership', () => {
-    const { router, bind, logs } = harness();
-    bind('c1', 's1');
+  for (const { times, title } of [
+    { times: 1, title: 'the first binding establishes ownership' },
+    {
+      times: 3,
+      title: 'rebinding the same session on the same holder is idempotent',
+    },
+  ]) {
+    test(title, () => {
+      const { router, bind, logs } = harness();
+      for (let i = 0; i < times; i += 1) {
+        bind('c1', 's1');
+      }
 
-    expect(router.sessionOf('c1')).toBe('s1');
-    expect(logs().map((entry) => entry.msg)).toEqual(['session bound']);
-  });
-
-  test('rebinding the same session on the same holder is idempotent', () => {
-    const { router, bind, logs } = harness();
-    bind('c1', 's1');
-    bind('c1', 's1');
-    bind('c1', 's1');
-
-    expect(router.sessionOf('c1')).toBe('s1');
-    expect(logs().map((entry) => entry.msg)).toEqual(['session bound']);
-  });
+      expect(router.sessionOf('c1')).toBe('s1');
+      expect(logs().map((entry) => entry.msg)).toEqual(['session bound']);
+    });
+  }
 
   test('a takeover revokes the previous holder', () => {
     const { router, bind, logs } = harness();
@@ -155,80 +189,37 @@ describe('SessionRouter ownership', () => {
     ).toHaveLength(0);
   });
 
-  test('rebinding the same session does not duplicate the running barrier', async () => {
-    const { router, bind } = harness();
-    bind('c1', 's1');
-    await Promise.resolve();
-    await Promise.resolve();
-    const gate = Promise.withResolvers<void>();
-    const running = router.run('c1', new AbortController().signal, async () => {
-      await gate.promise;
-    });
-    expect(router.pendingCount('s1')).toBe(1);
+  test('rebinding the same session does not duplicate the running barrier', () =>
+    checkRunningBarrier({ bindings: [['c1', 's1']] }));
 
-    bind('c1', 's1');
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(router.pendingCount('s1')).toBe(1);
+  test('binding a new session moves the route but keeps the old barrier', () =>
+    checkRunningBarrier({
+      bindings: [['c1', 's2']],
+      whileRunning(router) {
+        expect(router.sessionOf('c1')).toBe('s2');
+        expect(router.connectionOf('s1')).toBeUndefined();
+        expect(router.pendingCount('s2')).toBe(0);
+      },
+      afterCompletion(router) {
+        expect(router.sessionOf('c1')).toBe('s2');
+      },
+    }));
 
-    gate.resolve();
-    await running;
-    await Promise.resolve();
-    expect(router.pendingCount('s1')).toBe(0);
-  });
-
-  test('binding a new session moves the route but keeps the old barrier', async () => {
-    const { router, bind } = harness();
-    bind('c1', 's1');
-    await Promise.resolve();
-    await Promise.resolve();
-    const gate = Promise.withResolvers<void>();
-    const running = router.run('c1', new AbortController().signal, async () => {
-      await gate.promise;
-    });
-    expect(router.pendingCount('s1')).toBe(1);
-
-    bind('c1', 's2');
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(router.sessionOf('c1')).toBe('s2');
-    expect(router.connectionOf('s1')).toBeUndefined();
-    expect(router.pendingCount('s1')).toBe(1);
-    expect(router.pendingCount('s2')).toBe(0);
-
-    gate.resolve();
-    await running;
-    await Promise.resolve();
-    expect(router.pendingCount('s1')).toBe(0);
-    expect(router.sessionOf('c1')).toBe('s2');
-  });
-
-  test('successive takeovers keep the original barrier', async () => {
-    const { router, bind } = harness();
-    bind('c1', 's1');
-    await Promise.resolve();
-    await Promise.resolve();
-    const gate = Promise.withResolvers<void>();
-    const running = router.run('c1', new AbortController().signal, async () => {
-      await gate.promise;
-    });
-    expect(router.pendingCount('s1')).toBe(1);
-
-    bind('c2', 's1');
-    bind('c3', 's1');
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(router.sessionOf('c3')).toBe('s1');
-    expect(router.sessionOf('c1')).toBeUndefined();
-    expect(router.sessionOf('c2')).toBeUndefined();
-    expect(router.pendingCount('s1')).toBe(1);
-
-    gate.resolve();
-    await running;
-    await Promise.resolve();
-    expect(router.pendingCount('s1')).toBe(0);
-    expect(router.sessionOf('c3')).toBe('s1');
-  });
+  test('successive takeovers keep the original barrier', () =>
+    checkRunningBarrier({
+      bindings: [
+        ['c2', 's1'],
+        ['c3', 's1'],
+      ],
+      whileRunning(router) {
+        expect(router.sessionOf('c3')).toBe('s1');
+        expect(router.sessionOf('c1')).toBeUndefined();
+        expect(router.sessionOf('c2')).toBeUndefined();
+      },
+      afterCompletion(router) {
+        expect(router.sessionOf('c3')).toBe('s1');
+      },
+    }));
 
   test('unbind releases the route but keeps the unfinished session barrier', async () => {
     const { router, bind } = harness();
@@ -248,16 +239,20 @@ describe('SessionRouter ownership', () => {
     // A different connection takes the Session while the first request is
     // still running: the terminal barrier must outlive the route.
     bind('c2', 's1');
-    let newStarted = false;
+    let oldWorkDoneAtNewStart: boolean | undefined;
     const newRun = router.run('c2', new AbortController().signal, async () => {
-      newStarted = true;
+      oldWorkDoneAtNewStart = oldWorkDone;
     });
-    await Promise.resolve();
-    expect(newStarted).toBe(false);
-
-    release.resolve();
-    await Promise.all([oldRun, newRun]);
+    try {
+      // Let the new bind's own terminal clear before checking what still blocks it.
+      await nextTurn();
+      expect(oldWorkDone).toBe(false);
+      expect(oldWorkDoneAtNewStart).toBeUndefined();
+    } finally {
+      release.resolve();
+      await Promise.all([oldRun, newRun]);
+    }
     expect(oldWorkDone).toBe(true);
-    expect(newStarted).toBe(true);
+    expect(oldWorkDoneAtNewStart).toBe(true);
   });
 });

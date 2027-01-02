@@ -1,6 +1,11 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 
-import { nextTurn, parseFrame, silentLogger } from '@fokink/mud-test-support';
+import {
+  nextTurn,
+  parseFrame,
+  silentLogger,
+  withDeadline,
+} from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
 import type {
@@ -298,26 +303,32 @@ describe('ConnectionLayer disconnect', () => {
     await layer.stop();
   });
 
-  test('a late result after the disconnect does not throw', async () => {
-    const { transport, dispatcher } = await harness();
-    const gate = Promise.withResolvers<void>();
-    dispatcher.register(
-      'pending',
-      async () => {
-        await gate.promise;
-        return 'done';
-      },
-      { access: 'public' },
-    );
-    transport.connect('c1');
+  test('a late result after the disconnect does not throw or attempt a reply', async () => {
+    const { transport, dispatcher, layer } = await harness();
+    const held = heldHandler('done');
+    try {
+      const handler = mock(held.handler);
+      dispatcher.register('pending', handler, { access: 'public' });
+      const connection = transport.connect('c1');
+      // The fake rejects closed writes before recording them in sentTo().
+      using send = spyOn(connection, 'send');
+      const inFlight = transport.receive(
+        'c1',
+        '{"id":"r1","method":"pending"}',
+      );
+      await withDeadline(held.entered, 1000, 'handler did not start');
+      await transport.disconnect('c1', 'client left');
+      held.release();
+      await inFlight;
+      await nextTurn();
 
-    const inFlight = transport.receive('c1', '{"id":"r1","method":"pending"}');
-    await transport.disconnect('c1', 'client left');
-    // The reply path must survive a connection that is already gone.
-    gate.resolve();
-    await inFlight;
-
-    expect(transport.sentTo('c1')).toHaveLength(0);
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(0);
+      expect(transport.sentTo('c1')).toHaveLength(0);
+    } finally {
+      held.release();
+      await layer.stop();
+    }
   });
 
   test('does not run a request queued on a closed connection against a same-id replacement', async () => {
@@ -393,14 +404,20 @@ describe('ConnectionLayer disconnect', () => {
 
   test('ignores messages for a connection it does not track', async () => {
     const { transport, dispatcher, layer } = await harness();
-    dispatcher.register('echo', async (_ctx, payload) => payload, {
-      access: 'public',
-    });
-    const connection = transport.connect('c1');
-    await transport.disconnect('c1');
+    try {
+      const handler = mock(async (_ctx: unknown, payload: unknown) => payload);
+      dispatcher.register('echo', handler, { access: 'public' });
+      const connection = transport.connect('c1');
+      using send = spyOn(connection, 'send');
+      await transport.disconnect('c1');
 
-    await layer.onMessage(connection, '{"id":"r1","method":"echo"}');
+      await layer.onMessage(connection, '{"id":"r1","method":"echo"}');
 
-    expect(transport.sentTo('c1')).toHaveLength(0);
+      expect(handler).toHaveBeenCalledTimes(0);
+      expect(send).toHaveBeenCalledTimes(0);
+      expect(transport.sentTo('c1')).toHaveLength(0);
+    } finally {
+      await layer.stop();
+    }
   });
 });

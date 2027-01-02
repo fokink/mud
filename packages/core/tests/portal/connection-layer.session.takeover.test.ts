@@ -79,6 +79,13 @@ describe('ConnectionLayer session routing', () => {
     try {
       await nextTurn();
       expect(started).toEqual([]);
+      held.release();
+      await next;
+      expect(lastFrame(transport, 'c3')).toEqual({
+        id: '5',
+        ok: true,
+        result: 's1',
+      });
     } finally {
       held.release();
       await Promise.all([holding, next]);
@@ -164,6 +171,13 @@ describe('ConnectionLayer session routing', () => {
 
   test('a reconnecting connection waits for the previous connection to settle', async () => {
     const { transport, layer, controlled } = sessionHarness();
+    const execute = controlled.executor.execute.bind(controlled.executor);
+    let finishedAtNextStart: string[] | undefined;
+    controlled.executor.execute = (request) => {
+      if (request.method === 'next')
+        finishedAtNextStart = [...controlled.finished];
+      return execute(request);
+    };
     await layer.start();
     transport.connect('c1');
     await transport.receive('c1', '{"id":"1","method":"bind"}');
@@ -190,11 +204,9 @@ describe('ConnectionLayer session routing', () => {
     controlled.release();
     await Promise.all([hanging, next]);
     expect(controlled.started).toEqual(['bind', 'hang', 'bind', 'next']);
-    // The handoff ordering is what matters: the old connection's work has a
-    // terminal state before the new connection's next request starts.
-    expect(controlled.finished.indexOf('hang')).toBeLessThan(
-      controlled.started.lastIndexOf('next'),
-    );
+    expect(controlled.finished).toEqual(['bind', 'bind', 'hang', 'next']);
+    // Snapshot taken before calling execute(next), not after both have settled.
+    expect(finishedAtNextStart).toEqual(['bind', 'bind', 'hang']);
     await layer.stop();
   });
 

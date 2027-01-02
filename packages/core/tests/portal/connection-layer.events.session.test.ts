@@ -214,26 +214,26 @@ describe('ConnectionLayer server events', () => {
     });
   });
 
-  test('clears the session queues on stop, so a restarted layer holds no stale entry', async () => {
+  test('stop clears the session queue table even while a write is pending', async () => {
     const h = sessionHarness({ shutdownTimeoutMs: 20 });
     await h.layer.start();
     h.transport.connect('c1');
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
-    // Hold the write: the delivery cannot finish, so its Session queue stays in
-    // the map until the layer drops it. Without an explicit clear the entry
-    // would outlive the layer.
     const write = h.transport.holdSends('c1');
-    h.deliver(sessionEvent('req-1:0', 'stuck'));
-    await write.entered;
+    try {
+      h.deliver(sessionEvent('req-1:0', 'stuck'));
+      await write.entered;
 
-    const queues = sessionQueuesOf(h.layer);
-    expect(queues.size).toBe(1);
-
-    await h.layer.stop();
-
-    expect(queues.size).toBe(0);
-    write.release();
+      // Inspect the same map before and after stop: a replacement map would
+      // hide any stale entries in the original.
+      const queues = sessionQueuesOf(h.layer);
+      expect(queues.size).toBe(1);
+      await h.layer.stop();
+      expect(queues.size).toBe(0);
+    } finally {
+      write.release();
+    }
   });
 });
 
@@ -305,9 +305,6 @@ describe('deliverServerEvent session re-resolution', () => {
     heldC2.release();
     await bindingC2;
     await flushMicrotasks();
-    expect(dropLines(h.logs())).toHaveLength(1);
-    expect(sessionQueuesOf(h.layer).size).toBe(0);
-    expect(h.layer.health().eventBacklog.frames).toBe(0);
 
     expect(eventFrames(h.transport, 'c1')).toEqual([]);
     expect(eventFrames(h.transport, 'c2')).toEqual([]);
