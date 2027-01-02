@@ -5,7 +5,7 @@ export function nextTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-/** Let async work arm its timers, then settle the effects of advancing them. */
+/** Yield to async work before and after the synchronous batch, not between timers. */
 export async function advanceTimersByTime(ms: number): Promise<void> {
   await nextTurn();
   vi.advanceTimersByTime(ms);

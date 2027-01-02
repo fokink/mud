@@ -222,5 +222,5 @@ test('does not treat environment failures as private-package rejection', async (
   const script = await readText('scripts/bump-version.sh');
   const brokenEnvironment = runBumpInIsolation(script, privateBump, true);
   expect(() => assertPrivateRejection(brokenEnvironment)).toThrow();
-  expect(brokenEnvironment.exitCode).not.toBe(2);
+  expect(brokenEnvironment.exitCode).toBe(1);
 });

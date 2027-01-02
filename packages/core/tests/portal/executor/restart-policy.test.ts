@@ -162,7 +162,7 @@ describe('RestartPolicy restart scheduling', () => {
       policy.scheduleRestart(0, launch);
       expect(calls()).toBe(0);
 
-      vi.advanceTimersByTime(1);
+      vi.advanceTimersByTime(0);
       expect(calls()).toBe(1);
     } finally {
       vi.useRealTimers();

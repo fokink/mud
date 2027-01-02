@@ -4,12 +4,17 @@ import {
   advanceTimersByTime,
   rejectionOf,
   silentLogger,
+  withDeadline,
 } from '@fokink/mud-test-support';
 
 import { spawnBunServer } from '../../src/ipc/bun-spawn.ts';
 import type { IpcMessage } from '../../src/ipc/protocol.ts';
 import { IpcExecutor } from '../../src/portal/executor/ipc-executor.ts';
-import { flushMicrotasks, readyMessage } from '../support/ipc-executor.ts';
+import {
+  flushMicrotasks,
+  readyMessage,
+  successMessage,
+} from '../support/ipc-executor.ts';
 
 interface SpawnHooks {
   ipc(message: IpcMessage): void;
@@ -17,6 +22,44 @@ interface SpawnHooks {
 }
 
 describe('Bun exit observation', () => {
+  test('drains the final result and closed before closing IPC on immediate exit', async () => {
+    // Race a small, already-written batch against exit, without a disconnect
+    // handshake or a delay that would give the parent time to read first.
+    const replies: IpcMessage[] = [
+      successMessage('final', 1, 'done'),
+      { type: 'closed', reason: 'shutdown' },
+    ];
+    const child = `
+      process.once('message', () => {
+        for (const reply of ${JSON.stringify(replies)}) process.send(reply);
+        process.exit(0);
+      });
+    `;
+    const server = spawnBunServer({ command: [process.execPath, '-e', child] });
+    const events: unknown[] = [];
+    try {
+      server.channel.onMessage((message) => events.push(message));
+      server.channel.onClose(() => events.push('close'));
+      server.channel.send({ type: 'shutdown', timeoutMs: 1000 });
+      const exit = await withDeadline(
+        server.exited,
+        2000,
+        'child did not exit',
+      );
+      expect(exit).toEqual({ code: 0, signal: null, observed: true });
+      expect(events).toEqual([...replies, 'close']);
+    } finally {
+      if (!server.lastExit()) {
+        server.kill();
+        await withDeadline(
+          server.exited,
+          2000,
+          'child did not exit after kill',
+        );
+      }
+    }
+  });
+
   test.each(['callback', 'promise'])(
     'a failed waitpid retains the writer barrier (%s first)',
     async (first) => {

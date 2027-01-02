@@ -267,11 +267,11 @@ describe('IpcExecutor restart', () => {
     await flushMicrotasks();
 
     // The streak survived, so this restart waits the 100ms base backoff. A
-    // 30s window would have reset it and restarted 1ms later.
-    vi.advanceTimersByTime(1);
+    // 30s window would have reset it and restarted immediately.
+    vi.advanceTimersByTime(99);
     await flushMicrotasks();
     expect(h.servers).toHaveLength(2);
-    vi.advanceTimersByTime(99);
+    vi.advanceTimersByTime(1);
     await flushMicrotasks();
     expect(h.servers).toHaveLength(3);
     serverAt(h, 2).send(readyMessage());
