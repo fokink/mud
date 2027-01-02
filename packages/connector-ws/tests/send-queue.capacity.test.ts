@@ -207,7 +207,9 @@ describe('SendQueue', () => {
           );
         expect(create).toThrow(Expected);
         expect(create).toThrow(new RegExp(name));
-        expect(create).toThrow(new RegExp(String(value)));
+        expect(create).toThrow(
+          new RegExp(`, got ${RegExp.escape(String(value))}$`),
+        );
       }
     }
   });
