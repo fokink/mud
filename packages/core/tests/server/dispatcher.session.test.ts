@@ -133,28 +133,32 @@ describe('Dispatcher.session', () => {
     }
   });
 
-  test('rejects a non-string session id before committing the bind', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    dispatcher.register(
-      'login',
-      async (ctx) => {
-        const loose = ctx as unknown as {
-          bindSession(sessionId: unknown): void;
-        };
-        loose.bindSession(42);
-        return 'welcome';
-      },
-      LOGIN,
-    );
+  test.each([
+    // An untyped handler can pass a number despite bindSession's string signature.
+    ['non-string', 42 as unknown as string, 'welcome'],
+    ['empty', '', null],
+  ] as const)(
+    'rejects %s session ids before committing the bind',
+    async (_kind, sessionId, result) => {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+      dispatcher.register(
+        'login',
+        async (ctx) => {
+          ctx.bindSession(sessionId);
+          return result;
+        },
+        LOGIN,
+      );
 
-    const error = await rejectionOf(
-      dispatcher.dispatch('login', null, { attemptId: 1 }),
-    );
+      const error = await rejectionOf(
+        dispatcher.dispatch('login', null, { attemptId: 1 }),
+      );
 
-    expect(error.message).toMatch(/non-empty session id/);
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
-  });
+      expect(error.message).toMatch(/non-empty session id/);
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+    },
+  );
 
   test.each(['bind', 'unbind'] as const)(
     'rejects a %s when the handler did not declare mayChangeSession',
@@ -189,27 +193,7 @@ describe('Dispatcher.session', () => {
     },
   );
 
-  test('rejects an empty session id', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    dispatcher.register(
-      'login',
-      async (ctx) => {
-        ctx.bindSession('');
-        return null;
-      },
-      LOGIN,
-    );
-
-    const error = await rejectionOf(
-      dispatcher.dispatch('login', null, { attemptId: 1 }),
-    );
-
-    expect(error.message).toMatch(/non-empty session id/);
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
-  });
-
-  test('rejects a second bind in the same request and keeps the first', async () => {
+  test('reports both ids and rolls back when a second bind error escapes', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
     dispatcher.register(

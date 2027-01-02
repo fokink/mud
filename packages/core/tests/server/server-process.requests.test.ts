@@ -7,6 +7,7 @@ import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import { heldHandler } from '../support/dispatcher.ts';
 import {
   echoRegistration,
+  expectServerTimeout,
   publicMethod,
   requestMessage,
   results,
@@ -18,27 +19,39 @@ describe('runServerProcess requests', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  test('executes a request and answers with a result', async () => {
-    const harness = startServer({
-      extensions: [{ name: 'echo', register: echoRegistration }],
-    });
-    // `startServer` already drove the handshake, so the Server is ready here.
-    await harness.ready;
-
-    harness.portal.send(requestMessage({ payload: 'ping' }));
-    await harness.received();
-
-    expect(results(harness.messages)).toEqual([
-      {
-        type: 'result',
-        requestId: 'req-1',
-        attemptId: 1,
-        ok: true,
-        result: 'ping',
-      },
-    ]);
-    await harness.stop();
-  });
+  test.each([
+    ['ping', { payload: 'ping' }],
+    ['hi', {}],
+  ] as const)(
+    'echoes %s without a session change',
+    async (expected, overrides) => {
+      const harness = startServer({
+        extensions: [{ name: 'echo', register: echoRegistration }],
+      });
+      try {
+        await harness.ready;
+        harness.portal.send(requestMessage(overrides));
+        await harness.received();
+        expect(results(harness.messages)).toEqual([
+          {
+            type: 'result',
+            requestId: 'req-1',
+            attemptId: 1,
+            ok: true,
+            result: expected,
+          },
+        ]);
+        // Parsing can hide a present-but-undefined key; check the wire object.
+        const raw = harness.messages.find(
+          (message) => isRecord(message) && message.type === 'result',
+        );
+        if (!isRecord(raw)) throw new Error('expected a raw result message');
+        expect(raw).not.toHaveProperty('sessionChange');
+      } finally {
+        await harness.stop();
+      }
+    },
+  );
 
   test('rejects a request missing only its attemptId before opening a transaction', async () => {
     let calls = 0;
@@ -258,167 +271,120 @@ describe('runServerProcess requests', () => {
     await harness.stop();
   });
 
-  test('omits the session change from the result when the handler changes nothing', async () => {
-    const harness = startServer({
-      extensions: [{ name: 'echo', register: echoRegistration }],
-    });
-    await harness.ready;
-
-    harness.portal.send(requestMessage());
-    await harness.received();
-
-    expect(results(harness.messages)).toEqual([
-      {
-        type: 'result',
-        requestId: 'req-1',
-        attemptId: 1,
-        ok: true,
-        result: 'hi',
-      },
-    ]);
-    // `requestOutcome` omits the key entirely for an unbound success, so
-    // "absent" is literally what "unbound" looks like in the result.
-    // `toBeUndefined` would also pass on a present-but-undefined key, i.e. on
-    // the shape this asserts against, so the assertion is on the key's
-    // presence.
-    const raw = harness.messages.find(
-      (message) => isRecord(message) && message.type === 'result',
-    );
-    if (!isRecord(raw)) {
-      throw new Error('expected a raw result message');
-    }
-    expect(raw).not.toHaveProperty('sessionChange');
-    await harness.stop();
-  });
-
   test('maps a request timeout to FRAMEWORK_TIMEOUT', async () => {
-    const held = heldHandler('late');
-    const harness = startServer({
-      timeoutMs: 10,
-      extensions: [publicMethod('slow', held.handler)],
-    });
-    await harness.ready;
-
-    harness.portal.send(requestMessage({ method: 'slow' }));
-    await held.entered;
-    vi.advanceTimersByTime(10);
-    await harness.received();
-
-    const [outcome] = results(harness.messages);
-    expect(outcome).toMatchObject({
-      ok: false,
-      error: { code: 'FRAMEWORK_TIMEOUT' },
-    });
-    // Let the abandoned handler settle before closing the backend.
-    held.release();
-    await harness.transactionsSettled();
-    await harness.stop();
+    await expectServerTimeout(requestMessage({ method: 'slow' }));
   });
 
-  test('ignores a request that arrives before hello', async () => {
-    // Nothing can run before `ready`, and a Portal that delivers
-    // early is out of protocol. The fault is logged instead of
-    // silently tolerated.
+  test.each([
+    ['ignores a request that arrives before hello', [{}], false],
+    [
+      'logs REQUEST_BEFORE_READY once, not once per request',
+      Array.from({ length: 5 }, (_, index) => ({
+        requestId: `req-${index}`,
+        attemptId: index + 1,
+      })),
+      false,
+    ],
+    [
+      'starts executing requests once ready, without a second warning',
+      [{ requestId: 'req-1' }],
+      true,
+    ],
+  ] as const)('%s', async (_name, early, sendHello) => {
     const harness = startServer({
       autoHello: false,
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
+    const warnings = () =>
+      harness.logs().filter((line) => line.code === 'REQUEST_BEFORE_READY');
+    try {
+      for (const overrides of early)
+        harness.portal.send(requestMessage(overrides));
+      await harness.logged('code', 'REQUEST_BEFORE_READY');
+      expect(results(harness.messages)).toEqual([]);
+      expect(warnings()).toHaveLength(1);
 
-    harness.portal.send(requestMessage());
-    await harness.logged('code', 'REQUEST_BEFORE_READY');
-
-    expect(results(harness.messages)).toEqual([]);
-    const warnings = harness
-      .logs()
-      .filter((line) => line.code === 'REQUEST_BEFORE_READY');
-    expect(warnings).toHaveLength(1);
-    await harness.stop();
-  });
-
-  test('logs REQUEST_BEFORE_READY once, not once per request', async () => {
-    // The timing fault stays diagnosable without letting the log volume track
-    // the request rate.
-    const harness = startServer({
-      autoHello: false,
-      extensions: [{ name: 'echo', register: echoRegistration }],
-    });
-
-    for (let index = 0; index < 5; index += 1) {
-      harness.portal.send(
-        requestMessage({ requestId: `req-${index}`, attemptId: index + 1 }),
-      );
+      // Disconnecting before hello exercises a different shutdown path.
+      if (!sendHello) return;
+      harness.portal.send({ type: 'hello' });
+      await harness.ready;
+      harness.portal.send(requestMessage({ requestId: 'req-2', attemptId: 2 }));
+      await harness.received();
+      expect(results(harness.messages)).toEqual([
+        {
+          type: 'result',
+          requestId: 'req-2',
+          attemptId: 2,
+          ok: true,
+          result: 'hi',
+        },
+      ]);
+      expect(warnings()).toHaveLength(1);
+    } finally {
+      await harness.stop();
     }
-    await harness.logged('code', 'REQUEST_BEFORE_READY');
-
-    expect(results(harness.messages)).toEqual([]);
-    const warnings = harness
-      .logs()
-      .filter((line) => line.code === 'REQUEST_BEFORE_READY');
-    expect(warnings).toHaveLength(1);
-    await harness.stop();
   });
 
-  test('starts executing requests once ready, without a second warning', async () => {
-    const harness = startServer({
-      autoHello: false,
-      extensions: [{ name: 'echo', register: echoRegistration }],
-    });
+  test.each([1, 2])(
+    'runs once and logs one DUPLICATE_REQUEST per attempt (same-key rounds: %d)',
+    async (rounds) => {
+      let calls = 0;
+      let held = heldHandler('done');
+      const harness = startServer({
+        extensions: [
+          publicMethod('slow', () => {
+            calls += 1;
+            return held.handler();
+          }),
+        ],
+      });
+      function send(replayCount: number) {
+        harness.portal.send(requestMessage({ method: 'slow', replayCount }));
+      }
+      function finishRound(count: number) {
+        held.release();
+        return harness.received(count);
+      }
+      const duplicates = () =>
+        harness.logs().filter((line) => line.code === 'DUPLICATE_REQUEST');
+      try {
+        await harness.ready;
+        send(0);
+        await held.entered;
+        send(1);
+        await harness.logged('code', 'DUPLICATE_REQUEST');
+        await finishRound(1);
 
-    harness.portal.send(requestMessage({ requestId: 'req-1' }));
-    await harness.logged('code', 'REQUEST_BEFORE_READY');
-    harness.portal.send({ type: 'hello' });
-    await harness.ready;
-    harness.portal.send(requestMessage({ requestId: 'req-2', attemptId: 2 }));
-    await harness.received();
+        // received(n) only waits for at least n results. Check each settlement.
+        const first = duplicates();
+        expect(calls).toBe(1);
+        expect(results(harness.messages)).toHaveLength(1);
+        expect(first).toHaveLength(1);
+        expect(first[0]?.replayCount).toBe(1);
+        if (rounds === 1) return;
 
-    expect(results(harness.messages)).toEqual([
-      {
-        type: 'result',
-        requestId: 'req-2',
-        attemptId: 2,
-        ok: true,
-        result: 'hi',
-      },
-    ]);
-    const warnings = harness
-      .logs()
-      .filter((line) => line.code === 'REQUEST_BEFORE_READY');
-    expect(warnings).toHaveLength(1);
-    await harness.stop();
-  });
-
-  test('runs the same in-flight attempt only once', async () => {
-    let calls = 0;
-    const entered = Promise.withResolvers<void>();
-    const gate = Promise.withResolvers<void>();
-    const harness = startServer({
-      extensions: [
-        publicMethod('slow', async () => {
-          calls += 1;
-          entered.resolve();
-          await gate.promise;
-          return 'done';
-        }),
-      ],
-    });
-    await harness.ready;
-
-    harness.portal.send(requestMessage({ method: 'slow', replayCount: 0 }));
-    await entered.promise;
-    harness.portal.send(requestMessage({ method: 'slow', replayCount: 1 }));
-    await harness.logged('code', 'DUPLICATE_REQUEST');
-    gate.resolve();
-    await harness.received();
-
-    expect(calls).toBe(1);
-    expect(results(harness.messages)).toHaveLength(1);
-    const duplicates = harness
-      .logs()
-      .filter((line) => line.code === 'DUPLICATE_REQUEST');
-    expect(duplicates).toHaveLength(1);
-    expect(duplicates[0]?.replayCount).toBe(1);
-    await harness.stop();
-  });
+        held = heldHandler('done');
+        send(2);
+        await held.entered;
+        send(3);
+        await harness.logged('code', 'DUPLICATE_REQUEST', 2);
+        await finishRound(2);
+        const both = duplicates();
+        expect(both).toHaveLength(2);
+        expect(both).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ requestId: 'req-1', replayCount: 1 }),
+            expect.objectContaining({ requestId: 'req-1', replayCount: 3 }),
+          ]),
+        );
+        expect(calls).toBe(2);
+        expect(results(harness.messages)).toHaveLength(2);
+      } finally {
+        held.release();
+        await harness.stop();
+      }
+    },
+  );
 
   test('logs DUPLICATE_REQUEST once per in-flight attempt, not once per replay', async () => {
     const held = heldHandler('done');
@@ -507,52 +473,5 @@ describe('runServerProcess requests', () => {
         .map((message) => message.requestId)
         .toSorted(),
     ).toEqual(requestIds.toSorted());
-  });
-
-  test('logs DUPLICATE_REQUEST again when the same attempt is replayed after settlement', async () => {
-    let calls = 0;
-    let entered = Promise.withResolvers<void>();
-    let gate = Promise.withResolvers<void>();
-    const harness = startServer({
-      extensions: [
-        publicMethod('slow', async () => {
-          calls += 1;
-          entered.resolve();
-          await gate.promise;
-          return 'done';
-        }),
-      ],
-    });
-    await harness.ready;
-
-    harness.portal.send(requestMessage({ method: 'slow', replayCount: 0 }));
-    await entered.promise;
-    harness.portal.send(requestMessage({ method: 'slow', replayCount: 1 }));
-    await harness.logged('code', 'DUPLICATE_REQUEST');
-    gate.resolve();
-    await harness.received();
-
-    entered = Promise.withResolvers<void>();
-    gate = Promise.withResolvers<void>();
-    harness.portal.send(requestMessage({ method: 'slow', replayCount: 2 }));
-    await entered.promise;
-    harness.portal.send(requestMessage({ method: 'slow', replayCount: 3 }));
-    await harness.logged('code', 'DUPLICATE_REQUEST', 2);
-    gate.resolve();
-    await harness.received(2);
-
-    const duplicates = harness
-      .logs()
-      .filter((line) => line.code === 'DUPLICATE_REQUEST');
-    expect(duplicates).toHaveLength(2);
-    expect(duplicates).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ requestId: 'req-1', replayCount: 1 }),
-        expect.objectContaining({ requestId: 'req-1', replayCount: 3 }),
-      ]),
-    );
-    expect(calls).toBe(2);
-    expect(results(harness.messages)).toHaveLength(2);
-    await harness.stop();
   });
 });

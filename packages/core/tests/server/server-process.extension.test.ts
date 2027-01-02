@@ -159,7 +159,7 @@ describe('runServerProcess extension capabilities', () => {
     });
   });
 
-  test('starts with no extensions at all and warns about it', async () => {
+  test('sends ready once without an all-skipped warning for an empty extension list', async () => {
     const harness = startServer({ extensions: [] });
     await tick();
 

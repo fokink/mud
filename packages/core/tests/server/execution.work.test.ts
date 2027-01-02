@@ -374,75 +374,49 @@ describe('Server internal work', () => {
     });
   });
 
-  test('a throwing signal getter cannot mask a work handler failure on exit', async () => {
-    const backend = new MemoryStorageBackend();
-    const { execution, logs } = harness({ backend, maxPendingWork: 1 });
-    const { signal } = new AbortController();
-    const outcome = await execution.runWork(
-      'clock',
-      () => {
-        Object.defineProperty(signal, 'aborted', {
-          get() {
-            throw new Error('signal unavailable');
-          },
-        });
-        throw new Error('handler failed');
-      },
-      { signal },
-    );
-    expect(outcome).toEqual({
-      workId: expect.any(String),
-      ok: false,
-      code: 'WORK_FAILED',
-      reason: 'handler failed',
-    });
-    expect(logs().filter((line) => line.code === 'WORK_FAILED')).toMatchObject([
-      {
-        level: 'error',
-        workId: outcome.workId,
-        extension: 'clock',
-        reason: 'handler failed',
-      },
-    ]);
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
-    expect(execution.pending.pendingWork).toBe(0);
-    expect((await execution.runWork('clock', () => undefined)).ok).toBe(true);
-  });
-
-  test('a throwing signal getter rolls back work after the handler returns normally', async () => {
-    const backend = new MemoryStorageBackend();
-    const { execution, logs } = harness({ backend, maxPendingWork: 1 });
-    const { signal } = new AbortController();
-    const outcome = await execution.runWork(
-      'clock',
-      () => {
-        Object.defineProperty(signal, 'aborted', {
-          get() {
-            throw new Error('signal unavailable');
-          },
-        });
-      },
-      { signal },
-    );
-    expect(outcome).toEqual({
-      workId: expect.any(String),
-      ok: false,
-      code: 'WORK_FAILED',
-      reason: 'signal unavailable',
-    });
-    expect(logs().filter((line) => line.code === 'WORK_FAILED')).toMatchObject([
-      {
-        level: 'error',
-        workId: outcome.workId,
-        extension: 'clock',
-        reason: 'signal unavailable',
-      },
-    ]);
-    // A post-commit signal read could report the same failure too late.
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
-    expect(execution.pending.pendingWork).toBe(0);
-    expect((await execution.runWork('clock', () => undefined)).ok).toBe(true);
-  });
+  test.each([
+    ['throws', 'handler failed'],
+    ['returns normally', 'signal unavailable'],
+  ] as const)(
+    'when the handler %s with a throwing signal getter, work rolls back with "%s"',
+    async (exit, reason) => {
+      const backend = new MemoryStorageBackend();
+      const { execution, logs } = harness({ backend, maxPendingWork: 1 });
+      const { signal } = new AbortController();
+      const outcome = await execution.runWork(
+        'clock',
+        () => {
+          Object.defineProperty(signal, 'aborted', {
+            get() {
+              throw new Error('signal unavailable');
+            },
+          });
+          if (exit === 'throws') throw new Error('handler failed');
+        },
+        { signal },
+      );
+      expect(outcome).toEqual({
+        workId: expect.any(String),
+        ok: false,
+        code: 'WORK_FAILED',
+        reason,
+      });
+      expect(
+        logs().filter((line) => line.code === 'WORK_FAILED'),
+      ).toMatchObject([
+        {
+          level: 'error',
+          workId: outcome.workId,
+          extension: 'clock',
+          reason,
+        },
+      ]);
+      // A post-commit signal read could report the same failure too late.
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      expect(execution.pending.pendingWork).toBe(0);
+      expect((await execution.runWork('clock', () => undefined)).ok).toBe(true);
+    },
+  );
 
   test('a stopped abort event cannot hide cancellation before commit', async () => {
     const cancel = new AbortController();
@@ -642,7 +616,7 @@ describe('Server internal work', () => {
     expect(backend.stats().rolledBack).toBe(1);
   });
 
-  test('a request deadline aborts a policy immediately but drain waits for it to exit without opening storage', async () => {
+  test('after a request times out, drain waits for the access policy to exit', async () => {
     await withFakeTimers(async () => {
       const decision = Promise.withResolvers<boolean>();
       const backend = new MemoryStorageBackend();
@@ -656,10 +630,16 @@ describe('Server internal work', () => {
         dispatcher.dispatch('slow', null, { attemptId: 1, requestId: 'req' }),
       );
       await advanceTimersByTime(5);
-      expect(await request).toMatchObject({ code: 'FRAMEWORK_TIMEOUT' });
-      expect(execution.pending.requestIds).toEqual(['req']);
-      decision.resolve(true);
-      await execution.drain();
+      const drain = execution.drain();
+      try {
+        expect(await request).toMatchObject({ code: 'FRAMEWORK_TIMEOUT' });
+        expect(execution.pending.requestIds).toEqual(['req']);
+        await nextTurn();
+        expect(Bun.peek.status(drain)).toBe('pending');
+      } finally {
+        decision.resolve(true);
+        await drain;
+      }
       expect(backend.stats()).toEqual({ committed: 0, rolledBack: 0 });
     });
   });

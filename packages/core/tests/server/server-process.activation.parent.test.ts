@@ -12,6 +12,28 @@ import {
   types,
 } from '../support/server-process.activation.ts';
 import { fieldsOf } from '../support/server-process.ts';
+import { refusingClose } from './server-process.channel.support.ts';
+
+async function expectParentLossDuringCreation(
+  h: ReturnType<typeof activationHarness>,
+  gate: PromiseWithResolvers<void>,
+  backend: MemoryStorageBackend,
+): Promise<void> {
+  // The poll must fire before the backend finishes opening.
+  try {
+    vi.advanceTimersByTime(5);
+    expect(h.logs().some((line) => line.code === 'IPC_PARENT_GONE')).toBe(true);
+  } finally {
+    gate.resolve();
+  }
+
+  expect(await rejectionOf(h.done)).toBeInstanceOf(ServerChannelClosedError);
+  // No `ready`: there is no Portal left to announce it to.
+  expect(types(h)).toEqual(['prepared']);
+  expect(() => backend.transaction(() => Promise.resolve())).toThrow(
+    /storage backend is closed/,
+  );
+}
 
 describe('parent liveness before ready', () => {
   beforeEach(() => vi.useFakeTimers());
@@ -47,13 +69,7 @@ describe('parent liveness before ready', () => {
     const h = activationHarness({
       parentCheckIntervalMs: 5,
       readParentPid: () => parentPid,
-      wrapChannel: (channel) => ({
-        ...channel,
-        close: (reason) => {
-          channel.close(reason);
-          throw new Error('the portal link refused to close');
-        },
-      }),
+      wrapChannel: refusingClose().wrap,
     });
 
     hello(h);
@@ -93,18 +109,7 @@ describe('parent liveness before ready', () => {
     activate(h);
     await flushMicrotasks();
     parentPid = 2000;
-    // The poll must fire before the backend finishes opening.
-    vi.advanceTimersByTime(5);
-    expect(h.logs().some((line) => line.code === 'IPC_PARENT_GONE')).toBe(true);
-    gate.resolve();
-
-    const error = await rejectionOf(h.done);
-    expect(error).toBeInstanceOf(ServerChannelClosedError);
-    // No `ready`: there is no Portal left to announce it to.
-    expect(types(h)).toEqual(['prepared']);
-    expect(() => backend.transaction(() => Promise.resolve())).toThrow(
-      /storage backend is closed/,
-    );
+    await expectParentLossDuringCreation(h, gate, backend);
   });
 
   test('takes the parent baseline before buffered handshake messages are replayed', async () => {
@@ -131,21 +136,7 @@ describe('parent liveness before ready', () => {
       readParentPid: () => parentPid,
     });
 
-    try {
-      await flushMicrotasks();
-      vi.advanceTimersByTime(5);
-      expect(h.logs().some((line) => line.code === 'IPC_PARENT_GONE')).toBe(
-        true,
-      );
-    } finally {
-      gate.resolve();
-    }
-
-    const error = await rejectionOf(h.done);
-    expect(error).toBeInstanceOf(ServerChannelClosedError);
-    expect(types(h)).toEqual(['prepared']);
-    expect(() => backend.transaction(() => Promise.resolve())).toThrow(
-      /storage backend is closed/,
-    );
+    await flushMicrotasks();
+    await expectParentLossDuringCreation(h, gate, backend);
   });
 });

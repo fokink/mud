@@ -15,43 +15,32 @@ function dispatcherWith(maxEventsPerRequest: unknown): Dispatcher {
 }
 
 describe('Dispatcher maxEventsPerRequest validation', () => {
-  test.each([
-    ['string', '2'],
-    ['null', null],
-    ['object', { limit: 2 }],
-  ] as const)('rejects a non-number %s with TypeError', (_name, value) => {
-    expect(() => dispatcherWith(value)).toThrow(TypeError);
-    expect(() => dispatcherWith(value)).toThrow(
-      /maxEventsPerRequest must be a safe integer of at least 1/,
-    );
-  });
-
-  test.each([
-    ['zero', 0],
-    ['negative', -1],
-    ['fractional', 1.5],
-    ['NaN', Number.NaN],
-    ['Infinity', Number.POSITIVE_INFINITY],
-    ['unsafe integer', Number.MAX_SAFE_INTEGER + 1],
-  ] as const)('rejects %s with RangeError', (_name, value) => {
-    expect(() => dispatcherWith(value)).toThrow(RangeError);
-    expect(() => dispatcherWith(value)).toThrow(
-      /maxEventsPerRequest must be a safe integer of at least 1/,
-    );
-  });
+  const contract = 'maxEventsPerRequest must be a safe integer of at least 1';
 
   // Numbers are shown bare, non-numbers keep their type and scalar text.
-  test('names the value and the safe-integer contract in the message', () => {
-    expect(() => dispatcherWith(1.5)).toThrow(
-      'maxEventsPerRequest must be a safe integer of at least 1, got 1.5',
-    );
-    expect(() => dispatcherWith('2')).toThrow(
-      'maxEventsPerRequest must be a safe integer of at least 1, got string "2"',
-    );
-    expect(() => dispatcherWith(Number.MAX_SAFE_INTEGER + 1)).toThrow(
-      'maxEventsPerRequest must be a safe integer of at least 1, got 9007199254740992',
-    );
-  });
+  test.each([
+    ['string', '2', TypeError, `${contract}, got string "2"`],
+    ['null', null, TypeError, contract],
+    ['object', { limit: 2 }, TypeError, contract],
+    ['zero', 0, RangeError, contract],
+    ['negative', -1, RangeError, contract],
+    ['fractional', 1.5, RangeError, `${contract}, got 1.5`],
+    ['NaN', Number.NaN, RangeError, contract],
+    ['Infinity', Number.POSITIVE_INFINITY, RangeError, contract],
+    [
+      'unsafe integer',
+      Number.MAX_SAFE_INTEGER + 1,
+      RangeError,
+      `${contract}, got 9007199254740992`,
+    ],
+  ] as const)(
+    'rejects %s with the expected error and message',
+    (_name, value, errorType, message) => {
+      const create = () => dispatcherWith(value);
+      expect(create).toThrow(errorType);
+      expect(create).toThrow(message);
+    },
+  );
 
   test('accepts 1 and rejects the second event', async () => {
     const { dispatcher } = quietDispatcher({

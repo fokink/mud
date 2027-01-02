@@ -13,38 +13,45 @@ import {
 } from '../support/server-process.activation.ts';
 import {
   echoRegistration,
-  received,
+  messageTypes,
   requestMessage,
   results,
 } from '../support/server-process.ts';
 
+function observeRegistrations() {
+  const messageHandlers: Parameters<IpcChannel['onMessage']>[0][] = [];
+  const closeHandlers: Parameters<IpcChannel['onClose']>[0][] = [];
+  function wrapChannel(channel: IpcChannel): IpcChannel {
+    return {
+      ...channel,
+      onMessage(handler) {
+        messageHandlers.push(handler);
+        channel.onMessage(handler);
+      },
+      onClose(handler) {
+        closeHandlers.push(handler);
+        channel.onClose(handler);
+      },
+    };
+  }
+  return { wrapChannel, messageHandlers, closeHandlers };
+}
+
 describe('runServerProcess inbound registration', () => {
   test('the first IPC handlers forward to the active runner and close path', async () => {
     const backend = new MemoryStorageBackend();
-    const messageHandlers: Parameters<IpcChannel['onMessage']>[0][] = [];
-    const closeHandlers: Parameters<IpcChannel['onClose']>[0][] = [];
+    const { wrapChannel, messageHandlers, closeHandlers } =
+      observeRegistrations();
     const h = activationHarness({
       createBackend: () => Promise.resolve(backend),
       extensions: [{ name: 'echo', register: echoRegistration }],
-      wrapChannel: (channel) => ({
-        ...channel,
-        onMessage: (handler) => {
-          messageHandlers.push(handler);
-          channel.onMessage(handler);
-        },
-        onClose: (handler) => {
-          closeHandlers.push(handler);
-          channel.onClose(handler);
-        },
-      }),
+      wrapChannel,
     });
-
-    hello(h);
-    activate(h);
-    await tick();
-    grant(h);
-
     try {
+      hello(h);
+      activate(h);
+      await tick();
+      grant(h);
       const firstMessage = messageHandlers[0];
       const firstClose = closeHandlers[0];
       if (firstMessage === undefined || firstClose === undefined) {
@@ -73,35 +80,21 @@ describe('runServerProcess inbound registration', () => {
   });
 
   test('registers each IPC forwarder only once across activation', async () => {
-    let messageRegistrations = 0;
-    let closeRegistrations = 0;
-    const h = activationHarness({
-      wrapChannel: (channel) => ({
-        ...channel,
-        onMessage: (handler) => {
-          messageRegistrations += 1;
-          channel.onMessage(handler);
-        },
-        onClose: (handler) => {
-          closeRegistrations += 1;
-          channel.onClose(handler);
-        },
-      }),
-    });
-
-    hello(h);
-    activate(h);
-    await tick();
-    grant(h);
-
+    const { wrapChannel, messageHandlers, closeHandlers } =
+      observeRegistrations();
+    const h = activationHarness({ wrapChannel });
     try {
-      expect(received(h.messages).map((message) => message.type)).toEqual([
+      hello(h);
+      activate(h);
+      await tick();
+      grant(h);
+      expect(messageTypes(h.messages)).toEqual([
         'prepared',
         'ready',
         'granted',
       ]);
-      expect(messageRegistrations).toBe(1);
-      expect(closeRegistrations).toBe(1);
+      expect(messageHandlers).toHaveLength(1);
+      expect(closeHandlers).toHaveLength(1);
     } finally {
       await h.stop();
     }

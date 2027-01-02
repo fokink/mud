@@ -16,6 +16,15 @@ import {
   received,
   results,
 } from '../support/server-process.ts';
+import { refusingClose } from './server-process.channel.support.ts';
+
+function expectNotActivated(
+  h: ReturnType<typeof activationHarness>,
+  registered: readonly string[],
+): void {
+  expect(h.created()).toBe(0);
+  expect(registered).toEqual([]);
+}
 
 describe('runServerProcess two-phase activation', () => {
   test('answers hello with prepared without creating the backend', async () => {
@@ -37,8 +46,7 @@ describe('runServerProcess two-phase activation', () => {
       { type: 'prepared', pid: process.pid },
     ]);
     // No storage is opened before the Portal asks for activation.
-    expect(h.created()).toBe(0);
-    expect(registered).toEqual([]);
+    expectNotActivated(h, registered);
     await h.stop();
   });
 
@@ -61,8 +69,7 @@ describe('runServerProcess two-phase activation', () => {
     });
 
     hello(h);
-    expect(h.created()).toBe(0);
-    expect(registered).toEqual([]);
+    expectNotActivated(h, registered);
 
     activate(h);
     await tick();
@@ -134,15 +141,7 @@ describe('runServerProcess two-phase activation', () => {
   });
 
   test('still resolves a shutdown during prepare when closing the link throws', async () => {
-    const h = activationHarness({
-      wrapChannel: (channel) => ({
-        ...channel,
-        close: (reason) => {
-          channel.close(reason);
-          throw new Error('the portal link refused to close');
-        },
-      }),
-    });
+    const h = activationHarness({ wrapChannel: refusingClose().wrap });
 
     hello(h);
     expect(() => {

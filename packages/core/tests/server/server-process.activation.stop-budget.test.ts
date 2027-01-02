@@ -29,6 +29,15 @@ import {
   stopAsTheStartReturns,
 } from './server-process.activation.stop.fixture.ts';
 
+function startWithPendingCreationAndFailingClose() {
+  const creating = Promise.withResolvers<StorageBackend>();
+  const storage = countedBackend({ closeError: new Error('disk detached') });
+  const h = activationHarness({ createBackend: () => creating.promise });
+  hello(h);
+  activate(h);
+  return { h, creating, storage };
+}
+
 describe('stop requests while the start is running', () => {
   afterEach(() => vi.useRealTimers());
 
@@ -315,13 +324,8 @@ describe('stop requests while the start is running', () => {
   ] as const)(
     'a stop at %dms and backend arrival at %dms report creation timeout and late close failure with %s first',
     async (startedAt, createdAt, first) => {
-      const creating = Promise.withResolvers<StorageBackend>();
-      const storage = countedBackend({
-        closeError: new Error('disk detached'),
-      });
-      const h = activationHarness({ createBackend: () => creating.promise });
-      hello(h);
-      activate(h);
+      const { h, creating, storage } =
+        startWithPendingCreationAndFailingClose();
       await flushMicrotasks();
 
       vi.useFakeTimers();
@@ -426,11 +430,7 @@ describe('stop requests while the start is running', () => {
 
   test('a backend created after the stop ended is logged when its close fails', async () => {
     vi.useFakeTimers();
-    const creating = Promise.withResolvers<StorageBackend>();
-    const storage = countedBackend({ closeError: new Error('disk detached') });
-    const h = activationHarness({ createBackend: () => creating.promise });
-    hello(h);
-    activate(h);
+    const { h, creating, storage } = startWithPendingCreationAndFailingClose();
     await flushMicrotasks();
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
     await advanceTimersByTime(BUDGET_MS);
@@ -455,11 +455,7 @@ describe('stop requests while the start is running', () => {
   });
 
   test('a close that fails within the budget is not reported as a late one', async () => {
-    const creating = Promise.withResolvers<StorageBackend>();
-    const storage = countedBackend({ closeError: new Error('disk detached') });
-    const h = activationHarness({ createBackend: () => creating.promise });
-    hello(h);
-    activate(h);
+    const { h, creating, storage } = startWithPendingCreationAndFailingClose();
     await flushMicrotasks();
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
     creating.resolve(storage.backend);

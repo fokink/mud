@@ -280,49 +280,43 @@ describe('stop requests while the start is running', () => {
     ).toEqual([]);
   });
 
-  test('a shutdown releases the start in its own turn', async () => {
-    const stalled = stalledExtension();
-    const h = activationHarness({ extensions: [stalled.extension] });
-    hello(h);
-    activate(h);
-    await flushMicrotasks();
-    const registrar = stalled.registrar();
+  test.each(['shutdown', 'disconnect'] as const)(
+    'a %s releases the start in its own turn',
+    async (stop) => {
+      const stalled = stalledExtension();
+      const h = activationHarness({
+        extensions: [stalled.extension],
+        abortTimeoutMs: stop === 'disconnect' ? BUDGET_MS : undefined,
+      });
+      hello(h);
+      activate(h);
+      await flushMicrotasks();
+      const registrar = stalled.registrar();
 
-    h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+      if (stop === 'shutdown') {
+        h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+      } else {
+        h.portal.close('portal gone');
+      }
 
-    // Still the shutdown's turn: a start released only later would accept
-    // this, allowing a handler to register while resources are being released.
-    expect(() => {
-      registerLate(registrar);
-    }).toThrow(/closed.*stalled.*late/);
-    await withDeadline(
-      h.done,
-      SETTLE_WITHIN_MS,
-      'runServerProcess did not resolve after the shutdown',
-    );
-  });
-
-  test('a closed link releases the start in its own turn', async () => {
-    const stalled = stalledExtension();
-    const h = activationHarness({
-      extensions: [stalled.extension],
-      abortTimeoutMs: BUDGET_MS,
-    });
-    hello(h);
-    activate(h);
-    await flushMicrotasks();
-    const registrar = stalled.registrar();
-
-    h.portal.close('portal gone');
-
-    expect(() => {
-      registerLate(registrar);
-    }).toThrow(/closed.*stalled.*late/);
-    const error = await withDeadline(
-      rejectionOf(h.done),
-      SETTLE_WITHIN_MS,
-      'runServerProcess did not reject after the link closed',
-    );
-    expect(error).toBeInstanceOf(ServerChannelClosedError);
-  });
+      // No await: a later release would still let the handler register here.
+      expect(() => {
+        registerLate(registrar);
+      }).toThrow(/closed.*stalled.*late/);
+      if (stop === 'shutdown') {
+        await withDeadline(
+          h.done,
+          SETTLE_WITHIN_MS,
+          'runServerProcess did not resolve after the shutdown',
+        );
+      } else {
+        const error = await withDeadline(
+          rejectionOf(h.done),
+          SETTLE_WITHIN_MS,
+          'runServerProcess did not reject after the link closed',
+        );
+        expect(error).toBeInstanceOf(ServerChannelClosedError);
+      }
+    },
+  );
 });

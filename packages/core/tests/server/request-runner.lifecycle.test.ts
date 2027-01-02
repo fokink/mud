@@ -55,17 +55,14 @@ describe('RequestRunner', () => {
 
     harness.runner.accept(requestMessage({ method: 'slow' }));
     await held.entered;
-    let drained = false;
-    const drain = harness.dispatcher.execution.drain().then(() => {
-      drained = true;
-      return undefined;
-    });
-
-    await nextTurn();
-    expect(drained).toBe(false);
-    held.release();
-    await drain;
-    expect(drained).toBe(true);
+    const drain = harness.dispatcher.execution.drain();
+    try {
+      await nextTurn();
+      expect(Bun.peek.status(drain)).toBe('pending');
+    } finally {
+      held.release();
+      await drain;
+    }
     expect(harness.sent).toEqual([
       {
         type: 'result',

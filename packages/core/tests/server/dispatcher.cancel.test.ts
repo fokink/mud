@@ -18,6 +18,7 @@ import {
   deferred,
   parseLines,
   quietDispatcher,
+  registerLateWrite,
 } from '../support/dispatcher.ts';
 
 /** A dispatch's settlement as one comparable value. */
@@ -31,6 +32,29 @@ async function settlementOf(
       ? { cancelled: error.code }
       : { failed: String(error) };
   }
+}
+
+function startSlowRequest() {
+  const backend = new MemoryStorageBackend();
+  const { dispatcher, lines } = quietDispatcher({ backend, timeoutMs: 1000 });
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const handlerDone = deferred<void>();
+  dispatcher.register(
+    'slow',
+    async () => {
+      entered.resolve();
+      await release.promise;
+      handlerDone.resolve();
+      return 'late';
+    },
+    { access: 'public' },
+  );
+  const pending = dispatcher.dispatch('slow', null, {
+    attemptId: 1,
+    requestId: 'r2',
+  });
+  return { dispatcher, lines, pending, entered, release, handlerDone };
 }
 
 describe('Dispatcher.cancel', () => {
@@ -160,38 +184,21 @@ describe('Dispatcher.cancel', () => {
   test('cancel rejects later writes and rolls the transaction back', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const entered = deferred<void>();
-    const release = deferred<void>();
-    const handlerDone = deferred<void>();
-    let writeError = '';
-
-    dispatcher.register(
-      'slow',
-      async (ctx) => {
-        entered.resolve();
-        await release.promise;
-        try {
-          await ctx.storage.execute('INSERT 1');
-          writeError = 'write was accepted';
-        } catch (error) {
-          writeError = error instanceof Error ? error.message : String(error);
-        }
-        handlerDone.resolve();
-        return 'late result';
-      },
-      { access: 'public' },
-    );
-
+    const held = registerLateWrite(dispatcher);
     const pending = dispatcher.dispatch('slow', null, {
       attemptId: 1,
       requestId: 'r1',
     });
-    await entered.promise;
-    expect(dispatcher.cancel('r1', 'TRANSPORT_CLOSED', 1)).toBe(true);
-    const error = await rejectionOf(pending);
-    release.resolve();
+    let error: Error;
+    try {
+      await held.entered;
+      expect(dispatcher.cancel('r1', 'TRANSPORT_CLOSED', 1)).toBe(true);
+      error = await rejectionOf(pending);
+    } finally {
+      held.release();
+    }
     // The rollback happens only when the abandoned handler returns.
-    await handlerDone.promise;
+    const writeError = await held.writeResult;
     await nextTurn();
 
     expect(error).toBeInstanceOf(RequestCancelledError);
@@ -204,34 +211,17 @@ describe('Dispatcher.cancel', () => {
   });
 
   test('cancel settles the dispatch promise and logs at warn', async () => {
-    const backend = new MemoryStorageBackend();
-    const lines: string[] = [];
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 }, lines);
-    const entered = deferred<void>();
-    const release = deferred<void>();
-    const handlerDone = deferred<void>();
-
-    dispatcher.register(
-      'slow',
-      async () => {
-        entered.resolve();
-        await release.promise;
-        handlerDone.resolve();
-        return 'late';
-      },
-      { access: 'public' },
-    );
-
-    const pending = dispatcher.dispatch('slow', null, {
-      attemptId: 1,
-      requestId: 'r2',
-    });
-    await entered.promise;
-    dispatcher.cancel('r2', 'FRAMEWORK_TIMEOUT', 1);
-
-    const error = await rejectionOf(pending);
-    release.resolve();
-    await handlerDone.promise;
+    const { dispatcher, lines, pending, entered, release, handlerDone } =
+      startSlowRequest();
+    let error: Error;
+    try {
+      await entered.promise;
+      expect(dispatcher.cancel('r2', 'FRAMEWORK_TIMEOUT', 1)).toBe(true);
+      error = await rejectionOf(pending);
+    } finally {
+      release.resolve();
+      await handlerDone.promise;
+    }
 
     expect(error).toBeInstanceOf(RequestCancelledError);
     const cancelled = parseLines(lines).filter(
@@ -487,34 +477,22 @@ describe('Dispatcher.cancel', () => {
   });
 
   test('a second cancel is a no-op and does not throw', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const entered = deferred<void>();
-    const release = deferred<void>();
-    const handlerDone = deferred<void>();
+    const { dispatcher, pending, entered, release, handlerDone } =
+      startSlowRequest();
+    try {
+      await entered.promise;
+      expect(dispatcher.cancel('r2', 'TRANSPORT_CLOSED', 1)).toBe(true);
+      let second: boolean | undefined;
+      expect(() => {
+        second = dispatcher.cancel('r2', 'TRANSPORT_CLOSED', 1);
+      }).not.toThrow();
+      expect(second).toBe(false);
+      expect(dispatcher.cancel('r2', 'TRANSPORT_CLOSED', 1)).toBe(false);
 
-    dispatcher.register(
-      'slow',
-      async () => {
-        entered.resolve();
-        await release.promise;
-        handlerDone.resolve();
-        return 'late';
-      },
-      { access: 'public' },
-    );
-
-    const pending = dispatcher.dispatch('slow', null, {
-      attemptId: 1,
-      requestId: 'r2',
-    });
-    await entered.promise;
-    expect(dispatcher.cancel('r2', 'TRANSPORT_CLOSED', 1)).toBe(true);
-    expect(() => dispatcher.cancel('r2', 'TRANSPORT_CLOSED', 1)).not.toThrow();
-    expect(dispatcher.cancel('r2', 'TRANSPORT_CLOSED', 1)).toBe(false);
-
-    await rejectionOf(pending);
-    release.resolve();
-    await handlerDone.promise;
+      await rejectionOf(pending);
+    } finally {
+      release.resolve();
+      await handlerDone.promise;
+    }
   });
 });

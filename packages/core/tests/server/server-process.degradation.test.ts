@@ -11,6 +11,17 @@ import {
   startServer,
 } from '../support/server-process.ts';
 
+function singleConcurrencyBackend(): MemoryStorageBackend {
+  return new MemoryStorageBackend({
+    capabilities: {
+      transactions: 'full',
+      concurrency: 'single',
+      snapshotRead: true,
+      uniqueConstraint: true,
+    },
+  });
+}
+
 describe('runServerProcess capability degradation warnings', () => {
   test('a full-strength declaration produces no degradation warning', async () => {
     const backend = new MemoryStorageBackend({
@@ -22,21 +33,17 @@ describe('runServerProcess capability degradation warnings', () => {
       },
     });
     const harness = startServer({ backend });
-    await tick();
-
-    expect(degradationWarnings(harness.logs())).toEqual([]);
-    await harness.stop();
+    try {
+      await harness.ready;
+      await tick();
+      expect(degradationWarnings(harness.logs())).toEqual([]);
+    } finally {
+      await harness.stop();
+    }
   });
 
   test('a single-concurrency backend warns once with the fields', async () => {
-    const backend = new MemoryStorageBackend({
-      capabilities: {
-        transactions: 'full',
-        concurrency: 'single',
-        snapshotRead: true,
-        uniqueConstraint: true,
-      },
-    });
+    const backend = singleConcurrencyBackend();
     const harness = startServer({ backend });
     await tick();
 
@@ -76,14 +83,7 @@ describe('runServerProcess capability degradation warnings', () => {
   });
 
   test('the warnings are emitted at startup, not once per request', async () => {
-    const backend = new MemoryStorageBackend({
-      capabilities: {
-        transactions: 'full',
-        concurrency: 'single',
-        snapshotRead: true,
-        uniqueConstraint: true,
-      },
-    });
+    const backend = singleConcurrencyBackend();
     const harness = startServer({
       backend,
       extensions: [{ name: 'echo', register: echoRegistration }],

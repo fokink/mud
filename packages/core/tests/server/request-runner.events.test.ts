@@ -19,6 +19,17 @@ function cloningSend(message: IpcMessage): boolean {
   }
 }
 
+function recordSendAttempts(send: (message: IpcMessage) => boolean) {
+  const attempts: string[] = [];
+  const harness = startRunner(1000, () => true, {
+    send: (message, what) => {
+      attempts.push(what);
+      return send(message);
+    },
+  });
+  return { harness, attempts };
+}
+
 describe('RequestRunner server events', () => {
   test('sends the events inside the success result, in emission order', async () => {
     const harness = startRunner();
@@ -102,6 +113,7 @@ describe('RequestRunner server events', () => {
     await tick();
 
     expect(harness.sent).toHaveLength(1);
+    expect(harness.sent[0]).toMatchObject({ type: 'result', ok: true });
     expect(harness.sent[0]).not.toHaveProperty('events');
   });
 
@@ -125,13 +137,7 @@ describe('RequestRunner server events', () => {
   });
 
   test('falls back to the bare result when an event cannot be serialized', async () => {
-    const attempts: string[] = [];
-    const harness = startRunner(1000, () => true, {
-      send: (message, what) => {
-        attempts.push(what);
-        return cloningSend(message);
-      },
-    });
+    const { harness, attempts } = recordSendAttempts(cloningSend);
     harness.register(
       'look',
       (ctx) => {
@@ -186,13 +192,7 @@ describe('RequestRunner server events', () => {
   });
 
   test('drops the events once when no result could be sent at all', async () => {
-    const attempts: string[] = [];
-    const harness = startRunner(1000, () => true, {
-      send: (_message, what) => {
-        attempts.push(what);
-        return false;
-      },
-    });
+    const { harness, attempts } = recordSendAttempts(() => false);
     harness.register(
       'look',
       (ctx) => {
@@ -212,13 +212,7 @@ describe('RequestRunner server events', () => {
   });
 
   test('a result without events is sent once, with no fallback', async () => {
-    const attempts: string[] = [];
-    const harness = startRunner(1000, () => true, {
-      send: (_message, what) => {
-        attempts.push(what);
-        return false;
-      },
-    });
+    const { harness, attempts } = recordSendAttempts(() => false);
     harness.register('quiet', () => Promise.resolve('ok'), {
       access: 'public',
     });

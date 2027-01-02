@@ -63,6 +63,35 @@ export function heldHandler(result: string | null) {
   };
 }
 
+/** The abandoned handler attempts its write only after the caller releases it. */
+export function registerLateWrite(dispatcher: Dispatcher) {
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const writeResult = deferred<string>();
+  dispatcher.register(
+    'slow',
+    async (ctx) => {
+      entered.resolve();
+      await release.promise;
+      try {
+        await ctx.storage.execute('INSERT 1');
+        writeResult.resolve('write was accepted');
+      } catch (error) {
+        writeResult.resolve(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return 'late result';
+    },
+    { access: 'public' },
+  );
+  return {
+    entered: entered.promise,
+    release: release.resolve,
+    writeResult: writeResult.promise,
+  };
+}
+
 export function fakeCapabilities(): StorageCapabilities {
   return {
     transactions: 'full',

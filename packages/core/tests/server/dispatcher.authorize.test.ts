@@ -41,18 +41,23 @@ function harness(
   return { backend, dispatcher, lines };
 }
 
+function denyingHarness() {
+  let calls = 0;
+  return {
+    ...harness(() => false),
+    handler: async () => {
+      calls += 1;
+      return null;
+    },
+    handlerCalls: () => calls,
+  };
+}
+
 describe('Dispatcher access policy', () => {
   test('a false decision refuses the request before the transaction', async () => {
-    const { backend, dispatcher, lines } = harness(() => false);
-    let calls = 0;
-    dispatcher.register(
-      'look',
-      async () => {
-        calls += 1;
-        return null;
-      },
-      { access: 'public' },
-    );
+    const { backend, dispatcher, lines, handler, handlerCalls } =
+      denyingHarness();
+    dispatcher.register('look', handler, { access: 'public' });
 
     const error = await rejectionOf(
       dispatcher.dispatch('look', null, { attemptId: 1, requestId: 'r1' }),
@@ -63,7 +68,7 @@ describe('Dispatcher access policy', () => {
       expect(error.code).toBe(FORBIDDEN);
       expect(error.method).toBe('look');
     }
-    expect(calls).toBe(0);
+    expect(handlerCalls()).toBe(0);
     expect(backend.transactions).toBe(0);
     const refusals = parseLines(lines).filter(
       (entry) => entry.code === FORBIDDEN,
@@ -158,12 +163,8 @@ describe('Dispatcher access policy', () => {
   });
 
   test('a session handler refused by the policy opens no transaction', async () => {
-    const { backend, dispatcher } = harness(() => false);
-    let calls = 0;
-    dispatcher.register('inspect', async () => {
-      calls += 1;
-      return null;
-    });
+    const { backend, dispatcher, handler, handlerCalls } = denyingHarness();
+    dispatcher.register('inspect', handler);
 
     const error = await rejectionOf(
       dispatcher.dispatch('inspect', null, {
@@ -174,28 +175,20 @@ describe('Dispatcher access policy', () => {
     );
 
     expect(error).toBeInstanceOf(ForbiddenError);
-    expect(calls).toBe(0);
+    expect(handlerCalls()).toBe(0);
     expect(backend.transactions).toBe(0);
   });
 
-  test('public handlers also pass through the policy', async () => {
-    const { dispatcher } = harness(() => false);
-    let calls = 0;
-    dispatcher.register(
-      'look',
-      async () => {
-        calls += 1;
-        return null;
-      },
-      { access: 'public' },
-    );
+  test('public handlers pass through the policy with a generated request id', async () => {
+    const { dispatcher, handler, handlerCalls } = denyingHarness();
+    dispatcher.register('look', handler, { access: 'public' });
 
     const error = await rejectionOf(
       dispatcher.dispatch('look', null, { attemptId: 1 }),
     );
 
     expect(error).toBeInstanceOf(ForbiddenError);
-    expect(calls).toBe(0);
+    expect(handlerCalls()).toBe(0);
   });
 
   test('an unknown method is answered before the policy runs', async () => {

@@ -3,7 +3,10 @@ import { describe, expect, vi, test } from 'bun:test';
 import { rejectionOf } from '@fokink/mud-test-support';
 
 import { EXPIRED_MESSAGE } from '../../src/server/dispatcher-scope.ts';
-import type { DispatchResult } from '../../src/server/dispatcher.ts';
+import type {
+  Dispatcher,
+  DispatchResult,
+} from '../../src/server/dispatcher.ts';
 import type { BufferedServerEvent } from '../../src/shared/events.ts';
 import type { StorageBackend } from '../../src/storage/types.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
@@ -11,6 +14,35 @@ import { noOpTransaction, quietDispatcher } from '../support/dispatcher.ts';
 
 function eventsOf(result: DispatchResult): readonly BufferedServerEvent[] {
   return result.events ?? [];
+}
+
+function collectEmitErrors() {
+  const errors: string[] = [];
+  function attempt(emit: () => void): void {
+    try {
+      emit();
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  return { errors, attempt };
+}
+
+function registerLateEmit(dispatcher: Dispatcher, result: string) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { errors, attempt } = collectEmitErrors();
+  dispatcher.register(
+    'slow',
+    async (ctx) => {
+      entered.resolve();
+      await release.promise;
+      attempt(() => ctx.emit('late', null));
+      return result;
+    },
+    { access: 'public' },
+  );
+  return { entered: entered.promise, release: release.resolve, errors };
 }
 
 describe('Dispatcher server events', () => {
@@ -176,7 +208,7 @@ describe('Dispatcher server events', () => {
   test('validates the event name and every session id of a broadcast', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const errors: string[] = [];
+    const { errors, attempt } = collectEmitErrors();
 
     dispatcher.register(
       'invalid',
@@ -184,21 +216,9 @@ describe('Dispatcher server events', () => {
         const loose = ctx as unknown as {
           emitToSessions: (ids: unknown, event: string) => void;
         };
-        try {
-          ctx.emitToSessions(['session-2'], '', null);
-        } catch (error) {
-          errors.push(error instanceof Error ? error.message : String(error));
-        }
-        try {
-          ctx.emitToSessions(['session-2', ''], 'room.say', null);
-        } catch (error) {
-          errors.push(error instanceof Error ? error.message : String(error));
-        }
-        try {
-          loose.emitToSessions('session-2', 'room.say');
-        } catch (error) {
-          errors.push(error instanceof Error ? error.message : String(error));
-        }
+        attempt(() => ctx.emitToSessions(['session-2'], '', null));
+        attempt(() => ctx.emitToSessions(['session-2', ''], 'room.say', null));
+        attempt(() => loose.emitToSessions('session-2', 'room.say'));
         return Promise.resolve('ok');
       },
       { access: 'public' },
@@ -219,16 +239,9 @@ describe('Dispatcher server events', () => {
   test('rejects non-string event and session targets before buffering', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const errors: string[] = [];
+    const { errors, attempt } = collectEmitErrors();
     const sparseIds: unknown[] = [];
     sparseIds.length = 1;
-    const attempt = (emit: () => void): void => {
-      try {
-        emit();
-      } catch (error) {
-        errors.push(error instanceof Error ? error.message : String(error));
-      }
-    };
 
     dispatcher.register(
       'invalid',
@@ -433,33 +446,18 @@ describe('Dispatcher server events', () => {
     try {
       const backend = new MemoryStorageBackend();
       const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-      const entered = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      let lateError = '';
-
-      dispatcher.register(
-        'slow',
-        async (ctx) => {
-          entered.resolve();
-          await release.promise;
-          try {
-            ctx.emit('late', null);
-          } catch (error) {
-            lateError = error instanceof Error ? error.message : String(error);
-          }
-          return 'late result';
-        },
-        { access: 'public' },
-      );
-
+      const held = registerLateEmit(dispatcher, 'late result');
       const pending = dispatcher.dispatch('slow', null, { attemptId: 1 });
-      await entered.promise;
-      vi.advanceTimersByTime(10);
-      await rejectionOf(pending);
-      release.resolve();
+      try {
+        await held.entered;
+        vi.advanceTimersByTime(10);
+        await rejectionOf(pending);
+      } finally {
+        held.release();
+      }
       await Promise.resolve();
 
-      expect(lateError).toBe(EXPIRED_MESSAGE);
+      expect(held.errors).toEqual([EXPIRED_MESSAGE]);
     } finally {
       vi.useRealTimers();
     }
@@ -468,54 +466,31 @@ describe('Dispatcher server events', () => {
   test('rejects a post-cancel emit', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    let lateError = '';
-
-    dispatcher.register(
-      'slow',
-      async (ctx) => {
-        entered.resolve();
-        await release.promise;
-        try {
-          ctx.emit('late', null);
-        } catch (error) {
-          lateError = error instanceof Error ? error.message : String(error);
-        }
-        return 'done';
-      },
-      { access: 'public' },
-    );
-
+    const held = registerLateEmit(dispatcher, 'done');
     const pending = dispatcher.dispatch('slow', null, {
       attemptId: 1,
       requestId: 'req-1',
     });
-    await entered.promise;
-    expect(dispatcher.cancel('req-1', 'TRANSPORT_CLOSED', 1)).toBe(true);
-    release.resolve();
+    try {
+      await held.entered;
+      expect(dispatcher.cancel('req-1', 'TRANSPORT_CLOSED', 1)).toBe(true);
+    } finally {
+      held.release();
+    }
     await rejectionOf(pending);
-    expect(lateError).toBe(EXPIRED_MESSAGE);
+    expect(held.errors).toEqual([EXPIRED_MESSAGE]);
   });
 
   test('rejects invalid event names and session ids', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const errors: string[] = [];
+    const { errors, attempt } = collectEmitErrors();
 
     dispatcher.register(
       'invalid',
       (ctx) => {
-        try {
-          ctx.emit('', null);
-        } catch (error) {
-          errors.push(error instanceof Error ? error.message : String(error));
-        }
-        try {
-          ctx.emitToSession('', 'chat.message', null);
-        } catch (error) {
-          errors.push(error instanceof Error ? error.message : String(error));
-        }
+        attempt(() => ctx.emit('', null));
+        attempt(() => ctx.emitToSession('', 'chat.message', null));
         return Promise.resolve('ok');
       },
       { access: 'public' },
