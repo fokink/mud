@@ -58,7 +58,9 @@ function loadResultFixture(senders: 0 | 1 = 1): LoadResultFixture {
 }
 
 describe('load result parsing', () => {
-  const defaultResult = parseLoadResultJson(loadResultFixture());
+  const defaultSenders = 1;
+  const parseDefault = () =>
+    parseLoadResultJson(loadResultFixture(defaultSenders));
 
   test('a result without senders is rejected', () => {
     const result = loadResultFixture();
@@ -74,7 +76,7 @@ describe('load result parsing', () => {
   });
 
   test('an explicit sender count is preserved', () => {
-    expect(defaultResult.senders).toBe(1);
+    expect(parseDefault().senders).toBe(1);
   });
 
   test('a sender count above clients is rejected', () => {
@@ -92,10 +94,10 @@ describe('load result parsing', () => {
   });
 
   test('a positive-duration result preserves an explicit empty window array', () => {
-    expect(defaultResult.measuredUntilMs - defaultResult.measuredFromMs).toBe(
-      10,
-    );
-    expect(defaultResult.events.windows).toEqual([]);
+    const parsed = parseDefault();
+
+    expect(parsed.measuredUntilMs - parsed.measuredFromMs).toBe(10);
+    expect(parsed.events.windows).toEqual([]);
   });
 
   test.each([null, -1, 0.5, '1'])(
