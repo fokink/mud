@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { rejectionOf } from '@fokink/mud-test-support';
+import { nextTurn, rejectionOf, withDeadline } from '@fokink/mud-test-support';
 
 import type {
   TransportConnection,
@@ -121,21 +121,35 @@ describe('FakeTransport', () => {
 
   test('waits for in-flight handler work on stop', async () => {
     const transport = new FakeTransport();
+    const gate = Promise.withResolvers<void>();
     const seen: string[] = [];
     await transport.start({
       onConnect: () => undefined,
       onMessage: async () => {
-        await Promise.resolve();
+        seen.push('started');
+        await gate.promise;
         seen.push('done');
       },
       onDisconnect: () => undefined,
     });
     transport.connect('c1');
 
-    void transport.receive('c1', 'x');
-    await transport.stop();
-
-    expect(seen).toEqual(['done']);
+    const receiving = transport.receive('c1', 'x');
+    const stopping = transport.stop();
+    const stopped = stopping.then(() => seen.push('stopped'));
+    try {
+      await nextTurn();
+      expect(Bun.peek.status(stopping)).toBe('pending');
+      expect(seen).toEqual(['started']);
+    } finally {
+      gate.resolve();
+      await withDeadline(
+        Promise.all([receiving, stopped]),
+        1000,
+        'transport did not stop',
+      );
+    }
+    expect(seen).toEqual(['started', 'done', 'stopped']);
   });
 
   test('propagates a handler throw or rejection to the caller', async () => {

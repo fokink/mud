@@ -12,6 +12,16 @@ const strongest: StorageCapabilities = {
   maxTransactionDurationMs: 5000,
 };
 
+function weakestCapabilities(): StorageCapabilities {
+  return {
+    transactions: 'none',
+    concurrency: 'single',
+    snapshotRead: false,
+    uniqueConstraint: false,
+    maxTransactionDurationMs: Number.POSITIVE_INFINITY,
+  };
+}
+
 function capabilitiesOf(
   overrides: Partial<StorageCapabilities>,
 ): StorageCapabilities {
@@ -39,13 +49,7 @@ describe('degradations', () => {
   }
 
   test('a fully weak declaration lists all four in a fixed order', () => {
-    const found = degradations({
-      transactions: 'none',
-      concurrency: 'single',
-      snapshotRead: false,
-      uniqueConstraint: false,
-      maxTransactionDurationMs: Number.POSITIVE_INFINITY,
-    });
+    const found = degradations(weakestCapabilities());
 
     expect(found.map((degradation) => degradation.capability)).toEqual([
       'transactions',
@@ -63,13 +67,7 @@ describe('degradations', () => {
   });
 
   test('every degradation explains what the framework does not provide', () => {
-    const found = degradations({
-      transactions: 'none',
-      concurrency: 'single',
-      snapshotRead: false,
-      uniqueConstraint: false,
-      maxTransactionDurationMs: Number.POSITIVE_INFINITY,
-    });
+    const found = degradations(weakestCapabilities());
 
     expect(found).toHaveLength(4);
     for (const degradation of found) {

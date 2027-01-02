@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test, vi } from 'bun:test';
 
 import {
   parseJsonLine as parseLine,
@@ -7,7 +7,20 @@ import {
 
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import { safeLogger } from '../../src/logging/safe-logger.ts';
-import type { LogLevel } from '../../src/logging/types.ts';
+import { expectInvalidLevelRejected } from './level.support.ts';
+
+function captureWarnLogger() {
+  const lines: string[] = [];
+  const logger = safeLogger(
+    createJsonLogger({
+      level: 'warn',
+      sink: (line) => {
+        lines.push(line);
+      },
+    }),
+  );
+  return { logger, lines };
+}
 
 describe('safeLogger', () => {
   test('swallows a throw from every level', () => {
@@ -27,15 +40,33 @@ describe('safeLogger', () => {
     }).not.toThrow();
   });
 
-  test('returns a safe child recursively', () => {
+  test('wraps successful child() results recursively when writes throw', () => {
+    const failing = throwingLogger();
+    const warn = vi.fn(failing.warn.bind(failing));
+    const error = vi.fn(failing.error.bind(failing));
+    const grandchild = { ...failing, error };
+    const child = { ...failing, warn, child: () => grandchild };
+    const logger = safeLogger({ ...failing, child: () => child });
+
+    const wrapped = logger.child({ requestId: 'r1' });
+    wrapped.warn({}, 'child');
+    wrapped.child({ method: 'echo' }).error({}, 'grandchild');
+
+    expect(warn).toHaveBeenCalledWith({}, 'child');
+    expect(error).toHaveBeenCalledWith({}, 'grandchild');
+  });
+
+  test('keeps logging safely through two failed child() calls', () => {
     const logger = safeLogger(throwingLogger());
 
     const child = logger.child({ requestId: 'r1' });
+    expect(child).toBe(logger);
     expect(() => {
       child.warn({}, 'child');
     }).not.toThrow();
 
     const grandchild = child.child({ method: 'echo' });
+    expect(grandchild).toBe(child);
     expect(() => {
       grandchild.error({}, 'grandchild');
     }).not.toThrow();
@@ -93,15 +124,7 @@ describe('safeLogger', () => {
   });
 
   test('forwards setLevel to the wrapped logger', () => {
-    const lines: string[] = [];
-    const logger = safeLogger(
-      createJsonLogger({
-        level: 'warn',
-        sink: (line) => {
-          lines.push(line);
-        },
-      }),
-    );
+    const { logger, lines } = captureWarnLogger();
 
     logger.setLevel('debug');
     logger.debug({ a: 1 }, 'enabled');
@@ -112,27 +135,9 @@ describe('safeLogger', () => {
   });
 
   test('propagates an invalid level without changing the wrapped logger', () => {
-    const lines: string[] = [];
-    const logger = safeLogger(
-      createJsonLogger({
-        level: 'warn',
-        sink: (line) => {
-          lines.push(line);
-        },
-      }),
-    );
+    const { logger, lines } = captureWarnLogger();
 
-    expect(() => {
-      logger.setLevel('trace' as unknown as LogLevel);
-    }).toThrow(TypeError);
-    expect(() => {
-      logger.setLevel('trace' as unknown as LogLevel);
-    }).toThrow(/trace/);
-
-    logger.info({}, 'filtered');
-    logger.warn({}, 'kept');
-
-    expect(lines.map((line) => parseLine(line).level)).toEqual(['warn']);
+    expectInvalidLevelRejected(logger, lines);
   });
 
   test('does not swallow a throwing setLevel', () => {

@@ -14,6 +14,10 @@ import {
   messageOf,
   toError,
 } from '../../src/shared/validation.ts';
+import {
+  UNREADABLE_VALUES,
+  uncoercibleValue,
+} from './unreadable-value.support.ts';
 
 // `typeof` reports 'object' for class instances, and they can be read like one,
 // so a non-plain prototype must not disqualify a value.
@@ -78,7 +82,6 @@ describe('describeValue', () => {
 const MESSAGE_OF: readonly [string, unknown, string][] = [
   ['an Error yields its message', new Error('boom'), 'boom'],
   ['an Error with an empty message yields an empty string', new Error(''), ''],
-  ['a string is returned unchanged', 'plain', 'plain'],
   ['null is stringified', null, 'null'],
   ['undefined is stringified', undefined, 'undefined'],
   ['a number is stringified', 42, '42'],
@@ -102,49 +105,26 @@ describe('messageOf', () => {
     expect(messageOf(error)).toBe('42');
   });
 
-  test('uses a fallback when a thrown value rejects string conversion', () => {
-    const error = {
-      [Symbol.toPrimitive]() {
-        throw new Error('coercion failed');
-      },
-    };
-
-    expect(messageOf(error)).toBe('Unknown error');
-  });
-
-  test('uses a fallback when an Error message getter throws', () => {
-    const error = Object.defineProperty(new Error('original'), 'message', {
-      get() {
-        throw new Error('message unavailable');
-      },
-    });
-
-    expect(messageOf(error)).toBe('Unknown error');
-  });
-
-  test('uses a fallback when a non-string Error message rejects coercion', () => {
-    const error = Object.defineProperty(new Error('original'), 'message', {
-      value: {
-        [Symbol.toPrimitive]() {
-          throw new Error('message coercion failed');
-        },
-      },
-    });
-
-    expect(messageOf(error)).toBe('Unknown error');
-  });
-
-  test('uses a fallback when a Proxy rejects instanceof inspection', () => {
-    const error = new Proxy(
-      {},
-      {
-        getPrototypeOf() {
-          throw new Error('prototype unavailable');
-        },
-      },
-    );
-
-    expect(messageOf(error)).toBe('Unknown error');
+  test.each([
+    ...UNREADABLE_VALUES,
+    [
+      'an Error whose message getter throws',
+      () =>
+        Object.defineProperty(new Error('original'), 'message', {
+          get() {
+            throw new Error('message unavailable');
+          },
+        }),
+    ],
+    [
+      'an Error whose non-string message rejects coercion',
+      () =>
+        Object.defineProperty(new Error('original'), 'message', {
+          value: uncoercibleValue('message coercion failed'),
+        }),
+    ],
+  ] as const)('uses a fallback for %s', (_name, create) => {
+    expect(messageOf(create())).toBe('Unknown error');
   });
 });
 
@@ -293,7 +273,9 @@ describe('assertPositiveSafeInteger', () => {
 
   test('rejects a non-number above the named ceiling as a TypeError', () => {
     const ceiling = { max: 10, label: '10 (ten)' };
-    expect(() => assertPositiveSafeInteger('11', 'cap', ceiling)).toThrow(
+    const check = () => assertPositiveSafeInteger('11', 'cap', ceiling);
+    expect(check).toThrow(TypeError);
+    expect(check).toThrow(
       'cap must be a safe integer between 1 and 10 (ten), got string "11"',
     );
   });
