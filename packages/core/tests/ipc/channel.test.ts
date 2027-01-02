@@ -24,10 +24,27 @@ function receive(channel: IpcChannel): unknown[] {
   return received;
 }
 
+function closeReasons(channel: IpcChannel): string[] {
+  const reasons: string[] = [];
+  channel.onClose((reason) => {
+    reasons.push(reason);
+  });
+  return reasons;
+}
+
 interface LinkEnd {
   readonly channel: IpcChannel;
   readonly peerSend: (message: IpcMessage) => void;
   readonly peerClose: (reason: string) => void;
+}
+
+function closeBothSides(
+  peerClose: LinkEnd['peerClose'],
+  channel: IpcChannel,
+): void {
+  peerClose('first');
+  peerClose('second');
+  channel.close('third');
 }
 
 function inMemoryEnd(): LinkEnd {
@@ -229,10 +246,7 @@ describe.each([
 
   test('reports a peer close to the close handler', () => {
     const { channel, peerClose } = open();
-    const reasons: string[] = [];
-    channel.onClose((reason) => {
-      reasons.push(reason);
-    });
+    const reasons = closeReasons(channel);
 
     peerClose('portal shutting down');
 
@@ -253,14 +267,9 @@ describe.each([
 
   test('reports a close at most once', () => {
     const { channel, peerClose } = open();
-    const reasons: string[] = [];
-    channel.onClose((reason) => {
-      reasons.push(reason);
-    });
+    const reasons = closeReasons(channel);
 
-    peerClose('first');
-    peerClose('second');
-    channel.close('third');
+    closeBothSides(peerClose, channel);
 
     expect(reasons).toEqual(['first']);
   });
@@ -269,10 +278,7 @@ describe.each([
     const { channel, peerClose } = open();
 
     peerClose('gone');
-    const reasons: string[] = [];
-    channel.onClose((reason) => {
-      reasons.push(reason);
-    });
+    const reasons = closeReasons(channel);
 
     expect(reasons).toEqual(['gone']);
   });
@@ -287,23 +293,21 @@ describe.each([
     }).toThrow(IpcChannelClosedError);
   });
 
-  test('throws from send after the peer closed', () => {
-    const { channel, peerClose } = open();
-
-    peerClose('server died');
-
-    expect(() => {
-      channel.send(hello);
-    }).toThrow(IpcChannelClosedError);
-  });
-
-  test('names the close reason in the send error', () => {
+  test('send after peer close throws IpcChannelClosedError with the close reason', () => {
     const { channel, peerClose } = open();
     peerClose('server died');
 
-    expect(() => {
+    let failure: unknown;
+    try {
       channel.send(hello);
-    }).toThrow(/server died/);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(IpcChannelClosedError);
+    expect(failure).toHaveProperty(
+      'message',
+      expect.stringMatching(/server died/),
+    );
   });
 
   test('lets the close handler close its own side without recursing', () => {
@@ -353,22 +357,16 @@ describe('createInMemoryChannelPair', () => {
     },
   );
 
-  test('carries messages from A to B', () => {
-    const [a, b] = createInMemoryChannelPair();
-    const received = receive(b);
+  test.each([
+    ['A to B', 0, 1, hello],
+    ['B to A', 1, 0, shutdown],
+  ] as const)('carries messages from %s', (_direction, from, to, message) => {
+    const pair = createInMemoryChannelPair();
+    const received = receive(pair[to]);
 
-    a.send(hello);
+    pair[from].send(message);
 
-    expect(received).toEqual([hello]);
-  });
-
-  test('carries messages from B to A', () => {
-    const [a, b] = createInMemoryChannelPair();
-    const received = receive(a);
-
-    b.send(shutdown);
-
-    expect(received).toEqual([shutdown]);
+    expect(received).toEqual([message]);
   });
 
   test('preserves order and does not echo to the sender', () => {
@@ -401,18 +399,10 @@ describe('createInMemoryChannelPair', () => {
 
   test('fires onClose only once even when both sides close', () => {
     const [a, b] = createInMemoryChannelPair();
-    const reasonsB: string[] = [];
-    const reasonsA: string[] = [];
-    b.onClose((reason) => {
-      reasonsB.push(reason);
-    });
-    a.onClose((reason) => {
-      reasonsA.push(reason);
-    });
+    const reasonsB = closeReasons(b);
+    const reasonsA = closeReasons(a);
 
-    a.close('first');
-    a.close('second');
-    b.close('third');
+    closeBothSides((reason) => a.close(reason), b);
 
     expect(reasonsB).toEqual(['first']);
     expect(reasonsA).toEqual([]);
@@ -420,10 +410,7 @@ describe('createInMemoryChannelPair', () => {
 
   test('supplies a reason when close is called without one', () => {
     const [a, b] = createInMemoryChannelPair();
-    const reasons: string[] = [];
-    b.onClose((reason) => {
-      reasons.push(reason);
-    });
+    const reasons = closeReasons(b);
 
     a.close();
 

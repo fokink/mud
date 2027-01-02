@@ -7,6 +7,15 @@ import {
   validMessages,
 } from '../support/protocol.ts';
 
+function diagnosticExamples() {
+  return [
+    [null, 'null'],
+    ['hello', 'string "hello"'],
+    [7, 'number 7'],
+    [[], 'array'],
+  ] as const;
+}
+
 describe('parseIpcMessage', () => {
   test('accepts every message in the protocol', () => {
     for (const message of validMessages) {
@@ -104,12 +113,11 @@ describe('parseIpcMessage', () => {
     expect(reason).toContain('unknown ipc message type');
   });
 
-  test('rejects a missing type', () => {
-    expectRejected({}, 'must be a string');
-  });
-
-  test('rejects a non-string type', () => {
-    expectRejected({ type: 7 }, 'must be a string');
+  test.each([
+    ['missing', {}],
+    ['non-string', { type: 7 }],
+  ] as const)('rejects a %s type', (_case, input) => {
+    expectRejected(input, 'must be a string');
   });
 
   test('rejects a missing field', () => {
@@ -128,14 +136,12 @@ describe('parseIpcMessage', () => {
 
   test('never throws on hostile input', () => {
     const hostile: unknown[] = [
-      null,
+      ...diagnosticExamples().map(([raw]) => raw),
       undefined,
-      'hello',
       0,
       42,
       Number.NaN,
       true,
-      [],
       [{ type: 'hello' }],
       new Map(),
       Symbol('x'),
@@ -170,9 +176,8 @@ describe('parseIpcMessage', () => {
   });
 
   test('describes what it received so the reason is diagnosable', () => {
-    expect(rejectionReason(null)).toContain('null');
-    expect(rejectionReason('hello')).toContain('string "hello"');
-    expect(rejectionReason(7)).toContain('number 7');
-    expect(rejectionReason([])).toContain('array');
+    for (const [raw, description] of diagnosticExamples()) {
+      expectRejected(raw, description);
+    }
   });
 });

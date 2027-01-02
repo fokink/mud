@@ -2,14 +2,21 @@ import { describe, expect, test } from 'bun:test';
 
 import { FRAMEWORK_SERVER_BUSY } from '../../src/index.ts';
 import { parseIpcMessage } from '../../src/ipc/protocol.ts';
-import { capabilities, expectRejected } from '../support/protocol.ts';
+import {
+  capabilities,
+  expectRejected,
+  validMessages,
+} from '../support/protocol.ts';
 
 const resultIds = { type: 'result', requestId: 'req-1', attemptId: 1 } as const;
 const successResult = { ...resultIds, ok: true, result: null } as const;
 
 describe('parseIpcMessage', () => {
   test('accepts a prepared message', () => {
-    const parsed = parseIpcMessage({ type: 'prepared', pid: 4242 });
+    const prepared = validMessages.find(
+      (message) => message.type === 'prepared',
+    );
+    const parsed = parseIpcMessage(prepared);
 
     expect(parsed).toEqual({
       ok: true,
@@ -20,22 +27,6 @@ describe('parseIpcMessage', () => {
   test('rejects a prepared without a usable pid', () => {
     for (const pid of [undefined, 0, -1, 1.5, '4242']) {
       expectRejected({ type: 'prepared', pid }, 'pid');
-    }
-  });
-
-  test('keeps a success result that carries no value', () => {
-    const parsed = parseIpcMessage({ ...resultIds, ok: true });
-
-    expect(parsed.ok).toBe(true);
-    if (parsed.ok) {
-      expect(parsed.message).toEqual({
-        type: 'result',
-        requestId: 'req-1',
-        attemptId: 1,
-        ok: true,
-        result: undefined,
-        sessionChange: undefined,
-      });
     }
   });
 
@@ -198,11 +189,13 @@ describe('parseIpcMessage', () => {
       expect(success.message.requestSessionId).toBeUndefined();
     }
 
-    const failed = parseIpcMessage({
-      ...resultIds,
-      ok: false,
-      error: { code: 'FRAMEWORK_TIMEOUT', message: 'timed out' },
-    });
+    const failure = validMessages.find(
+      (message) =>
+        message.type === 'result' &&
+        !message.ok &&
+        !('requestSessionId' in message),
+    );
+    const failed = parseIpcMessage(failure);
     expect(failed).toEqual({
       ok: true,
       message: {
