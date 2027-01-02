@@ -118,7 +118,7 @@ describe('WsTransport option validation', () => {
       for (const [value, Expected] of invalid) {
         const call = () => createTransport(options(value));
         expect(call).toThrow(Expected);
-        expect(call).toThrow(new RegExp(`^${name}\\b`));
+        expect(call).toThrow(new RegExp(`^${RegExp.escape(name)}\\s`));
         expect(call).toThrow(
           new RegExp(`, got ${RegExp.escape(String(value))}$`),
         );
@@ -148,7 +148,7 @@ describe('WsTransport option validation', () => {
     expect(() => createTransport(tooSmall)).toThrow(RangeError);
     expect(() => createTransport(tooSmall)).toThrow(/^maxQueuedBytes \(1023\)/);
     expect(() => createTransport(tooSmall)).toThrow(
-      /\bmaxMessageBytes \(1024\)/,
+      /\smaxMessageBytes \(1024\)/,
     );
     // Equal is the smallest queue that can hold a maximum-size frame.
     expect(() =>
@@ -174,18 +174,21 @@ describe('WsTransport option validation', () => {
   );
 
   test('rejects an empty hostname or path, and a path without a leading slash', () => {
-    expect(() => createTransport({ hostname: '' })).toThrow(RangeError);
-    expect(() => createTransport({ hostname: '' })).toThrow(/^hostname\b/);
-    expect(() => createTransport({ hostname: 0 as unknown as string })).toThrow(
-      TypeError,
-    );
-    expect(() => createTransport({ path: '' })).toThrow(RangeError);
+    for (const name of ['hostname', 'path'] as const) {
+      const field = new RegExp(`^${RegExp.escape(name)}\\s`);
+      const empty = () => createTransport({ [name]: '' });
+      expect(empty).toThrow(RangeError);
+      expect(empty).toThrow(field);
+      expect(empty).toThrow(/, got ""$/);
+
+      const nonString = () => createTransport({ [name]: 0 });
+      expect(nonString).toThrow(TypeError);
+      expect(nonString).toThrow(field);
+      expect(nonString).toThrow(/, got 0$/);
+    }
     expect(() => createTransport({ path: 'ws' })).toThrow(RangeError);
-    expect(() => createTransport({ path: 'ws' })).toThrow(/^path\b/);
+    expect(() => createTransport({ path: 'ws' })).toThrow(/^path\s/);
     expect(() => createTransport({ path: 'ws' })).toThrow(/, got "ws"$/);
-    expect(() => createTransport({ path: 0 as unknown as string })).toThrow(
-      TypeError,
-    );
     expect(() =>
       createTransport({ hostname: 'localhost', path: '/' }),
     ).not.toThrow();
