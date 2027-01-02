@@ -87,10 +87,12 @@ class Repository {
   reject(paths: string[], reason: string) {
     const before = readdirSync(this.temp).toSorted();
     const result = this.bun(script, ...paths);
+    const message = result.stderr.toString();
     expect(result.exitCode).toBe(1);
-    expect(result.stderr.toString()).toContain(reason);
+    expect(message).toContain(reason);
     expect(result.stdout.toString()).toBe('');
     expect(readdirSync(this.temp).toSorted()).toEqual(before);
+    return message;
   }
 }
 
@@ -187,6 +189,37 @@ test('rejects a tracked path that would split into multiple lines', () => {
   using repo = new Repository();
   repo.init('a.test.ts', 'b\nc.test.ts');
   repo.reject(['a.test.ts'], '清单无法原样表示');
+});
+
+test.each([
+  ['a.test.ts?copy.test.ts', 'a.test.ts', '?'],
+  ['src\\copy.test.ts', 'src/copy.test.ts', '反斜杠'],
+])('rejects ambiguous Bun path %s in either list', (path, other, reason) => {
+  using repo = new Repository();
+  repo.init(other, path);
+  const index = repo.git('ls-files', '--stage');
+  const status = repo.git('status', '--porcelain', '-uall');
+  for (const selected of [path, other]) {
+    const message = repo.reject([selected], '清单无法原样表示');
+    expect(message).toContain(reason);
+    expect(message).toContain(JSON.stringify(path));
+    expect(repo.git('ls-files', '--stage')).toBe(index);
+    expect(repo.git('status', '--porcelain', '-uall')).toBe(status);
+  }
+});
+
+test('reports all unsupported paths before accessing the output directory', () => {
+  using repo = new Repository();
+  const paths = [
+    ' leading.test.ts',
+    'a.test.ts?copy.test.ts',
+    'src\\copy.test.ts',
+  ];
+  repo.init(...paths);
+  // 若先准备输出目录，缺失的 TMPDIR 会让路径诊断变成 ENOENT。
+  repo.env.TMPDIR = join(repo.temp, 'missing');
+  const message = repo.reject(['a.test.ts?copy.test.ts'], '清单无法原样表示');
+  for (const path of paths) expect(message).toContain(JSON.stringify(path));
 });
 
 test('refuses to write inside the worktree even when TMPDIR is a symlink', () => {
