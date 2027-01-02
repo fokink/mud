@@ -11,14 +11,22 @@ import {
   refusalDisconnects,
 } from './connection-layer.refusal.support.ts';
 
+async function startHangingRequest() {
+  const h = sessionHarness({ maxQueuedPerConnection: 1 });
+  await h.layer.start();
+  const connection = h.transport.connect('c1');
+  const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+  await h.executing;
+  // Enqueue in the caller's stack so the first refusal follows without a yield.
+  const queueWait = () =>
+    h.transport.receive('c1', '{"id":"wait","method":"work"}');
+  return { h, connection, running, queueWait };
+}
+
 describe('ConnectionLayer refusal writes', () => {
   test('a same-stack burst of fulfilled refusal sends keeps the waiting request', async () => {
-    const h = sessionHarness({ maxQueuedPerConnection: 1 });
-    await h.layer.start();
-    h.transport.connect('c1');
-    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await h.executing;
-    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const { h, running, queueWait } = await startHangingRequest();
+    const queued = queueWait();
     try {
       const burst = Array.from({ length: 65 }, (_, i) =>
         h.transport.receive('c1', `{"id":"r${i}","method":"work"}`),
@@ -37,12 +45,8 @@ describe('ConnectionLayer refusal writes', () => {
 
   test('a fulfilled Promise subclass with inherited then frees refusal capacity immediately', async () => {
     class SendPromise extends Promise<void> {}
-    const h = sessionHarness({ maxQueuedPerConnection: 1 });
-    await h.layer.start();
-    const connection = h.transport.connect('c1');
-    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await h.executing;
-    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const { h, connection, running, queueWait } = await startHangingRequest();
+    const queued = queueWait();
     const frames: Record<string, unknown>[] = [];
     connection.send = (frame) => {
       frames.push(parseFrame(frame));
@@ -149,13 +153,9 @@ describe('ConnectionLayer refusal writes', () => {
   );
 
   test('raw refusal settlement releases capacity before diagnostic completion', async () => {
-    const h = sessionHarness({ maxQueuedPerConnection: 1 });
-    await h.layer.start();
-    const connection = h.transport.connect('c1');
+    const { h, connection, running, queueWait } = await startHangingRequest();
     const send = connection.send.bind(connection);
-    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await h.executing;
-    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const queued = queueWait();
     const sends: {
       readonly raw: PromiseWithResolvers<void>;
       settled: boolean;
@@ -214,12 +214,8 @@ describe('ConnectionLayer refusal writes', () => {
   });
 
   test('one pending refusal rejected before timeout frees exactly one slot and warns once', async () => {
-    const h = sessionHarness({ maxQueuedPerConnection: 1 });
-    await h.layer.start();
-    const connection = h.transport.connect('c1');
-    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await h.executing;
-    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const { h, connection, running, queueWait } = await startHangingRequest();
+    const queued = queueWait();
     const held: HeldSends[] = [];
     const refusals: Promise<void>[] = [];
     try {
@@ -272,22 +268,22 @@ describe('ConnectionLayer refusal writes', () => {
   });
 
   test('refusal writes that settle free their place under the bound', async () => {
-    const h = sessionHarness({ maxQueuedPerConnection: 1 });
-    await h.layer.start();
-    h.transport.connect('c1');
-    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await h.executing;
-    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    const { h, running, queueWait } = await startHangingRequest();
+    const queued = queueWait();
 
-    for (let i = 0; i <= MAX_REFUSALS_IN_FLIGHT; i += 1) {
-      await h.transport.receive('c1', `{"id":"r${i}","method":"work"}`);
+    try {
+      // Unlike a same-stack burst, each write settles before the next refusal.
+      for (let i = 0; i <= MAX_REFUSALS_IN_FLIGHT; i += 1) {
+        await h.transport.receive('c1', `{"id":"r${i}","method":"work"}`);
+      }
+
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+      expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+    } finally {
+      h.controlled.release();
+      await Promise.all([running, queued]);
+      await h.layer.stop();
     }
-
-    expect(h.transport.closedWith('c1')).toBeUndefined();
-    expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
-    expect(refusalDisconnects(h.logs())).toEqual([]);
-    h.controlled.release();
-    await Promise.all([running, queued]);
-    await h.layer.stop();
   });
 });

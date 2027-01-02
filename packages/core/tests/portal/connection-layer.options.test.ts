@@ -164,29 +164,24 @@ describe('ConnectionLayer event send bound resolution', () => {
     expect(sendTimeoutOf(layer)).toBe(25);
   });
 
-  test('ignores an Infinity declaration: an unbounded wait would pin the serial slot', () => {
-    const layer = layerWithTransport(
-      new FakeTransport({ sendTimeoutMs: Number.POSITIVE_INFINITY }),
-    );
-
-    // WsTransport accepts Infinity to disable its own send timeout, so the
-    // layer must not adopt it as the event bound. The fallback is complete on
-    // its own and takes no slack: there is no transport timer to outlast.
-    expect(sendTimeoutOf(layer)).toBe(UNDECLARED_EVENT_SEND_TIMEOUT_MS);
-  });
-
-  test('ignores an unusable declaration (0, negative, NaN)', () => {
-    for (const declared of [0, -1, Number.NaN]) {
-      const layer = layerWithTransport(
-        new FakeTransport({ sendTimeoutMs: declared }),
-      );
+  test.each<{ declared: number | 'omitted' }>([
+    { declared: Number.POSITIVE_INFINITY },
+    { declared: 0 },
+    { declared: -1 },
+    { declared: Number.NaN },
+    { declared: 'omitted' },
+  ])(
+    'uses the fallback bound when the transport timeout is $declared',
+    ({ declared }) => {
+      // WsTransport accepts Infinity to disable its own timer. Without a usable
+      // transport timer to outlast, the fallback takes no slack.
+      const layer =
+        declared === 'omitted'
+          ? createLayer()
+          : layerWithTransport(new FakeTransport({ sendTimeoutMs: declared }));
       expect(sendTimeoutOf(layer)).toBe(UNDECLARED_EVENT_SEND_TIMEOUT_MS);
-    }
-  });
-
-  test('falls back to the undeclared bound when the transport declares nothing', () => {
-    expect(sendTimeoutOf(createLayer())).toBe(UNDECLARED_EVENT_SEND_TIMEOUT_MS);
-  });
+    },
+  );
 
   test('keeps a near-maximum declaration inside the usable timer range', () => {
     // Adding slack to a declaration near the 32-bit timer ceiling would push

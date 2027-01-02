@@ -49,33 +49,45 @@ describe('ConnectionLayer connection admission', () => {
     },
   );
 
-  test('passes the semantic connection-limit reason to the transport', async () => {
-    const { transport, layer } = sessionHarness({ maxConnections: 1 });
-    await layer.start();
+  test.each(['immediate', 'after-request'] as const)(
+    'passes the semantic connection-limit reason; stop: %s',
+    exercise,
+  );
 
-    transport.connect('c1');
-    transport.connect('c2');
-
-    expect(transport.closedWith('c2')).toEqual({
-      reason: 'connection-limit',
-    });
-    await layer.stop();
-  });
-
-  test('refuses a new connection once maxConnections is reached', async () => {
-    const { transport, layer, controlled, logs } = sessionHarness({
+  test('frees a connection slot when a connection disconnects', async () => {
+    const { transport, layer, controlled } = sessionHarness({
       maxConnections: 1,
     });
     await layer.start();
 
     transport.connect('c1');
+    await transport.disconnect('c1');
     transport.connect('c2');
 
-    // The framework passes its semantic reason; the transport chooses how to
-    // encode that reason on the wire.
+    expect(transport.closedWith('c2')).toBeUndefined();
+    await transport.receive('c2', '{"id":"1","method":"next"}');
+    expect(controlled.requests.map((request) => request.connectionId)).toEqual([
+      'c2',
+    ]);
+    await layer.stop();
+  });
+});
+
+async function exercise(mode: 'immediate' | 'after-request') {
+  const { transport, layer, controlled, logs } = sessionHarness({
+    maxConnections: 1,
+  });
+  await layer.start();
+  try {
+    // In immediate mode both connects and stop() must share one call stack:
+    // yielding would let the refusal callback finish before shutdown starts.
+    transport.connect('c1');
+    transport.connect('c2');
     expect(transport.closedWith('c2')).toEqual({
       reason: 'connection-limit',
     });
+    if (mode === 'immediate') return;
+
     // The refused connection never reaches the executor or receives a frame.
     expect(controlled.requests).toEqual([]);
     expect(transport.sentTo('c2')).toEqual([]);
@@ -98,24 +110,7 @@ describe('ConnectionLayer connection admission', () => {
     expect(controlled.requests.map((request) => request.connectionId)).toEqual([
       'c1',
     ]);
+  } finally {
     await layer.stop();
-  });
-
-  test('frees a connection slot when a connection disconnects', async () => {
-    const { transport, layer, controlled } = sessionHarness({
-      maxConnections: 1,
-    });
-    await layer.start();
-
-    transport.connect('c1');
-    await transport.disconnect('c1');
-    transport.connect('c2');
-
-    expect(transport.closedWith('c2')).toBeUndefined();
-    await transport.receive('c2', '{"id":"1","method":"next"}');
-    expect(controlled.requests.map((request) => request.connectionId)).toEqual([
-      'c2',
-    ]);
-    await layer.stop();
-  });
-});
+  }
+}

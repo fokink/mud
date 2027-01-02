@@ -14,14 +14,44 @@ import {
   scriptedTransport,
   sessionHarness,
 } from '../support/connection-layer.ts';
+import { sessionHarness as queueHarness } from './connection-layer.queue.support.ts';
 
-function refusalLayer(codec?: Codec) {
+async function expectShutdownRefusal(
+  payload: string,
+  id: string,
+  codec?: Codec,
+) {
   const order: string[] = [];
   const { executor } = scriptedExecutor(order);
   const { transport } = scriptedTransport(order);
   const { logger, logs } = layerLogs();
   const layer = new ConnectionLayer({ transport, executor, codec, logger });
-  return { layer, logs };
+  await layer.start();
+  const { connection, sent } = fakeConnection('c1');
+  await layer.onConnect(connection);
+
+  const stopping = layer.stop();
+  try {
+    await layer.onMessage(connection, payload);
+  } finally {
+    await stopping;
+  }
+
+  expect(sent.map(parseFrame)).toEqual([
+    {
+      id,
+      ok: false,
+      error: {
+        code: 'FRAMEWORK_SHUTDOWN',
+        message: 'connection layer is shutting down',
+      },
+    },
+  ]);
+  const refusals = logs().filter(
+    (entry) => entry.code === 'FRAMEWORK_SHUTDOWN',
+  );
+  expect(refusals).toHaveLength(1);
+  return refusals[0];
 }
 
 beforeEach(() => {
@@ -44,77 +74,27 @@ function connectionEvent(eventId: string, connectionId = 'c1'): ServerEvent {
 
 describe('ConnectionLayer shutdown', () => {
   test('answers a request that arrives during shutdown with FRAMEWORK_SHUTDOWN', async () => {
-    const { layer, logs } = refusalLayer();
-    await layer.start();
-    const { connection, sent } = fakeConnection('c1');
-    await layer.onConnect(connection);
-
-    const stopping = layer.stop();
-    await layer.onMessage(connection, '{"id":"late","method":"work"}');
-    await stopping;
-
-    const frame = parseFrame(sent[0] ?? '{}');
-    expect(frame).toEqual({
-      id: 'late',
-      ok: false,
-      error: {
-        code: 'FRAMEWORK_SHUTDOWN',
-        message: 'connection layer is shutting down',
-      },
-    });
-    expect(
-      logs().filter((entry) => entry.code === 'FRAMEWORK_SHUTDOWN'),
-    ).toHaveLength(1);
+    await expectShutdownRefusal('{"id":"late","method":"work"}', 'late');
   });
 
   test('logs the client ID of a request refused during shutdown', async () => {
-    const { layer, logs } = refusalLayer();
-    await layer.start();
-    const { connection } = fakeConnection('c1');
-    await layer.onConnect(connection);
-
-    const stopping = layer.stop();
-    await layer.onMessage(connection, '{"id":"client-late","method":"work"}');
-    await stopping;
-
-    const refusals = logs().filter(
-      (entry) => entry.code === 'FRAMEWORK_SHUTDOWN',
+    const refusal = await expectShutdownRefusal(
+      '{"id":"client-late","method":"work"}',
+      'client-late',
     );
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0]).toMatchObject({
+    expect(refusal).toMatchObject({
       level: 'warn',
       connectionId: 'c1',
       clientRequestId: 'client-late',
       reason: 'request arrived after shutdown started',
     });
-    expect(refusals[0]).not.toHaveProperty('requestId');
+    expect(refusal).not.toHaveProperty('requestId');
   });
 
   test('refuses an undecodable frame during shutdown without a clientRequestId log field', async () => {
-    const { layer, logs } = refusalLayer();
-    await layer.start();
-    const { connection, sent } = fakeConnection('c1');
-    await layer.onConnect(connection);
-
-    const stopping = layer.stop();
-    await layer.onMessage(connection, 'not json');
-    await stopping;
-
-    // The wire reply keeps the documented empty id; the log must not report an
-    // empty `clientRequestId` for a frame that never had one.
-    expect(parseFrame(sent[0] ?? '{}')).toEqual({
-      id: '',
-      ok: false,
-      error: {
-        code: 'FRAMEWORK_SHUTDOWN',
-        message: 'connection layer is shutting down',
-      },
-    });
-    const refusals = logs().filter(
-      (entry) => entry.code === 'FRAMEWORK_SHUTDOWN',
-    );
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0]).not.toHaveProperty('clientRequestId');
+    // Only the wire reply uses an empty id when correlation is impossible.
+    const refusal = await expectShutdownRefusal('not json', '');
+    expect(refusal).not.toHaveProperty('clientRequestId');
   });
 
   test('treats an empty id from a custom codec as uncorrelated during shutdown', async () => {
@@ -123,31 +103,13 @@ describe('ConnectionLayer shutdown', () => {
       encode: (value) => json.encode(value),
       decode: () => ({ id: '', method: 'late', payload: null }),
     };
-    const { layer, logs } = refusalLayer(emptyIdCodec);
-    await layer.start();
-    const { connection, sent } = fakeConnection('c1');
-    await layer.onConnect(connection);
-
-    const stopping = layer.stop();
-    await layer.onMessage(connection, 'custom frame');
-    await stopping;
-
-    // Shutdown has no INVALID_ENVELOPE path: an unreadable id becomes "no
-    // correlation", so the reply keeps the documented empty id and the log
-    // omits `clientRequestId` rather than reporting an empty key.
-    expect(parseFrame(sent[0] ?? '{}')).toEqual({
-      id: '',
-      ok: false,
-      error: {
-        code: 'FRAMEWORK_SHUTDOWN',
-        message: 'connection layer is shutting down',
-      },
-    });
-    const refusals = logs().filter(
-      (entry) => entry.code === 'FRAMEWORK_SHUTDOWN',
+    // A decoded empty id also means no correlation, not an INVALID_ENVELOPE.
+    const refusal = await expectShutdownRefusal(
+      'custom frame',
+      '',
+      emptyIdCodec,
     );
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0]).not.toHaveProperty('clientRequestId');
+    expect(refusal).not.toHaveProperty('clientRequestId');
   });
 });
 
@@ -220,7 +182,7 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
   });
 
   test('lets a started request finish with its receipt while a waiting one is dropped', async () => {
-    const h = sessionHarness({
+    const h = queueHarness({
       shutdownTimeoutMs: 20,
       createRequestId: (() => {
         let next = 0;
@@ -232,7 +194,8 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     h.transport.connect('c2');
 
     // c1's request is already running and finishes inside the drain budget.
-    const started = h.transport.receive('c1', '{"id":"a1","method":"work"}');
+    const started = h.transport.receive('c1', '{"id":"a1","method":"hang"}');
+    await h.executing;
     // c2's request waits behind a frame that never settles, so its turn never
     // comes: the drain budget runs out with it still queued.
     const held = h.transport.holdSends('c2');
@@ -241,7 +204,9 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     const waiting = h.transport.receive('c2', '{"id":"b1","method":"work"}');
     await nextTurn();
 
+    const statusAtStop = Bun.peek.status(started);
     const stopping = h.layer.stop();
+    h.controlled.release();
     await started;
     const c1Frames = h.transport.sentTo('c1').map(parseFrame);
     vi.advanceTimersByTime(40);
@@ -253,9 +218,10 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
 
     // The started request ran to completion and was answered; it is not a
     // shutdown casualty.
-    expect(h.controlled.started).toContain('work');
-    expect(c1Frames).toEqual([{ id: 'a1', ok: true, result: 'work' }]);
-    expect(h.controlled.finished).toContain('work');
+    expect(statusAtStop).toBe('pending');
+    expect(h.controlled.started).toEqual(['hang']);
+    expect(c1Frames).toEqual([{ id: 'a1', ok: true, result: 'hang' }]);
+    expect(h.controlled.finished).toEqual(['hang']);
 
     const dropped = h
       .logs()

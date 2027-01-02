@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 
+import { withDeadline } from '@fokink/mud-test-support';
+
 import { createJsonLogger } from '../../src/logging/json-logger.ts';
 import type { Logger } from '../../src/logging/types.ts';
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
+import type { ConnectionHealth } from '../../src/portal/health.ts';
 import type {
   ExecutorHealth,
   RequestExecutor,
@@ -40,28 +43,39 @@ describe('ConnectionLayer health', () => {
     });
   });
 
-  test('reports starting while the transport has not started yet', async () => {
+  test('reports starting immediately and while transport.start is pending', async () => {
+    const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const transport: Transport = {
-      start: () => gate.promise,
+      start: () => {
+        entered.resolve();
+        return gate.promise;
+      },
       stop: () => Promise.resolve(),
     };
     const layer = new ConnectionLayer({
       transport,
       executor: stubExecutor(() => READY),
     });
-
-    const starting = layer.start();
-    expect(layer.health()).toEqual({
+    const expected: ConnectionHealth = {
       state: 'starting',
       ready: false,
       listening: false,
       connections: 0,
       executor: { state: 'ready', ready: true },
       eventBacklog: EMPTY_BACKLOG,
-    });
-    gate.resolve();
-    await starting;
+    };
+
+    const starting = layer.start();
+    try {
+      expect(layer.health()).toEqual(expected);
+      await withDeadline(entered.promise, 1000, 'transport.start entry');
+      expect(layer.health()).toEqual(expected);
+    } finally {
+      gate.resolve();
+      await starting;
+      await layer.stop();
+    }
   });
 
   test('reports ready and the admitted connection count once started', async () => {

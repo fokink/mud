@@ -163,28 +163,35 @@ function assertMatches(router: SessionRouter, model: RoutingModel): void {
   }
 }
 
-function assertInvariants(router: SessionRouter, model: RoutingModel): void {
-  // 1. The two maps are inverse maps of each other.
+function assertInverse(
+  name: string,
+  routes: RoutingModel | SessionRouter,
+): void {
   for (const connectionId of CONNECTIONS) {
-    const sessionId = model.sessionOf(connectionId);
+    const sessionId = routes.sessionOf(connectionId);
     if (
       sessionId !== undefined &&
-      model.connectionOf(sessionId) !== connectionId
+      routes.connectionOf(sessionId) !== connectionId
     ) {
-      throw new Error(`model is not inverse around ${connectionId}`);
+      throw new Error(`${name} is not inverse around ${connectionId}`);
     }
   }
   for (const sessionId of SESSIONS) {
-    const connectionId = model.connectionOf(sessionId);
+    const connectionId = routes.connectionOf(sessionId);
     if (
       connectionId !== undefined &&
-      model.sessionOf(connectionId) !== sessionId
+      routes.sessionOf(connectionId) !== sessionId
     ) {
-      throw new Error(`model is not inverse around ${sessionId}`);
+      throw new Error(`${name} is not inverse around ${sessionId}`);
     }
   }
+}
 
-  // 2. One holder per connection and one connection per Session.
+function assertInvariants(router: SessionRouter, model: RoutingModel): void {
+  assertInverse('router', router);
+  assertInverse('model', model);
+
+  // One holder per connection and one connection per Session.
   const heldSessions = CONNECTIONS.map((id) => router.sessionOf(id)).filter(
     (id): id is string => id !== undefined,
   );
@@ -193,10 +200,16 @@ function assertInvariants(router: SessionRouter, model: RoutingModel): void {
     router.connectionOf(id),
   ).filter((id): id is string => id !== undefined);
   expect(new Set(routedConnections).size).toBe(routedConnections.length);
+}
 
-  // 3. The barrier count is never negative.
+function assertPendingCounts(
+  router: SessionRouter,
+  runningSession?: string,
+): void {
   for (const sessionId of SESSIONS) {
-    expect(router.pendingCount(sessionId)).toBeGreaterThanOrEqual(0);
+    expect(router.pendingCount(sessionId), `barriers for ${sessionId}`).toBe(
+      sessionId === runningSession ? 1 : 0,
+    );
   }
 }
 
@@ -213,7 +226,7 @@ function failWithSequence(
 }
 
 describe('SessionRouter model', () => {
-  test('100 random bind/unbind/release sequences match the inverse maps', () => {
+  test('100 random bind/unbind/release sequences match the inverse maps', async () => {
     for (let sequence = 0; sequence < 100; sequence += 1) {
       const seed = Math.imul(sequence + 1, 0x9e3779b1) >>> 0;
       const random = mulberry32(seed);
@@ -227,6 +240,9 @@ describe('SessionRouter model', () => {
           applyEvent(router, model, event);
           assertMatches(router, model);
           assertInvariants(router, model);
+          // Routes change synchronously; bind's resolved terminal clears in a microtask.
+          await Promise.resolve();
+          assertPendingCounts(router);
         } catch (error) {
           failWithSequence(error, seed, events);
         }
@@ -261,6 +277,7 @@ describe('SessionRouter model', () => {
 
       try {
         expect(startedSession).toBe(sessionId);
+        assertPendingCounts(router, sessionId);
         for (let step = 0; step < 80; step += 1) {
           const event = randomEvent(random);
           events.push(describeEvent(event));
@@ -269,20 +286,16 @@ describe('SessionRouter model', () => {
           await Promise.resolve();
           assertMatches(router, model);
           assertInvariants(router, model);
-          // 4. Takeover, unbind and disconnect keep the unfinished barrier.
-          if (router.pendingCount(sessionId) < 1) {
-            throw new Error(
-              `barrier for ${sessionId} was dropped while a request was unfinished`,
-            );
-          }
+          assertPendingCounts(router, sessionId);
         }
         gate.resolve();
         await running;
         await Promise.resolve();
         await Promise.resolve();
-        // 5. Finishing a request does not change the route.
+        // Finishing a request does not change the route.
         assertMatches(router, model);
-        expect(router.pendingCount(sessionId)).toBe(0);
+        assertInvariants(router, model);
+        assertPendingCounts(router);
       } catch (error) {
         gate.resolve();
         await running;

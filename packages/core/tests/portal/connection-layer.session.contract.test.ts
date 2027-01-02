@@ -3,8 +3,8 @@ import { describe, expect, test } from 'bun:test';
 import { parseFrame, silentLogger } from '@fokink/mud-test-support';
 
 import { ConnectionLayer } from '../../src/portal/connection-layer.ts';
-import type { SessionRouter } from '../../src/portal/session-router.ts';
 import { Dispatcher } from '../../src/server/dispatcher.ts';
+import type { FakeTransport } from '../fixtures/fake-transport.ts';
 import { localExecutor } from '../fixtures/local-executor.ts';
 import { MemoryStorageBackend } from '../fixtures/memory-backend.ts';
 import {
@@ -15,23 +15,22 @@ import {
   sessionHarness,
 } from '../support/connection-layer.ts';
 import { heldHandler, registerSessionBinding } from '../support/dispatcher.ts';
+import { sessionWaitEntered } from './connection-layer.queue.support.ts';
 
-function sessionWaitEntered(
-  layer: ConnectionLayer,
-  connectionId: string,
-): Promise<void> {
-  const { router } = layer as unknown as { readonly router: SessionRouter };
-  const entered = Promise.withResolvers<void>();
-  const run = router.run.bind(router);
-  router.run = (...args) => {
-    const pending = run(...args);
-    if (args[0] === connectionId) {
-      router.run = run;
-      entered.resolve();
-    }
-    return pending;
-  };
-  return entered.promise;
+async function holdSessionDuringTakeover(
+  dispatcher: Dispatcher,
+  transport: FakeTransport,
+) {
+  const held = heldHandler(null);
+  registerSessionBinding(dispatcher, 'bind', 's1');
+  dispatcher.register('hold', held.handler, { access: 'public' });
+  transport.connect('c1');
+  await transport.receive('c1', '{"id":"1","method":"bind"}');
+  const holding = transport.receive('c1', '{"id":"2","method":"hold"}');
+  await held.entered;
+  transport.connect('c2');
+  await transport.receive('c2', '{"id":"3","method":"bind"}');
+  return { held, holding };
 }
 
 describe('ConnectionLayer session routing', () => {
@@ -129,10 +128,7 @@ describe('ConnectionLayer session routing', () => {
     const { transport, dispatcher, layer, logs } = await harness({
       timeoutMs: 5000,
     });
-    const held = heldHandler(null);
     let nextStarted = false;
-    registerSessionBinding(dispatcher, 'bind', 's1');
-    dispatcher.register('hold', held.handler, { access: 'public' });
     dispatcher.register(
       'next',
       async () => {
@@ -141,12 +137,10 @@ describe('ConnectionLayer session routing', () => {
       },
       { access: 'public' },
     );
-    transport.connect('c1');
-    await transport.receive('c1', '{"id":"1","method":"bind"}');
-    const holding = transport.receive('c1', '{"id":"2","method":"hold"}');
-    await held.entered;
-    transport.connect('c2');
-    await transport.receive('c2', '{"id":"3","method":"bind"}');
+    const { held, holding } = await holdSessionDuringTakeover(
+      dispatcher,
+      transport,
+    );
     const waiting = sessionWaitEntered(layer, 'c2');
     const next = transport.receive('c2', '{"id":"4","method":"next"}');
     await waiting;
@@ -280,10 +274,7 @@ describe('ConnectionLayer session routing', () => {
     const { transport, dispatcher, layer, logs } = await harness({
       timeoutMs: 5000,
     });
-    const held = heldHandler(null);
     let otherStarted = false;
-    registerSessionBinding(dispatcher, 'bind', 's1');
-    dispatcher.register('hold', held.handler, { access: 'public' });
     dispatcher.register(
       'bind-other',
       async (ctx) => {
@@ -293,13 +284,10 @@ describe('ConnectionLayer session routing', () => {
       },
       { access: 'public', mayChangeSession: true },
     );
-    transport.connect('c1');
-    await transport.receive('c1', '{"id":"1","method":"bind"}');
-    const holding = transport.receive('c1', '{"id":"2","method":"hold"}');
-    await held.entered;
-
-    transport.connect('c2');
-    await transport.receive('c2', '{"id":"3","method":"bind"}');
+    const { held, holding } = await holdSessionDuringTakeover(
+      dispatcher,
+      transport,
+    );
     const waiting = sessionWaitEntered(layer, 'c2');
     const other = transport.receive('c2', '{"id":"4","method":"bind-other"}');
     await waiting;

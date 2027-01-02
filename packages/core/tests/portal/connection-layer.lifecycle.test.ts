@@ -262,7 +262,9 @@ describe('ConnectionLayer lifecycle', () => {
 
     const error = await rejectionOf(layer.start());
 
-    expect(error.message).toMatch(/cannot start while started/);
+    expect(error.message).toMatch(
+      /^connection layer cannot start while started/,
+    );
   });
 
   test('starts the executor before the transport', async () => {

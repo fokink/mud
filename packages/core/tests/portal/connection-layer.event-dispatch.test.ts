@@ -11,7 +11,18 @@ import {
   sendFailures,
   sessionEvent,
 } from '../support/connection-layer.events.ts';
-import { sessionHarness } from '../support/connection-layer.ts';
+import {
+  type SessionHarness,
+  sessionHarness,
+} from '../support/connection-layer.ts';
+
+function expectSuccessorAfterTimeout(h: SessionHarness) {
+  expect(eventFrames(h.transport, 'c1').map((frame) => frame.eventId)).toEqual([
+    'e:0',
+    'e:1',
+  ]);
+  expect(sendFailures(h.logs())).toHaveLength(1);
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -407,10 +418,7 @@ describe('ConnectionLayer event dispatch under load', () => {
 
       // A successor is written once, even when it is queued in the same stack
       // that settles the old transport promise.
-      expect(
-        eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
-      ).toEqual(['e:0', 'e:1']);
-      expect(sendFailures(h.logs())).toHaveLength(1);
+      expectSuccessorAfterTimeout(h);
       await h.layer.stop();
     },
   );
@@ -437,9 +445,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     // The late rejection released the slot, so the queue keeps moving.
     h.deliver(roomEvent('e:1'));
     await nextTurn();
-    expect(
-      eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
-    ).toEqual(['e:0', 'e:1']);
+    expectSuccessorAfterTimeout(h);
   });
 
   test('a stuck reply write is bounded and the writer keeps serving the connection', async () => {
