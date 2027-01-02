@@ -193,6 +193,8 @@ describe('failed switch lifecycle ownership', () => {
       'close then record',
       'exit then close',
     ]) {
+      // These are close attempts, not necessarily notifications. In `before`,
+      // the owner can close the channel when registration fails; repeats are inert.
       test.each(['before', 'after'])(
         `exit observer %s attach cannot deliver or switch (${order}, replays=${maxReplays ?? 'default'})`,
         async (when) => {
@@ -418,6 +420,8 @@ describe('failed switch lifecycle ownership', () => {
               return { code: 0, signal: null, observed: true };
             if (fault.startsWith('second') && reads === 1) return undefined;
             if (fault === 'second crash') serverAt(h, 0).crash();
+            // `first throw` also hits the shared second-read fault, then
+            // returns undefined from the third read onward, unlike `always throws`.
             if (
               fault === 'always throws' ||
               (fault === 'first throw' && reads === 1) ||
@@ -664,6 +668,8 @@ describe('failed switch lifecycle ownership', () => {
     },
   );
 
+  // The owner can close the channel while handling the exit record, before
+  // the fake's optional close. A second close does not notify the peer again.
   test.each(channelModes)(
     'an unobserved exit notification revokes service before drain (closeChannelOnExit=%s)',
     async (_, closeChannelOnExit) => {

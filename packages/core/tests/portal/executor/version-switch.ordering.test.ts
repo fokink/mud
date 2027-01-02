@@ -25,6 +25,7 @@ import {
   SWITCH_COMPLETED,
   switchable,
 } from '../../support/version-switch.ts';
+import { expectRestartedReply } from './version-switch.support.ts';
 
 describe('IpcExecutor switchTo', () => {
   beforeEach(() => vi.useFakeTimers());
@@ -71,18 +72,16 @@ describe('IpcExecutor switchTo', () => {
     newServer.send(successMessage('buffered', 2, 'from-new'));
     expect(await buffered).toEqual({ ok: true, result: 'from-new' });
 
-    // `activate` reached the replacement only after the old process
-    // had closed and exited, never while it still held storage.
-    const oldTypes = messagesOf(serverAt(h, 0)).map((message) => message.type);
-    expect(oldTypes).toContain('shutdown');
-    const newTypes = messagesTo(newServer);
-    expect(newTypes.slice(0, 2)).toEqual(['hello', 'activate']);
-    expect(h.timeline.indexOf('old:recv:shutdown')).toBeLessThan(
-      h.timeline.indexOf('new:recv:activate'),
-    );
-    expect(h.timeline.indexOf('old:closed')).toBeLessThan(
-      h.timeline.indexOf('new:recv:activate'),
-    );
+    // Only the shared timeline establishes order across the two processes.
+    expect(messagesTo(serverAt(h, 0))).toContain('shutdown');
+    expect(messagesTo(newServer).slice(0, 2)).toEqual(['hello', 'activate']);
+    const shutdown = h.timeline.indexOf('old:recv:shutdown');
+    const closed = h.timeline.indexOf('old:closed');
+    const activate = h.timeline.indexOf('new:recv:activate');
+    expect(shutdown).toBeGreaterThanOrEqual(0);
+    expect(shutdown).toBeLessThan(activate);
+    expect(closed).toBeGreaterThanOrEqual(0);
+    expect(closed).toBeLessThan(activate);
 
     // Exactly one live Server: the old one is done and the new one is current.
     expect(serverAt(h, 0).killCount).toBe(0);
@@ -111,7 +110,7 @@ describe('IpcExecutor switchTo', () => {
     await h.executor.close();
   });
 
-  test('sends activate strictly after the old process reported closed', async () => {
+  test('sends each process exactly its expected message sequence during an idle switch', async () => {
     const h = switchable();
     const old = await started(h);
 
@@ -120,10 +119,8 @@ describe('IpcExecutor switchTo', () => {
     });
     await switching;
 
-    // Message sequence, not final state: the replacement may only be told to
-    // open storage once the old one announced it finished closing.
-    const oldTypes = messagesOf(old).map((message) => message.type);
-    expect(oldTypes).toEqual(['hello', 'activate', 'grant', 'shutdown']);
+    // These per-process lists catch extra messages, not cross-process ordering.
+    expect(messagesTo(old)).toEqual(['hello', 'activate', 'grant', 'shutdown']);
     const newServer = serverAt(h, 1);
     expect(messagesTo(newServer)).toEqual(['hello', 'activate', 'grant']);
 
@@ -225,11 +222,7 @@ describe('IpcExecutor switchTo', () => {
     restarted.send(readyMessage());
     await flushMicrotasks();
 
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    await flushMicrotasks();
-    expect(requestIds(restarted)).toContain('after');
-    restarted.send(successMessage('after', 1, 'restarted'));
-    expect(await outcome).toEqual({ ok: true, result: 'restarted' });
+    await expectRestartedReply(h, restarted, 'restarted');
     await h.executor.close();
   });
 
