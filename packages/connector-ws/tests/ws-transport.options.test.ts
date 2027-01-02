@@ -119,7 +119,9 @@ describe('WsTransport option validation', () => {
         const call = () => createTransport(options(value));
         expect(call).toThrow(Expected);
         expect(call).toThrow(new RegExp(name));
-        expect(call).toThrow(new RegExp(String(value)));
+        expect(call).toThrow(
+          new RegExp(`, got ${RegExp.escape(String(value))}$`),
+        );
       }
       for (const value of accepted) {
         expect(() => createTransport(options(value))).not.toThrow();
