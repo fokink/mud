@@ -32,6 +32,7 @@ test('keeps local entry points in scripts and workflow scripts in .github/script
   expect(readdirSync(join(root, 'scripts')).toSorted()).toEqual([
     'bump-version.sh',
     'ci.sh',
+    'test-files.ts',
   ]);
   const directory = join(root, '.github/scripts');
   const files: string[] = [];
