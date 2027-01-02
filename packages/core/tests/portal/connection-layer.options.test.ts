@@ -88,7 +88,13 @@ describe('ConnectionLayer option validation', () => {
         const call = () => layerWith(option, value as number);
         expect(call).toThrow(Expected);
         expect(call).toThrow(new RegExp(option));
-        expect(call).toThrow(new RegExp(String(value)));
+        const expectedValue =
+          typeof value === 'string'
+            ? `string ${JSON.stringify(value)}`
+            : String(value);
+        expect(call).toThrow(
+          new RegExp(`, got ${RegExp.escape(expectedValue)}$`),
+        );
       }
       expect(() => layerWith(option, 1)).not.toThrow();
     },
@@ -117,8 +123,8 @@ describe('ConnectionLayer option validation', () => {
     ] as const) {
       const call = () => build(aboveCeiling);
       expect(call).toThrow(RangeError);
-      expect(call).toThrow(new RegExp(name));
-      expect(call).toThrow(new RegExp(String(MAX_TIMER_DELAY_MS)));
+      expect(call).toThrow(`${name} must not exceed ${MAX_TIMER_DELAY_MS}ms`);
+      expect(call).toThrow(new RegExp(`, got ${aboveCeiling}$`));
     }
     // The largest usable delay is still accepted.
     expect(() =>

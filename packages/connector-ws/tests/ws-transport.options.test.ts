@@ -146,10 +146,8 @@ describe('WsTransport option validation', () => {
   test('rejects a queue smaller than one legal maximum-size frame', () => {
     const tooSmall = { maxMessageBytes: 1024, maxQueuedBytes: 1023 };
     expect(() => createTransport(tooSmall)).toThrow(RangeError);
-    expect(() => createTransport(tooSmall)).toThrow(/maxQueuedBytes/);
-    expect(() => createTransport(tooSmall)).toThrow(/maxMessageBytes/);
-    expect(() => createTransport(tooSmall)).toThrow(/1023/);
-    expect(() => createTransport(tooSmall)).toThrow(/1024/);
+    expect(() => createTransport(tooSmall)).toThrow(/maxQueuedBytes \(1023\)/);
+    expect(() => createTransport(tooSmall)).toThrow(/maxMessageBytes \(1024\)/);
     // Equal is the smallest queue that can hold a maximum-size frame.
     expect(() =>
       createTransport({ maxMessageBytes: 1024, maxQueuedBytes: 1024 }),
