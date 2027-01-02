@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
   mkdirSync,
@@ -94,6 +95,21 @@ class Repository {
     expect(readdirSync(this.temp).toSorted()).toEqual(before);
     return message;
   }
+
+  rejectUnsupported(selected: string, expected: string[]) {
+    const index = this.git('ls-files', '--stage');
+    const status = this.git('status', '--porcelain', '-uall');
+    const message = this.reject([selected], '清单无法原样表示');
+    const separator = message.indexOf('：');
+    const paths: unknown = JSON.parse(message.slice(separator + 1));
+    assert(
+      Array.isArray(paths) && paths.every((path) => typeof path === 'string'),
+    );
+    expect(paths.toSorted()).toStrictEqual(expected.toSorted());
+    expect(this.git('ls-files', '--stage')).toBe(index);
+    expect(this.git('status', '--porcelain', '-uall')).toBe(status);
+    return message.slice(0, separator);
+  }
 }
 
 test('partitions tracked runtime tests into sorted, directly runnable lists without changing the repository', () => {
@@ -185,26 +201,33 @@ test('refuses a tracked symlink pointing to a test outside the repository', () =
   repo.reject(['link.test.ts'], '不是仓库内的普通文件');
 });
 
-test('rejects a tracked path that would split into multiple lines', () => {
+test('runs a literal star in a selected path without matching other tests', () => {
   using repo = new Repository();
-  repo.init('a.test.ts', 'b\nc.test.ts');
-  repo.reject(['a.test.ts'], '清单无法原样表示');
+  const path = 'star*.test.ts';
+  const other = 'star-other.test.ts';
+  repo.init(path, other);
+  writeFileSync(
+    join(repo.cwd, other),
+    "throw new Error('unexpected glob match');\n",
+  );
+  const { dir, selected, complement } = repo.generate(path);
+  expect(selected).toEqual([path]);
+  expect(complement).toEqual([other]);
+  const result = repo.bun('test', '--files-from', join(dir, 'selected.lst'));
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  expect(result.stderr.toString()).toContain('1 pass');
 });
 
 test.each([
-  ['a.test.ts?copy.test.ts', 'a.test.ts', '?'],
-  ['src\\copy.test.ts', 'src/copy.test.ts', '反斜杠'],
-])('rejects ambiguous Bun path %s in either list', (path, other, reason) => {
+  ['换行', 'b\nc.test.ts', 'a.test.ts'],
+  ['回车', 'b\rc.test.ts', 'a.test.ts'],
+  ['?', 'a.test.ts?copy.test.ts', 'a.test.ts'],
+  ['反斜杠', 'src\\copy.test.ts', 'src/copy.test.ts'],
+])('rejects paths containing %s in either list', (reason, path, other) => {
   using repo = new Repository();
   repo.init(other, path);
-  const index = repo.git('ls-files', '--stage');
-  const status = repo.git('status', '--porcelain', '-uall');
   for (const selected of [path, other]) {
-    const message = repo.reject([selected], '清单无法原样表示');
-    expect(message).toContain(reason);
-    expect(message).toContain(JSON.stringify(path));
-    expect(repo.git('ls-files', '--stage')).toBe(index);
-    expect(repo.git('status', '--porcelain', '-uall')).toBe(status);
+    expect(repo.rejectUnsupported(selected, [path])).toContain(reason);
   }
 });
 
@@ -212,14 +235,14 @@ test('reports all unsupported paths before accessing the output directory', () =
   using repo = new Repository();
   const paths = [
     ' leading.test.ts',
+    'b\rc.test.ts',
     'a.test.ts?copy.test.ts',
     'src\\copy.test.ts',
   ];
-  repo.init(...paths);
+  repo.init(...paths, 'valid.test.ts');
   // 若先准备输出目录，缺失的 TMPDIR 会让路径诊断变成 ENOENT。
   repo.env.TMPDIR = join(repo.temp, 'missing');
-  const message = repo.reject(['a.test.ts?copy.test.ts'], '清单无法原样表示');
-  for (const path of paths) expect(message).toContain(JSON.stringify(path));
+  repo.rejectUnsupported('a.test.ts?copy.test.ts', paths);
 });
 
 test('refuses to write inside the worktree even when TMPDIR is a symlink', () => {
