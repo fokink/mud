@@ -41,7 +41,7 @@ describe('TelnetTransport options', () => {
         expect(create).toThrow(
           typeof value === 'number' ? RangeError : TypeError,
         );
-        expect(create).toThrow(new RegExp(name));
+        expect(create).toThrow(new RegExp(`^${name}\\b`));
         expect(create).toThrow(
           new RegExp(`, got ${RegExp.escape(String(value))}$`),
         );
@@ -76,12 +76,13 @@ describe('TelnetTransport options', () => {
     expect(
       resolveTelnetTransportSettings({ maxMessageBytes }).maxQueuedBytes,
     ).toBe(maxMessageBytes);
+    const maxQueuedBytes = maxMessageBytes - 1;
     expect(
-      () =>
-        new TelnetTransport({
-          maxMessageBytes,
-          maxQueuedBytes: maxMessageBytes - 1,
-        }),
-    ).toThrow(/maxQueuedBytes .*maxMessageBytes/);
+      () => new TelnetTransport({ maxMessageBytes, maxQueuedBytes }),
+    ).toThrow(
+      new RegExp(
+        String.raw`^maxQueuedBytes \(${maxQueuedBytes}\) .*\bmaxMessageBytes \(${maxMessageBytes}\)$`,
+      ),
+    );
   });
 });
