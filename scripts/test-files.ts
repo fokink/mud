@@ -41,11 +41,16 @@ function partition(root: string, args: string[]) {
     );
   }
   const complement = new Set(testFiles('--cached'));
+  // Bun 按行读取并去掉行首空白；解析路径时还可能忽略 ? 后缀或把反斜杠当作目录分隔符。
+  const unsupported = [...complement].filter((path) =>
+    /^\s|[\r\n?\\]/.test(path),
+  );
+  if (unsupported.length > 0) {
+    throw new Error(
+      `清单无法原样表示测试路径（以空白开头或含回车、换行、?、反斜杠）：${JSON.stringify(unsupported)}`,
+    );
+  }
   for (const path of complement) {
-    // Bun 按行读取清单，会去掉行首空白，不能直接写入这类 Git 路径。
-    if (/^\s|[\r\n]/.test(path)) {
-      throw new Error(`清单无法原样表示测试路径：${JSON.stringify(path)}`);
-    }
     if (
       !lstatSync(path, { throwIfNoEntry: false })?.isFile() ||
       realpathSync(path) !== join(root, path)
