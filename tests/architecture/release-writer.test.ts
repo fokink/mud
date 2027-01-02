@@ -90,16 +90,29 @@ function writerFixture(tag = coreTag) {
   };
 }
 
+async function expectCreateAndPatch(
+  w: ReturnType<typeof writerFixture>,
+  list: Call[],
+  latest: boolean,
+) {
+  const created = await w.run([
+    ...list,
+    w.missing,
+    w.remote(),
+    w.create(latest),
+  ]);
+  expect(created.exit, created.stderr).toBe(0);
+  expect(created.notes).toBe(w.notes);
+  const existing = await w.run([...list, w.get, w.remote(), w.patch(latest)]);
+  expect(existing.exit, existing.stderr).toBe(0);
+  expect(existing.stderr).toBe('');
+}
+
 test('passively syncs a prerelease without Latest after Publish skips the exact version already on npm', async () => {
   const tag = `${coreTag}-rc.1`;
   await expectPublishSkip(tag, '0.2.0-rc.1');
   const w = writerFixture(tag);
-  const created = await w.run([w.missing, w.remote(), w.create(false)]);
-  expect(created.exit, created.stderr).toBe(0);
-  expect(created.notes).toBe(w.notes);
-  const existing = await w.run([w.get, w.remote(), w.patch(false)]);
-  expect(existing.exit, existing.stderr).toBe(0);
-  expect(existing.stderr).toBe('');
+  await expectCreateAndPatch(w, [], false);
 
   const mismatch = await w.run([
     { ...w.get, stdout: response({ ...w.item, prerelease: false }) },
@@ -128,17 +141,7 @@ for (const name of canonicalNames) {
           ]),
         ]
       : [];
-    const created = await w.run([
-      ...list,
-      w.missing,
-      w.remote(),
-      w.create(latest),
-    ]);
-    expect(created.exit, created.stderr).toBe(0);
-    expect(created.notes).toBe(w.notes);
-    const existing = await w.run([...list, w.get, w.remote(), w.patch(latest)]);
-    expect(existing.exit, existing.stderr).toBe(0);
-    expect(existing.stderr).toBe('');
+    await expectCreateAndPatch(w, list, latest);
   });
 }
 

@@ -9,6 +9,7 @@ import {
 } from './support/portal-clock.ts';
 import {
   callOnSocket,
+  createPlayerRequest,
   createPortal,
   REPLY_TIMEOUT_MS,
   realProcessTestTimeout,
@@ -54,11 +55,10 @@ describe('two-process extensions', () => {
 
           // The skipped extension does not take the process down: the same
           // connection, on the next request, still reaches the satisfied one.
-          const created = await callOnSocket(socket, {
-            id: 'create',
-            method: 'player.create',
-            payload: { name: 'bob', sessionId: 'session-bob' },
-          });
+          const created = await callOnSocket(
+            socket,
+            createPlayerRequest('create', 'bob'),
+          );
           expect(created).toEqual({
             id: 'create',
             ok: true,

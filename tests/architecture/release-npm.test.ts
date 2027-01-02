@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test';
 import { publicPackages } from './release-contract.ts';
-import { coreTag, expectPublishSkip, runPublish } from './release-step.ts';
+import {
+  type Call,
+  coreTag,
+  expectPublishSkip,
+  runPublish,
+} from './release-step.ts';
 
 const missingVersion = JSON.stringify({
   error: { code: 'E404', summary: 'No match found for version', detail: '' },
@@ -36,6 +41,14 @@ for (const { name, directory } of publicPackages) {
   });
 }
 
+async function expectViewFailure(view: Pick<Call, 'stdout' | 'stderr'>) {
+  // The exact call tape must end at npm view, before pack or publish.
+  const run = await runPublish(coreTag, { ...view, exit: 1 });
+  expect(run.exit).not.toBe(0);
+  expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
+  return run;
+}
+
 test.each([
   [
     'network failure',
@@ -56,9 +69,7 @@ test.each([
   ['missing code', '{"error":{"detail":"E404"}}', ''],
   ['empty response', '', ''],
 ])('does not pack after npm view fails with %s', async (_, stdout, stderr) => {
-  const run = await runPublish(coreTag, { stdout, stderr, exit: 1 });
-  expect(run.exit).not.toBe(0);
-  expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
+  await expectViewFailure({ stdout, stderr });
 });
 
 test.each([
@@ -72,14 +83,10 @@ test.each([
       Buffer.from(bytes),
       Buffer.from('"}}'),
     ]);
-    // The exact call tape must end at npm view, before pack or publish.
-    const run = await runPublish(coreTag, {
+    const run = await expectViewFailure({
       stdout: '',
       [stream]: invalidResult,
-      exit: 1,
     });
-    expect(run.exit).not.toBe(0);
-    expect(run.stderr).toContain(`npm view ${coreTag} failed with status 1`);
     expect(run.stdout).not.toContain('Skip');
   },
 );

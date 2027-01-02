@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test, vi } from 'bun:test';
 
 import {
   isProcessAlive,
@@ -7,7 +7,6 @@ import {
   withDeadline,
 } from '@fokink/mud-test-support';
 import { isServerSwitchError } from '../../packages/core/src/index.ts';
-import type { SpawnedServer } from '../../packages/core/src/index.ts';
 import {
   holdHandshake,
   realProcessTestTimeout,
@@ -29,6 +28,12 @@ import {
   switchFailureOf,
   withSwitchClient,
 } from './version-switch.failure.helpers.ts';
+
+async function expectPreviousServing(oldPid: number, socket: WebSocket) {
+  expect(isProcessAlive(oldPid)).toBe(true);
+  const after = await echoOnSocket(socket, 'after', REQUEST_TIMEOUT_MS);
+  expect(after).toEqual({ id: 'after', ok: true, result: 'after' });
+}
 
 describe('version switch failure paths with real processes', () => {
   test(
@@ -95,12 +100,10 @@ describe('version switch failure paths with real processes', () => {
         );
         const details = error.details;
         expect(details.stage).toBe('preparing');
-        expect(details.stderrTail).toBeUndefined();
+        expect(details).not.toHaveProperty('stderrTail');
         expect(error.message).not.toContain('server stderr');
 
-        expect(isProcessAlive(oldPid)).toBe(true);
-        const after = await echoOnSocket(socket, 'after', REQUEST_TIMEOUT_MS);
-        expect(after).toEqual({ id: 'after', ok: true, result: 'after' });
+        await expectPreviousServing(oldPid, socket);
       }),
     realProcessTestTimeout({
       waitsMs: [
@@ -120,7 +123,7 @@ describe('version switch failure paths with real processes', () => {
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const startedAt = performance.now();
-        let replacement: SpawnedServer | undefined;
+        const sampledTails = new Set<readonly string[]>();
         let exitObservation:
           | {
               observed: boolean | undefined;
@@ -137,7 +140,7 @@ describe('version switch failure paths with real processes', () => {
               serverCommand(portal.databasePath, 'boot-fail'),
               { stderrTailLines: 5 },
             )();
-            replacement = spawned;
+            const readTail = spawned.stderrTail;
             void spawned.exited.then(
               () => {
                 const observation = {
@@ -151,7 +154,17 @@ describe('version switch failure paths with real processes', () => {
               },
               () => undefined,
             );
-            return spawned;
+            // Each real read produces a new frozen array. Record only the exact
+            // snapshots handed to the switch, not the exit observer's own read.
+            if (readTail === undefined) return spawned;
+            return {
+              ...spawned,
+              stderrTail() {
+                const lines = readTail();
+                sampledTails.add(lines);
+                return lines;
+              },
+            };
           },
         });
         const checkedFailure = switching.then(
@@ -215,18 +228,12 @@ describe('version switch failure paths with real processes', () => {
         // operational story from a slow start.
         expect(error.message).not.toContain('within');
 
-        // The rejection observer already proved the collector was terminal.
         expect(Object.isFrozen(tail)).toBe(true);
-        if (replacement === undefined) {
-          throw new Error('the switch never spawned a replacement');
-        }
-        const capturedTail = replacement.stderrTail?.();
-        expect(capturedTail).toBeDefined();
-        expect(tail).not.toBe(capturedTail);
+        expect(tail).toEqual(collectedTail);
+        expect([...sampledTails]).toContainEqual(tail);
+        expect(sampledTails.has(tail)).toBe(false);
 
-        expect(isProcessAlive(oldPid)).toBe(true);
-        const after = await echoOnSocket(socket, 'after', REQUEST_TIMEOUT_MS);
-        expect(after).toEqual({ id: 'after', ok: true, result: 'after' });
+        await expectPreviousServing(oldPid, socket);
         // The old process was never retired, so it is the only ready Server
         // and no rollback restarted anything.
         expect(pidsOf(portal.logs, 'server ready')).toEqual([oldPid]);
@@ -252,23 +259,26 @@ describe('version switch failure paths with real processes', () => {
       const portal = portalFor(database.path);
       let failure: unknown;
       try {
+        const idleSpawn = vi.fn(spawnFor(database.path));
         const idle = await rejectionOf(
-          portal.executor.switchTo({ spawn: spawnFor(database.path) }),
+          portal.executor.switchTo({ spawn: idleSpawn }),
         );
         expect(idle.message).toBe('ipc executor cannot switch while idle');
         expect(isServerSwitchError(idle)).toBe(false);
-        // Neither refusal may reach a spawn: there is no Server to switch away
-        // from, and starting one here would be a new lifecycle step.
+        // The candidate factory is independent of the initial Server's factory.
+        expect(idleSpawn).not.toHaveBeenCalled();
         expect(portal.spawns()).toBe(0);
 
         await portal.layer.start();
         await withDeadline(portal.layer.stop(), STOP_TIMEOUT_MS, 'layer stop');
 
+        const closedSpawn = vi.fn(spawnFor(database.path));
         const closed = await rejectionOf(
-          portal.executor.switchTo({ spawn: spawnFor(database.path) }),
+          portal.executor.switchTo({ spawn: closedSpawn }),
         );
         expect(closed.message).toBe('ipc executor cannot switch while closed');
         expect(isServerSwitchError(closed)).toBe(false);
+        expect(closedSpawn).not.toHaveBeenCalled();
         expect(portal.spawns()).toBe(1);
       } catch (error) {
         failure = error;
@@ -296,13 +306,8 @@ describe('version switch failure paths with real processes', () => {
         const first = portal.executor.switchTo({
           spawn: spawnFor(database.path),
         });
-        let secondSpawnCalls = 0;
-        const second = portal.executor.switchTo({
-          spawn: () => {
-            secondSpawnCalls += 1;
-            return spawnFor(database.path, 'echo')();
-          },
-        });
+        const secondSpawn = vi.fn(spawnFor(database.path, 'echo'));
+        const second = portal.executor.switchTo({ spawn: secondSpawn });
 
         const error = await withDeadline(
           rejectionOf(second),
@@ -315,7 +320,7 @@ describe('version switch failure paths with real processes', () => {
         expect('details' in error).toBe(false);
         // The refused switch must not have spawned a second replacement beside
         // the one the first switch is still staging.
-        expect(secondSpawnCalls).toBe(0);
+        expect(secondSpawn).not.toHaveBeenCalled();
         expect(portal.spawns()).toBe(spawnsAfterStart);
 
         await withDeadline(first, SWITCH_TIMEOUT_MS, 'first switchTo');
@@ -355,9 +360,7 @@ describe('version switch failure paths with real processes', () => {
 
         // A switch that never reached the handshake leaves the old process as
         // the current Server, so the same connection keeps working.
-        expect(isProcessAlive(oldPid)).toBe(true);
-        const after = await echoOnSocket(socket, 'after', REQUEST_TIMEOUT_MS);
-        expect(after).toEqual({ id: 'after', ok: true, result: 'after' });
+        await expectPreviousServing(oldPid, socket);
       }),
     realProcessTestTimeout({
       waitsMs: [

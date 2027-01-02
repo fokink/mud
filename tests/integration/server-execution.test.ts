@@ -68,6 +68,14 @@ test('SQLite releases the only Server slot before the next serial await resumes'
   }
 });
 
+const transactionPhases = [
+  [
+    'handler',
+    'drains a live handler and real rollback before disposal and close',
+  ],
+  ['commit', 'during commit suppresses events but diagnoses a durable write'],
+] as const;
+
 // The same connection sees the temporary table during setup, the transaction
 // under test and the final read. Neither database needs persistent test schema.
 for (const database of ['SQLite', 'PostgreSQL'] as const) {
@@ -81,14 +89,12 @@ for (const database of ['SQLite', 'PostgreSQL'] as const) {
         );
       }
       for (const source of ['request', 'work'] as const) {
-        test.each(['cancel', 'timeout'] as const)(
-          `${source} %s drains a live handler and real rollback before disposal and close`,
-          (ending) => exercise(database, source, ending, 'handler'),
-        );
-        test.each(['cancel', 'timeout'] as const)(
-          `${source} %s during commit suppresses events but diagnoses a durable write`,
-          (ending) => exercise(database, source, ending, 'commit'),
-        );
+        for (const [held, expectation] of transactionPhases) {
+          test.each(['cancel', 'timeout'] as const)(
+            `${source} %s ${expectation}`,
+            (ending) => exercise(database, source, ending, held),
+          );
+        }
       }
     },
   );
@@ -372,13 +378,15 @@ async function exercise(
     });
     release.resolve();
     await closing;
-    expect(order.slice(-4)).toEqual([
+    expect(order).toEqual([
+      ...(held === 'commit'
+        ? ['returned', 'stopped']
+        : ['stopped', 'returned']),
       'settled',
       'disposed',
       'closing',
       'closed',
     ]);
-    expect(order.indexOf('returned')).toBeLessThan(order.indexOf('settled'));
     expect(rows).toEqual(held === 'commit' ? [{ id: 1 }] : []);
     expect(() => db.capabilities()).toThrow(/closed/);
     expect(

@@ -14,7 +14,11 @@ import {
   extensionTrialTimeout,
   withExtensionTrial,
 } from './support/extension-trial.ts';
-import { callOnSocket, urlOf } from './support/two-process-harness.ts';
+import {
+  callOnSocket,
+  createPlayerRequest,
+  urlOf,
+} from './support/two-process-harness.ts';
 import {
   frameReader,
   FrameTimeoutError,
@@ -160,11 +164,7 @@ describe('Server events over a real WebSocket and IPC', () => {
         try {
           const created = await callOnSocket(
             alice,
-            {
-              id: 'login',
-              method: 'player.create',
-              payload: { name: 'alice', sessionId: 'session-alice' },
-            },
+            createPlayerRequest('login', 'alice'),
             REQUEST_TIMEOUT_MS,
           );
           expect(created.ok).toBe(true);

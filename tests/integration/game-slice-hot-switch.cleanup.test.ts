@@ -393,7 +393,6 @@ describe('hot-switch drill lifecycle', () => {
           Math.max(1, deadline - Date.now()),
           'abort stderr',
         );
-        expect(diagnostic).toContain(`preserved ${dataDirectory}`);
         expect(diagnostic).toContain(
           `abort: exits unconfirmed; preserved ${dataDirectory}`,
         );

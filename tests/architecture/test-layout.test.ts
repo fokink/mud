@@ -36,6 +36,14 @@ test.each([
   expect(misplacedTestModules([outside, inside])).toEqual([outside]);
 });
 
+type Diagnostic = { filename: string; code: string; severity: string };
+
+function sortedDiagnostics(diagnostics: Diagnostic[]) {
+  return diagnostics
+    .map(({ filename, severity, code }) => `${filename} ${severity} ${code}`)
+    .toSorted();
+}
+
 async function lintImports(sources: Record<string, string>) {
   const cwd = mkdtempSync(join(tmpdir(), 'test-imports-'));
   try {
@@ -60,7 +68,7 @@ async function lintImports(sources: Record<string, string>) {
     );
     expect(result.exitCode, result.stderr.toString()).toBe(1);
     const report: {
-      diagnostics: { filename: string; code: string; severity: string }[];
+      diagnostics: Diagnostic[];
       number_of_files: number;
     } = JSON.parse(result.stdout.toString());
     expect(report.number_of_files).toBe(Object.keys(sources).length);
@@ -148,13 +156,7 @@ test.each([
     const diagnostics = await lintImports(
       Object.fromEntries(files.map((file) => [file, source])),
     );
-    expect(
-      diagnostics
-        .map(
-          ({ filename, severity, code }) => `${filename} ${severity} ${code}`,
-        )
-        .toSorted(),
-    ).toEqual(
+    expect(sortedDiagnostics(diagnostics)).toEqual(
       files
         .filter((file) => !suite.test(file))
         .map((file) => `${file} error ${dynamic}`)
@@ -197,11 +199,7 @@ test('benchmark exceptions allow only static named test-support utilities', asyn
   });
   const commonjs = 'eslint(no-restricted-globals)';
   const member = 'eslint(no-restricted-properties)';
-  expect(
-    diagnostics
-      .map(({ filename, severity, code }) => `${filename} ${severity} ${code}`)
-      .toSorted(),
-  ).toEqual([
+  expect(sortedDiagnostics(diagnostics)).toEqual([
     `benchmarks/game/index.ts error ${dynamic}`,
     `benchmarks/game/load/backlog.ts error ${dynamic}`,
     `benchmarks/game/load/client.ts error ${commonjs}`,

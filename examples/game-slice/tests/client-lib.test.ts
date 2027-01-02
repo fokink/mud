@@ -44,8 +44,13 @@ class ControlledSocket extends EventTarget {
   }
 }
 
+type ClientScenario = (
+  client: GameClient,
+  socket: ControlledSocket,
+) => Promise<void>;
+
 async function withClient(
-  run: (client: GameClient, socket: ControlledSocket) => Promise<void>,
+  run: ClientScenario,
   timeoutMs = 5000,
 ): Promise<void> {
   const nativeWebSocket = Object.getOwnPropertyDescriptor(
@@ -191,20 +196,45 @@ test('a call the default codec would reject is refused before it is sent', async
   });
 });
 
+function withTimedClient(
+  run: ClientScenario,
+  timeoutMs?: number,
+): Promise<void> {
+  return withFakeTimers(() => withClient(run, timeoutMs));
+}
+
+const lookRequest = () => ['game.look', undefined, 'look-1'] as const;
+const lookFrame = '{"id":"look-1","method":"game.look"}';
+
+function withHeldRetry(
+  timeoutMs: number,
+  request: () => readonly [method: string, payload: unknown, id: string],
+  run: (
+    retry: Promise<unknown>,
+    socket: ControlledSocket,
+    client: GameClient,
+  ) => Promise<void>,
+): Promise<void> {
+  return withTimedClient(async (client, socket) => {
+    const attempt = () =>
+      client.call(...request()).catch((error: unknown) => error);
+    const first = attempt();
+    await advanceTimersByTime(timeoutMs);
+    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+
+    const retry = attempt();
+    expect(socket.sent).toHaveLength(1);
+    await run(retry, socket, client);
+  }, timeoutMs);
+}
+
 test('a late answer to a timed-out attempt does not settle a retry under the same id', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
+  await withHeldRetry(
+    50,
+    () => ['game.move', { direction: 'north' }, 'move-1'],
+    async (retry, socket) => {
       const request =
         '{"id":"move-1","method":"game.move","payload":{"direction":"north"}}';
-      const first = client
-        .call('game.move', { direction: 'north' }, 'move-1')
-        .catch((error: unknown) => error);
-      await advanceTimersByTime(50);
-      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-
-      const retry = client
-        .call('game.move', { direction: 'north' }, 'move-1')
-        .catch((error: unknown) => error);
       socket.receive('{"id":"move-1","ok":true,"result":{"attempt":"first"}}');
       socket.receive(
         '{"id":"move-1","ok":false,"error":{"code":"NO_EXIT","message":"retry refused"}}',
@@ -216,87 +246,49 @@ test('a late answer to a timed-out attempt does not settle a retry under the sam
         message: 'retry refused',
       });
       expect(socket.sent).toEqual([request, request]);
-    }, 50);
-  });
+    },
+  );
 });
 
 test('a retry that times out while held back leaves the id reusable after the late answer', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
-      const request = '{"id":"look-1","method":"game.look"}';
-      const first = client
-        .call('game.look', undefined, 'look-1')
-        .catch((error: unknown) => error);
-      await advanceTimersByTime(50);
-      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-      const retry = client
-        .call('game.look', undefined, 'look-1')
-        .catch((error: unknown) => error);
-      await advanceTimersByTime(50);
-      expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-      expect(socket.sent).toEqual([request]);
+  await withHeldRetry(50, lookRequest, async (retry, socket, client) => {
+    await advanceTimersByTime(50);
+    expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    expect(socket.sent).toEqual([lookFrame]);
 
-      socket.receive('{"id":"look-1","ok":true,"result":"first"}');
-      const third = client.call('game.look', undefined, 'look-1');
-      socket.receive('{"id":"look-1","ok":true,"result":"third"}');
+    socket.receive('{"id":"look-1","ok":true,"result":"first"}');
+    const third = client.call(...lookRequest());
+    socket.receive('{"id":"look-1","ok":true,"result":"third"}');
 
-      expect(await third).toBe('third');
-      expect(socket.sent).toEqual([request, request]);
-    }, 50);
+    expect(await third).toBe('third');
+    expect(socket.sent).toEqual([lookFrame, lookFrame]);
   });
 });
 
 test('a retry held back when the connection closes is rejected without being sent', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
-      const first = client
-        .call('game.look', undefined, 'look-1')
-        .catch((error: unknown) => error);
-      await advanceTimersByTime(50);
-      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-      const retry = client
-        .call('game.look', undefined, 'look-1')
-        .catch((error: unknown) => error);
+  await withHeldRetry(50, lookRequest, async (retry, socket) => {
+    socket.finishClose();
 
-      socket.finishClose();
-
-      expect(await retry).toMatchObject({
-        name: 'GameClientError',
-        code: 'CLIENT_CLOSED',
-      });
-      expect(socket.sent).toEqual(['{"id":"look-1","method":"game.look"}']);
-    }, 50);
+    expect(await retry).toMatchObject({
+      name: 'GameClientError',
+      code: 'CLIENT_CLOSED',
+    });
+    expect(socket.sent).toEqual([lookFrame]);
   });
 });
 
 test('a released retry keeps the deadline that started at its call', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
-      const request = '{"id":"look-1","method":"game.look"}';
-      const first = client
-        .call('game.look', undefined, 'look-1')
-        .catch((error: unknown) => error);
-      await advanceTimersByTime(100);
-      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-      const retry = client
-        .call('game.look', undefined, 'look-1')
-        .catch((error: unknown) => error);
+  await withHeldRetry(100, lookRequest, async (retry, socket) => {
+    setTimeout(() => {
+      socket.receive('{"id":"look-1","ok":true,"result":{"attempt":"first"}}');
+    }, 40);
+    setTimeout(() => {
+      socket.receive('{"id":"look-1","ok":true,"result":{"attempt":"retry"}}');
+    }, 120);
 
-      setTimeout(() => {
-        socket.receive(
-          '{"id":"look-1","ok":true,"result":{"attempt":"first"}}',
-        );
-      }, 40);
-      setTimeout(() => {
-        socket.receive(
-          '{"id":"look-1","ok":true,"result":{"attempt":"retry"}}',
-        );
-      }, 120);
-
-      await advanceTimersByTime(120);
-      expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-      expect(socket.sent).toEqual([request, request]);
-    }, 100);
+    await advanceTimersByTime(120);
+    expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    expect(socket.sent).toEqual([lookFrame, lookFrame]);
   });
 });
 
@@ -349,66 +341,52 @@ test('a socket error rejects work but does not confirm physical closure', async 
 });
 
 test('close clears the unused deadline when the socket closes first', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
-      const closing = client.close();
-      expect(vi.getTimerCount()).toBe(1);
-      socket.finishClose();
+  await withTimedClient(async (client, socket) => {
+    const closing = client.close();
+    expect(vi.getTimerCount()).toBe(1);
+    socket.finishClose();
 
-      await closing;
+    await closing;
 
-      expect(vi.getTimerCount()).toBe(0);
-    });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
 test('close still finishes within its budget when no close callback arrives', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
-      const startedAt = performance.now();
-      let finished = false;
-      const closing = Promise.all([client.close(), client.close()]).then(() => {
-        finished = true;
-        return true;
-      });
-      expect(vi.getTimerCount()).toBe(2);
+  await withTimedClient(async (client, socket) => {
+    const startedAt = performance.now();
+    const closing = Promise.all([client.close(), client.close()]);
+    expect(vi.getTimerCount()).toBe(2);
 
-      await advanceTimersByTime(CLOSE_WAIT_MS - 1);
-      expect(finished).toBe(false);
-      expect(vi.getTimerCount()).toBe(2);
+    await advanceTimersByTime(CLOSE_WAIT_MS - 1);
+    expect(Bun.peek.status(closing)).toBe('pending');
+    expect(vi.getTimerCount()).toBe(2);
 
-      await advanceTimersByTime(1);
-      await closing;
+    await advanceTimersByTime(1);
+    expect(Bun.peek.status(closing)).toBe('fulfilled');
+    await closing;
 
-      expect(finished).toBe(true);
-      expect(performance.now() - startedAt).toBeGreaterThanOrEqual(900);
-      expect(performance.now() - startedAt).toBeLessThan(2000);
-      expect(socket.readyState).toBe(ControlledSocket.CLOSING);
-      expect(socket.closeCalls).toBe(1);
-      expect(vi.getTimerCount()).toBe(0);
-    });
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(900);
+    expect(performance.now() - startedAt).toBeLessThan(2000);
+    expect(socket.readyState).toBe(ControlledSocket.CLOSING);
+    expect(socket.closeCalls).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
 test('close finishes on the close event before its deadline', async () => {
-  await withFakeTimers(async () => {
-    await withClient(async (client, socket) => {
-      let finished = false;
-      const closing = client.close().then(() => {
-        finished = true;
-        return true;
-      });
-      expect(vi.getTimerCount()).toBe(1);
-      setTimeout(() => socket.finishClose(), 20);
-      expect(vi.getTimerCount()).toBe(2);
-      expect(finished).toBe(false);
+  await withTimedClient(async (client, socket) => {
+    const closing = client.close();
+    expect(vi.getTimerCount()).toBe(1);
+    setTimeout(() => socket.finishClose(), 20);
+    expect(vi.getTimerCount()).toBe(2);
+    expect(Bun.peek.status(closing)).toBe('pending');
 
-      await advanceTimersByTime(20);
+    await advanceTimersByTime(20);
 
-      expect(finished).toBe(true);
-      await closing;
-      expect(vi.getTimerCount()).toBe(0);
-    });
+    expect(Bun.peek.status(closing)).toBe('fulfilled');
+    await closing;
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

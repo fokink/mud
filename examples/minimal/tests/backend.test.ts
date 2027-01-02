@@ -20,41 +20,21 @@ test('creates the players table and returns the open backend', async () => {
   }
 });
 
-test('a schema failure closes the opened backend and rethrows the original error', async () => {
-  const schemaError = new Error('schema failed');
-  const transaction = spyOn(
-    SqliteBackend.prototype,
-    'transaction',
-  ).mockRejectedValue(schemaError);
-  const close = spyOn(SqliteBackend.prototype, 'close');
-  try {
-    expect(await rejectionOf(openPlayersBackend(':memory:'))).toBe(schemaError);
-    expect(close).toHaveBeenCalledTimes(1);
-  } finally {
-    transaction.mockRestore();
-    close.mockRestore();
-  }
-});
+test.each(['succeeds', 'fails'] as const)(
+  'a schema failure closes the backend once and rethrows the original error when close %s',
+  async (outcome) => {
+    const schemaError = new Error('schema failed');
+    // Dispose the spies first so cleanup always calls the real, idempotent close.
+    await using opened = new AsyncDisposableStack();
+    using transaction = spyOn(SqliteBackend.prototype, 'transaction');
+    transaction.mockImplementation(function (this: SqliteBackend) {
+      opened.defer(() => this.close());
+      return Promise.reject(schemaError);
+    });
+    using close = spyOn(SqliteBackend.prototype, 'close');
+    if (outcome === 'fails') close.mockRejectedValue(new Error('close failed'));
 
-test('a failing close does not replace the schema error', async () => {
-  const schemaError = new Error('schema failed');
-  const opened: SqliteBackend[] = [];
-  const transaction = spyOn(
-    SqliteBackend.prototype,
-    'transaction',
-  ).mockImplementation(function (this: SqliteBackend) {
-    opened.push(this);
-    return Promise.reject(schemaError);
-  });
-  const close = spyOn(SqliteBackend.prototype, 'close').mockRejectedValue(
-    new Error('close failed'),
-  );
-  try {
     expect(await rejectionOf(openPlayersBackend(':memory:'))).toBe(schemaError);
     expect(close).toHaveBeenCalledTimes(1);
-  } finally {
-    transaction.mockRestore();
-    close.mockRestore();
-    await Promise.all(opened.map((backend) => backend.close()));
-  }
-});
+  },
+);

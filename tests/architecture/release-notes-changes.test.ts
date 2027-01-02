@@ -9,6 +9,8 @@ import {
   ws,
 } from './release-history.ts';
 
+const inputsWarning = '::warning::Review package inputs';
+
 test('compares merges to the first parent without listing side commits or unrelated merges', () => {
   using h = new History();
   h.commit('initial', { [manifest]: pkg('1.0.0'), [source]: 'old' });
@@ -79,6 +81,9 @@ test('cross-package rename affects both sides across interleaved versions; share
   expect(b.base).toBe(`${ws}@0.3.0`);
   expect(pulls(a.notes)).toEqual([1, 3, 4]);
   expect(pulls(b.notes)).toEqual([3, 5]);
+  // The root LICENSE cannot replace a missing package LICENSE.
+  expect(a.log).not.toContain(inputsWarning);
+  expect(b.log).toContain(inputsWarning);
 });
 
 test('omits fully reverted files and fields; retains mixed bumps, consumer contracts and partial reverts', () => {
@@ -165,7 +170,11 @@ test('dependency-only summaries use sorted effective npm ranges, not lockfiles o
 
 test('escapes untrusted subjects, deduplicates PRs and omits oversize entries without losing the link', () => {
   using h = new History();
-  h.commit('initial', { [manifest]: pkg('1.0.0'), [source]: 'start' });
+  h.commit('initial', {
+    [manifest]: pkg('1.0.0'),
+    [source]: 'start',
+    'packages/core/LICENSE': 'MIT',
+  });
   h.tag(`${core}@1.0.0`);
   h.commit(
     'feat: @team <span> [link](url) `code` person@example.invalid (#1)',
@@ -195,5 +204,5 @@ test('escapes untrusted subjects, deduplicates PRs and omits oversize entries wi
   expect(notes).toContain(
     '/compare/%40fokink/mud-core%401.0.0...%40fokink/mud-core%401.1.0',
   );
-  expect(log).toContain('::warning::Review package inputs');
+  expect(log).toContain(inputsWarning);
 });

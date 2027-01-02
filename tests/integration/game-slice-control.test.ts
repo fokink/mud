@@ -181,6 +181,19 @@ function fixtureData(directory: string): PortalData {
   });
 }
 
+function expectDataDisposition(
+  failure: Error,
+  directory: string,
+  keepReason?: string,
+): void {
+  expect(existsSync(directory)).toBe(keepReason !== undefined);
+  expect(failure.message).toContain(
+    keepReason === undefined
+      ? `removed data dir ${directory}`
+      : `kept data dir ${directory} (${keepReason})`,
+  );
+}
+
 async function finishFixture(
   dataDirectory: string,
   handle: FixtureHandle | undefined,
@@ -346,8 +359,7 @@ describe('game-slice control endpoint', () => {
       const failure = await rejectionOf(
         startPortal(portalData(db.directory), 'health', { command: [] }),
       );
-      expect(existsSync(db.directory)).toBe(false);
-      expect(failure.message).toContain(`removed data dir ${db.directory}`);
+      expectDataDisposition(failure, db.directory);
       expect(failure.cause).toBeInstanceOf(TypeError);
     } finally {
       db.remove();
@@ -355,11 +367,11 @@ describe('game-slice control endpoint', () => {
   });
 
   test.each([
-    { code: 0, kept: false },
-    { code: 7, kept: true },
+    { code: 0, keepReason: undefined },
+    { code: 7, keepReason: 'Portal exit 7' },
   ])(
     'reports the control data disposition after exit $code before readiness',
-    async ({ code, kept }) => {
+    async ({ code, keepReason }) => {
       const db = tempDatabase({ prefix: 'switch-control-' });
       try {
         const failure = await rejectionOf(
@@ -369,12 +381,7 @@ describe('game-slice control endpoint', () => {
           }),
         );
         expect(failure.message).toContain('before listening');
-        expect(existsSync(db.directory)).toBe(kept);
-        expect(failure.message).toContain(
-          kept
-            ? `kept data dir ${db.directory} (Portal exit ${code})`
-            : `removed data dir ${db.directory}`,
-        );
+        expectDataDisposition(failure, db.directory, keepReason);
       } finally {
         db.remove();
       }
@@ -407,8 +414,7 @@ describe('game-slice control endpoint', () => {
         );
         expect(failure).not.toBeInstanceOf(AggregateError);
         expect(failure.cause).toEqual(cause);
-        expect(failure.message).toContain(`removed data dir ${db.directory}`);
-        expect(existsSync(db.directory)).toBe(false);
+        expectDataDisposition(failure, db.directory);
       } finally {
         db.remove();
       }
@@ -607,6 +613,8 @@ describe('game-slice control endpoint', () => {
   );
 
   for (const fault of ['directory removal', 'cached stop']) {
+    // Only the removal fault relies on chmod denying writes to the parent.
+    // Root can bypass those bits, so it cannot reliably induce EACCES here.
     test.skipIf(fault === 'directory removal' && process.geteuid?.() === 0)(
       `preserves the PID wait and ${fault} errors after the silent child exits`,
       async () => {
