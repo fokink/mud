@@ -24,8 +24,8 @@ describe('IpcExecutor restart', () => {
     const first = await started(h);
 
     const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
-    // Both signals fire, in the order that leaves the channel handler last:
-    // one restart, not two.
+    // Closing the channel synchronously triggers kill, which records the exit.
+    // The fake ignores this later crash report; the two signals are close and exit.
     first.closeChannel();
     first.crash();
     await advanceTimersByTime(1);
@@ -128,6 +128,8 @@ describe('IpcExecutor restart', () => {
     await advanceTimersByTime(1);
     expect(h.servers).toHaveLength(2);
     serverAt(h, 1).send(readyMessage());
+    // Re-closing the old channel is a no-op. Advancing past the exit wait
+    // would expose a second restart left armed by the late exit.
     first.closeChannel();
     vi.advanceTimersByTime(2500);
     await flushMicrotasks();
@@ -196,10 +198,9 @@ describe('IpcExecutor restart', () => {
     );
   });
 
-  test('a server that dies on every request is not restarted in a tight loop', async () => {
-    // The bug this covers: resetting the crash streak on `ready` made
-    // "ready, then die on the first request" restart with zero backoff, which
-    // spawned ~275 processes in 300ms.
+  test('backs off when each server exits immediately after sending ready', async () => {
+    // Resetting the crash streak on `ready` would restart every generation
+    // immediately. The fake exits during activation, before any request.
     const h = harness({
       timeoutMs: 1000,
       crashOnActivate: true,

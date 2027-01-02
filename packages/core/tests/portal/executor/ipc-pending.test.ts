@@ -133,11 +133,6 @@ describe('PendingBuffer.undelivered', () => {
     // What the executor sends, in order. The flush test in
     // `ipc-executor.replay.test.ts` pins the same shape end to end.
     expect(ordered).toEqual(['a1', 'a2', 'a3', 'b1']);
-    expect(ordered.filter((requestId) => requestId.startsWith('a'))).toEqual([
-      'a1',
-      'a2',
-      'a3',
-    ]);
   });
 
   test('groups multiple connections, each contiguous and ascending', () => {

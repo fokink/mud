@@ -558,6 +558,33 @@ describe('IpcExecutor notice ingress', () => {
     await h.executor.close();
   });
 
+  test('a malformed duplicate cannot return a pending credit while the window has room', async () => {
+    const h = harness({ maxPendingNotices: 2, readyOnActivate: true });
+    const release = Promise.withResolvers<void>();
+    await h.executor.start(() => release.promise);
+    const server = serverAt(h, 0);
+    const credits = () => messagesOf(server).filter((m) => m.type === 'credit');
+
+    server.send(notice('held'));
+    server.sendRaw({ type: 'notice', workId: 'held', events: [] });
+    // A different id can still be credited: the window itself is not full.
+    server.sendRaw({ type: 'notice', workId: 'other', events: [] });
+    expect(
+      h.logs().filter((line) => line.msg === 'ipc message rejected'),
+    ).toHaveLength(2);
+    expect(credits()).toEqual([
+      { type: 'credit', generation: 1, workId: 'other' },
+    ]);
+
+    release.resolve();
+    await flushMicrotasks();
+    expect(credits()).toEqual([
+      { type: 'credit', generation: 1, workId: 'other' },
+      { type: 'credit', generation: 1, workId: 'held' },
+    ]);
+    await h.executor.close();
+  });
+
   test('a recovery grant timeout retires only that generation before retrying', async () => {
     const h = harness({
       startTimeoutMs: 50,

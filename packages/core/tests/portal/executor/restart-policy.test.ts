@@ -30,54 +30,42 @@ function countingLaunch(): { launch: () => void; calls: () => number } {
 }
 
 describe('RestartPolicy backoff', () => {
-  test('the first restart is immediate and later ones double from the base', () => {
-    const policy = makePolicy();
+  const initialBackoffs = [0, 100, 200, 400];
+  test.each([
+    [
+      'the first restart is immediate and later ones double from the base',
+      {},
+      initialBackoffs,
+    ],
+    [
+      'the backoff stops doubling at the cap',
+      {},
+      [
+        ...initialBackoffs,
+        800,
+        1600,
+        3200,
+        DEFAULT_MAX_RESTART_BACKOFF_MS,
+        DEFAULT_MAX_RESTART_BACKOFF_MS,
+        DEFAULT_MAX_RESTART_BACKOFF_MS,
+      ],
+    ],
+    [
+      'the configured cap is the ceiling, including a small one',
+      { maxBackoffMs: 250 },
+      [0, 100, 200, 250, 250],
+    ],
+    [
+      'uses a configured base and cap for exponential restart delays',
+      { baseBackoffMs: 1000, maxBackoffMs: 1500 },
+      [0, 1000, 1500, 1500],
+    ],
+  ] as const)('%s', (_name, options, expected) => {
+    const policy = makePolicy(options);
+    const backoffs = expected.map(() => policy.nextBackoffMs());
 
-    const backoffs = [
-      policy.nextBackoffMs(),
-      policy.nextBackoffMs(),
-      policy.nextBackoffMs(),
-      policy.nextBackoffMs(),
-    ];
-
-    expect(backoffs).toEqual([0, 100, 200, 400]);
-    expect(policy.attempts).toBe(4);
-  });
-
-  test('the backoff stops doubling at the cap', () => {
-    const policy = makePolicy();
-
-    const backoffs = Array.from({ length: 10 }, () => policy.nextBackoffMs());
-
-    expect(backoffs).toEqual([
-      0,
-      100,
-      200,
-      400,
-      800,
-      1600,
-      3200,
-      DEFAULT_MAX_RESTART_BACKOFF_MS,
-      DEFAULT_MAX_RESTART_BACKOFF_MS,
-      DEFAULT_MAX_RESTART_BACKOFF_MS,
-    ]);
-    expect(policy.attempts).toBe(10);
-  });
-
-  test('the configured cap is the ceiling, including a small one', () => {
-    const policy = makePolicy({ maxBackoffMs: 250 });
-
-    const backoffs = Array.from({ length: 5 }, () => policy.nextBackoffMs());
-
-    expect(backoffs).toEqual([0, 100, 200, 250, 250]);
-  });
-
-  test('uses a configured base and cap for exponential restart delays', () => {
-    const policy = makePolicy({ baseBackoffMs: 1000, maxBackoffMs: 1500 });
-
-    const backoffs = Array.from({ length: 4 }, () => policy.nextBackoffMs());
-
-    expect(backoffs).toEqual([0, 1000, 1500, 1500]);
+    expect(backoffs).toEqual([...expected]);
+    expect(policy.attempts).toBe(expected.length);
   });
 });
 
