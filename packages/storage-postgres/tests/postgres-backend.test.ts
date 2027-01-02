@@ -414,8 +414,8 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           closeTimeoutSeconds: 0.05,
         });
         const copy = pendingCopy(backend, table);
-        const close = spyOn(backend['sql'], 'close');
-        const release = spyOn(copy, 'release');
+        using close = spyOn(backend['sql'], 'close');
+        using release = spyOn(copy, 'release');
         let closing: Promise<void> | undefined;
         try {
           await waitForCopyState(monitor, table, 'active');
@@ -438,7 +438,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           expect(initialStatus).toBe('pending');
           expect(repeated).toBe(closing);
           expect(close).toHaveBeenCalledTimes(1);
-          expect(close).toHaveBeenCalledWith({ timeout: 0.05 });
+          expect(close.mock.calls).toStrictEqual([[{ timeout: 0.05 }]]);
           expect(close.mock.results[0].value).toBe(closing);
           expect(result).toEqual({ status: 'fulfilled', value: undefined });
           expect(release).not.toHaveBeenCalled();
@@ -448,7 +448,6 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           expect(elapsedMs).toBeLessThanOrEqual(deadlineMs);
 
           await copy.release();
-          expect(release).toHaveBeenCalledTimes(1);
           const [outcome] = await copy.settled;
           expect(outcome).toMatchObject({
             status: 'rejected',
@@ -457,11 +456,11 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           await waitForCopyState(monitor, table, 'closed');
           await expectCopyCleared(monitor, table);
         } finally {
-          close.mockRestore();
-          release.mockRestore();
-          await copy.release();
+          if (release.mock.calls.length === 0) await copy.release();
+          else await copy.settled;
           if (!closing) await backend.close();
         }
+        expect(release).toHaveBeenCalledTimes(1);
       });
     }, 10000);
 
