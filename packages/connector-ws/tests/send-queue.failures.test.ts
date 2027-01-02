@@ -35,46 +35,28 @@ describe('SendQueue', () => {
     expect(writes).toBe(1);
   });
 
-  test('rejects a frame whose sink fails the queue during its write', async () => {
-    const queue = new SendQueue('c1', 10_000, limits(), {
-      write: () => {
-        queue.fail(new Error('gone mid-write'));
-        return 1;
-      },
-      abandon: () => undefined,
-      overflow: () => undefined,
-    });
+  test.each([1, -1])(
+    'rejects the frame when the sink fails the queue mid-write and returns %i',
+    async (status) => {
+      const queue = new SendQueue('c1', 10_000, limits(), {
+        write: () => {
+          queue.fail(new Error('gone mid-write'));
+          return status;
+        },
+        abandon: () => undefined,
+        overflow: () => undefined,
+      });
 
-    const sent = tracked(queue.send('a'));
-    await Promise.resolve();
+      const sent = tracked(queue.send('a'));
+      await Promise.resolve();
 
-    // `closeWith` settled the promise before the status was read, so a `1`
-    // from a failing sink must not turn the frame into a success.
-    expect(sent.state()).toBe('rejected');
-    expect(sent.error()?.message).toBe('gone mid-write');
-    expect(queue.depth).toBe(0);
-    expect(queue.queuedBytes).toBe(0);
-  });
-
-  test('rejects rather than queues a frame whose sink failed it mid-write with backpressure', async () => {
-    const queue = new SendQueue('c1', 10_000, limits(), {
-      write: () => {
-        queue.fail(new Error('gone mid-write'));
-        return -1;
-      },
-      abandon: () => undefined,
-      overflow: () => undefined,
-    });
-
-    const sent = tracked(queue.send('a'));
-    await Promise.resolve();
-
-    expect(sent.state()).toBe('rejected');
-    expect(sent.error()?.message).toBe('gone mid-write');
-    // A `-1` from a failing sink must not leave an orphan entry behind.
-    expect(queue.depth).toBe(0);
-    expect(queue.queuedBytes).toBe(0);
-  });
+      // Neither a stale success (1) nor backpressure (-1) may revive the frame.
+      expect(sent.state()).toBe('rejected');
+      expect(sent.error()?.message).toBe('gone mid-write');
+      expect(queue.depth).toBe(0);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
 
   test('rejects pending writes when drain throws an unprintable value', async () => {
     const { proxy, revoke } = Proxy.revocable(new Error(), {});

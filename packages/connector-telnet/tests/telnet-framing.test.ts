@@ -57,7 +57,7 @@ describe('Telnet framing', () => {
     ]);
   });
 
-  test('grows a fragmented line only as needed and resets the length at LF', () => {
+  test('preserves a line at the byte limit and starts a new line after LF', () => {
     const payload = '你'.repeat(2000);
     const parser = new TelnetParser(Buffer.byteLength(payload));
     expect([...parser.read(Buffer.from(payload))]).toEqual([]);

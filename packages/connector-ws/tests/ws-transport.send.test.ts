@@ -18,7 +18,7 @@ import {
 
 import { SEND_BACKLOG_CLOSE_CODE } from '../src/close-codes.ts';
 import { WsTransport } from '../src/ws-transport.ts';
-import type { StartedTransport } from './support/ws-transport.ts';
+import type { StartedTransport, Tracked } from './support/ws-transport.ts';
 import {
   captureLogger,
   fakeConnection,
@@ -30,6 +30,7 @@ import {
   startTransport,
   tracked,
   until,
+  waitForDisconnect,
 } from './support/ws-transport.ts';
 
 /**
@@ -73,6 +74,24 @@ async function withPausedClient(
     socket?.destroy();
     await safeStop(transport);
   }
+}
+
+function isOverflow(entry: Tracked): boolean {
+  return entry.error()?.message.includes('send queue overflow') === true;
+}
+
+async function waitForOverflow(flood: readonly Tracked[]): Promise<void> {
+  await until(() => flood.some(isOverflow), 'the overflow rejection');
+  await until(
+    () => flood.every((entry) => entry.state() !== 'pending'),
+    'the whole queue to settle',
+  );
+}
+
+function overflowWarnings(entries: readonly Record<string, unknown>[]) {
+  return entries.filter(
+    (entry) => entry.msg === 'send queue overflow; closing connection',
+  );
 }
 
 describe('WsTransport sends', () => {
@@ -258,7 +277,7 @@ describe('WsTransport sends', () => {
       const flood = await expireBlockedSend(connection);
 
       // The timeout drops the connection; nothing else closes this client.
-      await until(() => recorded.disconnected.length === 1, 'onDisconnect');
+      await waitForDisconnect(recorded);
       expect(first(recorded.disconnected).reason).toMatch(/1006/);
       // Every queued promise settles too, instead of hanging on a dead socket.
       await until(
@@ -288,10 +307,7 @@ describe('WsTransport sends', () => {
       const connectionId = connection.id;
       await expireBlockedSend(connection);
 
-      await until(
-        () => server.recorded.disconnected.length === 1,
-        'onDisconnect',
-      );
+      await waitForDisconnect(server.recorded);
 
       const warnings = entries().filter(
         (entry) => entry.msg === 'send timed out; terminating connection',
@@ -309,70 +325,58 @@ describe('WsTransport sends', () => {
     });
   });
 
-  test('closes a connection once when the send queue exceeds its byte limit', async () => {
-    const { logger, entries } = captureLogger();
-    // The queue must hold one maximum-size frame, so the byte limit can only be
-    // exceeded by a second frame arriving behind a blocked head. A paused
-    // client supplies that backpressure; the frame limit stays out of the way.
-    const server = await startTransport({
-      maxQueuedFrames: 256,
-      maxQueuedBytes: 1024 * 1024,
-      sendTimeoutMs: 10_000,
-      logger,
-    });
-    await withPausedClient(server, async (connection) => {
-      const flood = [
-        ...floodConnection(connection),
-        ...floodConnection(connection),
-      ];
-      await until(
-        () =>
-          flood.some((entry) =>
-            (entry.error()?.message ?? '').includes('send queue overflow'),
-          ),
-        'the overflow rejection',
-      );
-      await until(
-        () => flood.every((entry) => entry.state() !== 'pending'),
-        'the whole queue to settle',
-      );
-
-      const overflowed = flood.filter((entry) =>
-        (entry.error()?.message ?? '').includes('send queue overflow'),
-      );
-      // Every frame that was already queued when the limit broke is rejected
-      // with the same error, so the count is not the assertion; the single
-      // close below is.
-      expect(overflowed.length).toBeGreaterThanOrEqual(1);
-      expect(overflowed[0]?.error()?.message).toMatch(
-        /overflow \(maxQueuedBytes\)/,
-      );
-
-      const warnings = entries().filter(
-        (entry) => entry.msg === 'send queue overflow; closing connection',
-      );
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toMatchObject({
-        level: 'warn',
-        transport: 'ws',
-        connectionId: connection.id,
-        limit: 'maxQueuedBytes',
-        maxQueuedBytes: 1024 * 1024,
-        incomingBytes: 900_000,
-        // Only the blocked head is queued; the frame behind it is refused.
-        queuedFrames: 1,
-        queuedBytes: 900_000,
+  test.each([
+    ['explicit 1 MiB', { maxQueuedBytes: 1024 * 1024 }, 1024 * 1024, 1],
+    [
+      'raised default of 8 MiB',
+      { maxMessageBytes: 8 * 1024 * 1024 },
+      8 * 1024 * 1024,
+      9,
+    ],
+  ] as const)(
+    'warns once and rejects later sends when the send queue exceeds its byte limit (%s)',
+    async (_, options, maxQueuedBytes, queuedFrames) => {
+      const { logger, entries } = captureLogger();
+      // Each blocked frame costs 900,000 bytes. The frame limit stays out of
+      // the way so the warning reports the effective byte limit on this socket.
+      const server = await startTransport({
+        ...options,
+        maxQueuedFrames: 256,
+        sendTimeoutMs: 10_000,
+        logger,
       });
+      await withPausedClient(server, async (connection) => {
+        const flood = [
+          ...floodConnection(connection),
+          ...floodConnection(connection),
+        ];
+        await waitForOverflow(flood);
+        const overflowed = flood.filter(isOverflow);
+        // One overflow can reject multiple sends but must log only one warning.
+        expect(overflowed.length).toBeGreaterThanOrEqual(1);
+        expect(overflowed[0]?.error()?.message).toMatch(
+          /overflow \(maxQueuedBytes\)/,
+        );
 
-      const after = await rejectionOf(connection.send('later'));
-      expect(after.message).toMatch(/not open|overflow|closed/);
-      expect(
-        entries().filter(
-          (entry) => entry.msg === 'send queue overflow; closing connection',
-        ),
-      ).toHaveLength(1);
-    });
-  });
+        const warnings = overflowWarnings(entries());
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatchObject({
+          level: 'warn',
+          transport: 'ws',
+          connectionId: connection.id,
+          limit: 'maxQueuedBytes',
+          maxQueuedBytes,
+          incomingBytes: 900_000,
+          queuedFrames,
+          queuedBytes: queuedFrames * 900_000,
+        });
+
+        const after = await rejectionOf(connection.send('later'));
+        expect(after.message).toMatch(/not open|overflow|closed/);
+        expect(overflowWarnings(entries())).toHaveLength(1);
+      });
+    },
+  );
 
   test.each(['connection-limit', 'event-backlog', 'refusal-backlog'] as const)(
     'maps the framework %s reason to WebSocket 1013',
@@ -410,7 +414,7 @@ describe('WsTransport sends', () => {
           () => -1,
         );
         const blocked = tracked(connection.send('queued'));
-        expect(blocked.state()).toBe('pending');
+        expect(Bun.peek.status(blocked.promise)).toBe('pending');
 
         const error = await rejectionOf(
           connection.close(reason as TransportCloseReason),
@@ -458,10 +462,8 @@ describe('WsTransport sends', () => {
 
       expect(overflow.error()?.message).toMatch(/send queue overflow/);
       expect(closes).toHaveLength(1);
-      expect(closes[0]).toEqual({
-        code: SEND_BACKLOG_CLOSE_CODE,
-        reason: 'send queue full',
-      });
+      expect(closes[0]?.code).toBe(SEND_BACKLOG_CLOSE_CODE);
+      expect(closes[0]).toEqual({ code: 1013, reason: 'send queue full' });
       await blocked.promise.catch(() => undefined);
     } finally {
       await safeStop(transport);
@@ -485,21 +487,8 @@ describe('WsTransport sends', () => {
         tracked(connection.send(filler)),
         tracked(connection.send(filler)),
       ];
-      await until(
-        () =>
-          flood.some((entry) =>
-            (entry.error()?.message ?? '').includes('send queue overflow'),
-          ),
-        'the overflow rejection',
-      );
-      await until(
-        () => flood.every((entry) => entry.state() !== 'pending'),
-        'the whole queue to settle',
-      );
-
-      const warnings = entries().filter(
-        (entry) => entry.msg === 'send queue overflow; closing connection',
-      );
+      await waitForOverflow(flood);
+      const warnings = overflowWarnings(entries());
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toMatchObject({
         level: 'warn',
@@ -533,7 +522,6 @@ describe('WsTransport sends', () => {
       // release; the sample is only sound with more queued behind it.
       expect(pending.length).toBeGreaterThan(1);
       const blocked = lastPending(flood);
-      expect(blocked.state()).toBe('pending');
 
       socket.destroy();
       await until(() => blocked.state() !== 'pending', 'the queued send');

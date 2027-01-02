@@ -3,7 +3,7 @@ import net from 'node:net';
 
 import { createJsonLogger } from '@fokink/mud-core';
 import type { TransportConnection, TransportHandlers } from '@fokink/mud-core';
-import { parseJsonLine } from '@fokink/mud-test-support';
+import { openClient, parseJsonLine } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../../src/ws-transport.ts';
 import type { WsTransportOptions } from '../../src/ws-transport.ts';
@@ -416,6 +416,31 @@ export async function startTransport(
     port,
     url: `ws://${urlHostname(hostname)}:${port}/`,
   };
+}
+
+// Leave time for safeStop before Bun's 5s test deadline if the socket never opens.
+export const CLIENT_OPEN_TIMEOUT_MS = 2000;
+
+export async function withConnectedClient<T>(
+  options: WsTransportOptions,
+  run: (client: WebSocket, recorded: Recorded) => Promise<T>,
+): Promise<T> {
+  const { transport, recorded, url } = await startTransport(options);
+  try {
+    const client = await openClient(url, { timeoutMs: CLIENT_OPEN_TIMEOUT_MS });
+    try {
+      await until(() => recorded.connected.length === 1, 'onConnect');
+      return await run(client, recorded);
+    } finally {
+      if (client.readyState === WebSocket.OPEN) client.close();
+    }
+  } finally {
+    await safeStop(transport);
+  }
+}
+
+export function waitForDisconnect(recorded: Recorded): Promise<void> {
+  return until(() => recorded.disconnected.length === 1, 'onDisconnect');
 }
 
 export async function safeStop(transport: WsTransport): Promise<void> {

@@ -145,7 +145,6 @@ describe('SendQueue', () => {
     // The sink records the abandon without failing the queue, so the second
     // frame must reach its own deadline and be abandoned on its own: the
     // re-armed timer has to survive the first drop.
-    expect(first.state()).toBe('rejected');
     expect(first.error()?.message).toMatch(/send timed out after 40ms/);
     expect(second.state()).toBe('rejected');
     expect(second.error()?.message).toMatch(/send timed out after 40ms/);

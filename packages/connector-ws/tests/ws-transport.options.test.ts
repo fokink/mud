@@ -156,9 +156,8 @@ describe('WsTransport option validation', () => {
     ).not.toThrow();
   });
 
-  test('raises the default queue to a maxMessageBytes above 4 MiB', () => {
-    // The default is the larger of 4 MiB and maxMessageBytes, so a caller that
-    // allows bigger frames does not get a queue that rejects them.
+  test('accepts an 8 MiB message limit unless the explicit queue is smaller', () => {
+    // The send tests check the effective default via the overflow warning.
     const big = 8 * 1024 * 1024;
     expect(() => createTransport({ maxMessageBytes: big })).not.toThrow();
     // An explicit queue below the message ceiling is still refused.

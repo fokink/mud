@@ -22,6 +22,26 @@ import {
   withTable,
 } from './postgres-backend.helpers.ts';
 
+function expectActiveCopy(
+  table: string,
+  activity: Awaited<ReturnType<typeof copyActivity>>,
+) {
+  expect(activity).toMatchObject({
+    state: 'active',
+    query: `COPY ${table} (id) FROM STDIN`,
+    wait_event: 'ClientRead',
+  });
+}
+
+async function expectCopyCleared(monitor: PostgresBackend, table: string) {
+  expect(await copyActivity(monitor, table)).toBeUndefined();
+  expect(
+    await monitor.transaction((tx) =>
+      tx.query(read(`SELECT id FROM ${table}`)),
+    ),
+  ).toEqual([]);
+}
+
 describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
   'PostgresBackend',
   () => {
@@ -329,9 +349,10 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
             }),
           );
           expect(error === original).toBe(true);
-          expect(error).toBeInstanceOf(SQL.PostgresError);
           if (!(error instanceof SQL.PostgresError)) {
-            throw new TypeError('expected a PostgreSQL error');
+            throw new TypeError(
+              `expected SQL.PostgresError, got ${error.name}`,
+            );
           }
           expect(error.errno).toBe('23505');
           expect(error.code).toBe('ERR_POSTGRES_SERVER_ERROR');
@@ -396,11 +417,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           const close = spyOn(sql, 'close');
           try {
             await waitForCopyState(monitor, table, 'active');
-            expect(await copyActivity(monitor, table)).toMatchObject({
-              state: 'active',
-              query: `COPY ${table} (id) FROM STDIN`,
-              wait_event: 'ClientRead',
-            });
+            expectActiveCopy(table, await copyActivity(monitor, table));
             const events: string[] = [];
             vi.useFakeTimers();
             try {
@@ -425,21 +442,16 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
               vi.runAllTimers();
               vi.useRealTimers();
             }
-            events.push('COPY released');
+            events.push('COPY release requested');
             await copy.release();
-            expect(events).toEqual(['close settled', 'COPY released']);
+            expect(events).toEqual(['close settled', 'COPY release requested']);
             const [outcome] = await settled;
             expect(outcome).toMatchObject({
               status: 'rejected',
               reason: { code: 'ERR_POSTGRES_CONNECTION_CLOSED' },
             });
             await waitForCopyState(monitor, table, 'closed');
-            expect(await copyActivity(monitor, table)).toBeUndefined();
-            expect(
-              await monitor.transaction((tx) =>
-                tx.query(read(`SELECT id FROM ${table}`)),
-              ),
-            ).toEqual([]);
+            await expectCopyCleared(monitor, table);
           } finally {
             close.mockRestore();
             await copy.release();
@@ -533,11 +545,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           await waitForCopyState(monitor, table, 'active');
           const closing = backend.close();
           void closing.then(noteCloseSettled, noteCloseSettled);
-          expect(await copyActivity(monitor, table)).toMatchObject({
-            state: 'active',
-            query: `COPY ${table} (id) FROM STDIN`,
-            wait_event: 'ClientRead',
-          });
+          expectActiveCopy(table, await copyActivity(monitor, table));
           expect(closeSettled).toBe(false);
           expect(backend.close()).toBe(closing);
           await expectNewOperationsRejected();
@@ -556,12 +564,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
             'the aborted COPY transaction must settle',
           );
           expect(outcome.status).toBe('rejected');
-          expect(await copyActivity(monitor, table)).toBeUndefined();
-          expect(
-            await monitor.transaction((tx) =>
-              tx.query(read(`SELECT id FROM ${table}`)),
-            ),
-          ).toEqual([]);
+          await expectCopyCleared(monitor, table);
         } finally {
           try {
             await copy.release();
