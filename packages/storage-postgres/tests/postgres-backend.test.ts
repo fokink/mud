@@ -1,5 +1,4 @@
-import { drainMicrotasks } from 'bun:jsc';
-import { describe, expect, vi, spyOn, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { SQL } from 'bun';
 
 import { read } from '@fokink/mud-core';
@@ -7,6 +6,7 @@ import type { StorageTransaction } from '@fokink/mud-core';
 import {
   deferred,
   rejectionOf,
+  sleep,
   storageBackendContract,
   withDeadline,
 } from '@fokink/mud-test-support';
@@ -419,29 +419,25 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
             await waitForCopyState(monitor, table, 'active');
             expectActiveCopy(table, await copyActivity(monitor, table));
             const events: string[] = [];
-            vi.useFakeTimers();
-            try {
-              const closing = Promise.allSettled([backend.close()]).then(
-                (outcomes) => {
-                  events.push('close settled');
-                  return outcomes;
-                },
-              );
-              expect(close).toHaveBeenCalledTimes(1);
-              expect(close).toHaveBeenCalledWith({ timeout: 0.05 });
-              vi.advanceTimersByTime(49);
-              drainMicrotasks();
-              expect(events).toEqual([]);
-              vi.advanceTimersByTime(1);
-              drainMicrotasks();
-              expect(events).toEqual(['close settled']);
-              expect(await closing).toEqual([
-                { status: 'fulfilled', value: undefined },
-              ]);
-            } finally {
-              vi.runAllTimers();
-              vi.useRealTimers();
-            }
+            // Bun SQL uses a native clock. Start close first so a 49ms settlement
+            // beats the matching check, and arm both checks before yielding.
+            const closing = Promise.allSettled([backend.close()]).then(
+              (outcomes) => {
+                events.push('close settled');
+                return outcomes;
+              },
+            );
+            const beforeDeadline = sleep(49);
+            const deadline = sleep(50);
+            expect(close).toHaveBeenCalledTimes(1);
+            expect(close).toHaveBeenCalledWith({ timeout: 0.05 });
+            await beforeDeadline;
+            expect(events).toEqual([]);
+            await deadline;
+            expect(events).toEqual(['close settled']);
+            expect(await closing).toEqual([
+              { status: 'fulfilled', value: undefined },
+            ]);
             events.push('COPY release requested');
             await copy.release();
             expect(events).toEqual(['close settled', 'COPY release requested']);

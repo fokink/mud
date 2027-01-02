@@ -143,6 +143,11 @@ exit "$(cat "$n.exit")"
       stderr: 'pipe',
     });
     const stderr = result.stderr.toString();
+    if (result.exitCode === null) {
+      throw new Error(
+        `${job} step terminated by ${result.signalCode}: ${stderr}`,
+      );
+    }
     const calls = readFileSync(join(temp, 'calls'), 'utf8')
       .split('\n')
       .filter(Boolean)

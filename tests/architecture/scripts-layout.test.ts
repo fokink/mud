@@ -178,7 +178,7 @@ test('runs the isolated base title script and fails if it is missing', () => {
         cwd,
         env: { PATH: process.env.PATH, PR_TITLE: title },
       });
-    expect(check('feat(test): 标题检查').exitCode).not.toBe(0);
+    expect(check('feat(test): 标题检查').exitCode).toBe(1);
     const file = join(cwd, script);
     mkdirSync(dirname(file), { recursive: true });
     copyFileSync(join(root, script), file);

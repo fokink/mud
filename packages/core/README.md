@@ -2,7 +2,7 @@
 
 MUD 框架核心，提供 Portal 连接层、Server 请求调度、IPC 和编解码器。传输和存储只定义接口，具体实现由应用装配。
 
-仅支持 Bun >= 1.4.5。包内发布 TypeScript 源码，不支持 Node.js。
+仅支持 Bun >= 1.5.0。包内发布 TypeScript 源码，不支持 Node.js。
 
 ```sh
 bun add @fokink/mud-core

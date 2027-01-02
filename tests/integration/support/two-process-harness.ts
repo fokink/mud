@@ -413,7 +413,8 @@ export async function waitForFile(
     outcome ??= error;
     notify();
   });
-  // Arm the one real deadline before the caller can switch to a fake clock.
+  // Capture both sides of the deadline before the caller replaces the timer globals.
+  const cancelDeadline = clearTimeout;
   const timer = setTimeout(() => {
     // Snapshot even an unnotified match here: other callbacks can write or
     // report a watch error before the notified waiter resumes.
@@ -436,7 +437,7 @@ export async function waitForFile(
       await Atomics.waitAsync(wake, 0, 0, 25).value;
     }
   } finally {
-    clearTimeout(timer);
+    cancelDeadline(timer);
     watcher.close();
   }
 }

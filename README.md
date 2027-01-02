@@ -1,12 +1,12 @@
 # mud-framework
 
-[![CI](https://img.shields.io/github/actions/workflow/status/fokink/mud/ci.yml.svg?event=merge_group&label=CI)](https://github.com/fokink/mud/actions/workflows/ci.yml) [![npm @fokink/mud-core](https://img.shields.io/npm/v/@fokink/mud-core.svg)](https://www.npmjs.com/package/@fokink/mud-core) [![Bun >= 1.4.5](https://img.shields.io/badge/Bun-%3E%3D1.4.5-000000.svg?logo=bun)](https://bun.sh/)
+[![CI](https://img.shields.io/github/actions/workflow/status/fokink/mud/ci.yml.svg?event=merge_group&label=CI)](https://github.com/fokink/mud/actions/workflows/ci.yml) [![npm @fokink/mud-core](https://img.shields.io/npm/v/@fokink/mud-core.svg)](https://www.npmjs.com/package/@fokink/mud-core) [![Bun >= 1.5.0](https://img.shields.io/badge/Bun-%3E%3D1.5.0-000000.svg?logo=bun)](https://bun.sh/)
 
 基于 Bun + TypeScript 的通用 MUD 游戏框架。
 
 ## 在项目中使用
 
-各包直接提供 TypeScript 源码，运行需要 Bun >= 1.4.5，不支持 Node.js。安装命令与最小用法见各包的 README：
+各包直接提供 TypeScript 源码，运行需要 Bun >= 1.5.0，不支持 Node.js。安装命令与最小用法见各包的 README：
 
 - [@fokink/mud-core](packages/core/README.md)：连接层、请求调度、编解码器与传输、存储接口。
 - [@fokink/mud-connector-ws](packages/connector-ws/README.md)：WebSocket 传输。

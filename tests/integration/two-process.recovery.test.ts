@@ -45,7 +45,7 @@ describe('two-process crash recovery', () => {
           // Advance only the Portal's backoff, after that writer has exited.
           for (let attempt = 0; attempt <= 3; attempt += 1) {
             const backoffMs = await waitForCrash(portal, wait);
-            vi.advanceTimersByTime(Math.max(1, backoffMs));
+            vi.advanceTimersByTime(backoffMs);
           }
           return wait(reply);
         });

@@ -2,7 +2,7 @@
 
 基于 `Bun.serve` 的 WebSocket 传输，实现 `@fokink/mud-core` 的 `Transport` 接口。
 
-仅支持 Bun >= 1.4.5。包内发布 TypeScript 源码，不支持 Node.js。
+仅支持 Bun >= 1.5.0。包内发布 TypeScript 源码，不支持 Node.js。
 
 ```sh
 bun add @fokink/mud-connector-ws

@@ -61,8 +61,8 @@ export async function expectStartupTimeout(portal: Portal): Promise<void> {
     await nextTurn();
     const firstBackoff = await waitForCrash(portal, wait);
     expect(firstBackoff).toBe(0);
-    // Bun schedules setTimeout(0) on the next millisecond, not at time zero.
-    vi.advanceTimersByTime(1);
+    // Run the already-due retry without consuming any of the startup budget.
+    vi.advanceTimersByTime(0);
     expect(portal.spawns()).toBe(2);
     const nextBackoff = await waitForCrash(portal, wait);
     expect(nextBackoff).toBeGreaterThan(START_DEADLINE_MS);
