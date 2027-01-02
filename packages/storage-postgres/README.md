@@ -2,7 +2,7 @@
 
 基于 Bun `SQL` 的 PostgreSQL 存储后端。事务可并发执行，并行度受连接池容量限制。
 
-仅支持 Bun >= 1.4.5。包内发布 TypeScript 源码，不支持 Node.js。
+仅支持 Bun >= 1.5.0。包内发布 TypeScript 源码，不支持 Node.js。
 
 ```sh
 bun add @fokink/mud-storage-postgres @fokink/mud-core

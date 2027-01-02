@@ -2,7 +2,7 @@
 
 基于 `bun:sqlite` 的 MUD 存储后端。每个实例使用单个连接，串行执行事务。
 
-仅支持 Bun >= 1.4.5。包内发布 TypeScript 源码，不支持 Node.js。
+仅支持 Bun >= 1.5.0。包内发布 TypeScript 源码，不支持 Node.js。
 
 ```sh
 bun add @fokink/mud-storage-sqlite @fokink/mud-core

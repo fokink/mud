@@ -284,7 +284,8 @@ describe('IpcExecutor restart', () => {
     const first = await started(h);
     vi.advanceTimersByTime(40);
     first.crash();
-    await advanceTimersByTime(1);
+    // Run the immediate restart without spending any of the new 50ms budget.
+    await advanceTimersByTime(0);
     const recovering = serverAt(h, 1);
     let outcome: ExecutorOutcome | undefined;
     void h.executor

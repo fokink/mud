@@ -8,8 +8,6 @@ export function nextTurn(): Promise<void> {
 /** Let async work arm its timers, then settle the effects of advancing them. */
 export async function advanceTimersByTime(ms: number): Promise<void> {
   await nextTurn();
-  // Bun advances by 1 ms even for vi.advanceTimersByTime(0).
-  if (ms === 0) return;
   vi.advanceTimersByTime(ms);
   await nextTurn();
 }

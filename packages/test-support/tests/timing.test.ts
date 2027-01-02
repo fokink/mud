@@ -13,7 +13,9 @@ test('advancing waits for timer setup and its asynchronous effects', () =>
     })();
 
     await advanceTimersByTime(9);
+    const due = sleep(0);
     await advanceTimersByTime(0);
+    expect(Bun.peek.status(due)).toBe('fulfilled');
     expect(finished).toBe(false);
     await advanceTimersByTime(1);
     expect(finished).toBe(true);

@@ -192,7 +192,7 @@ test('rejects documented order mutations without pre-filtering unknown items', a
   );
 });
 
-const minimumBun = '1.4.5';
+const minimumBun = '1.5.0';
 
 type ReleasePackage = (typeof publicPackages)[number];
 
