@@ -278,9 +278,9 @@ describe('load result parsing', () => {
 });
 
 describe('load result count conservation', () => {
-  const result = parseLoadResultJson(loadResultFixture());
-  const { commands, events } = result;
   test('rejects 100 successful operations with no samples both at parse and aggregate time', () => {
+    const result = parseLoadResultJson(loadResultFixture());
+    const { commands } = result;
     const bad = {
       ...result,
       commands: { ...commands, look: { ...commands.look, count: 100 } },
@@ -291,6 +291,8 @@ describe('load result count conservation', () => {
   });
 
   test('rejects a valid report with a missing sender even when another sender made multiple calls', () => {
+    const result = parseLoadResultJson(loadResultFixture());
+    const { commands } = result;
     const bad = {
       ...result,
       senders: 2,
@@ -319,6 +321,8 @@ describe('load result count conservation', () => {
   });
 
   test('rejects matching command and histogram counts with empty buckets before merging', () => {
+    const result = parseLoadResultJson(loadResultFixture());
+    const { commands } = result;
     const histogram = { ...commands.look.histogram, count: 100 };
     const bad = {
       ...result,
@@ -334,6 +338,8 @@ describe('load result count conservation', () => {
   });
 
   test('direct aggregation rejects a sparse histogram even when its populated buckets sum to the count', () => {
+    const result = parseLoadResultJson(loadResultFixture());
+    const { commands } = result;
     const counts: number[] = [];
     counts[1] = 100; // Bucket zero is missing, not a zero count.
     counts.push(...commands.look.histogram.counts.slice(2));
@@ -351,6 +357,8 @@ describe('load result count conservation', () => {
   });
 
   test('rejects a total event histogram mismatch even when windows match received', () => {
+    const result = parseLoadResultJson(loadResultFixture());
+    const { events } = result;
     const window = {
       index: 0,
       fromMs: result.measuredFromMs,
@@ -366,6 +374,8 @@ describe('load result count conservation', () => {
   });
 
   test('rejects inconsistent error, event, say and window counts', () => {
+    const result = parseLoadResultJson(loadResultFixture());
+    const { events } = result;
     expect(() =>
       parseLoadResultJson({ ...result, errors: { CLIENT_TIMEOUT: 1 } }),
     ).toThrow('command errors');
