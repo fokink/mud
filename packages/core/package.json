@@ -1,6 +1,6 @@
 {
   "name": "@fokink/mud-core",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Core of the MUD framework: storage and transport contracts, dispatcher, codec and connection layer",
   "keywords": [
     "bun",

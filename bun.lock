@@ -18,7 +18,7 @@
     },
     "packages/connector-telnet": {
       "name": "@fokink/mud-connector-telnet",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@fokink/mud-core": "workspace:^",
       },
@@ -28,7 +28,7 @@
     },
     "packages/connector-ws": {
       "name": "@fokink/mud-connector-ws",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "dependencies": {
         "@fokink/mud-core": "workspace:^",
       },
@@ -38,14 +38,14 @@
     },
     "packages/core": {
       "name": "@fokink/mud-core",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "devDependencies": {
         "@fokink/mud-test-support": "workspace:*",
       },
     },
     "packages/storage-postgres": {
       "name": "@fokink/mud-storage-postgres",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "dependencies": {
         "@fokink/mud-core": "workspace:^",
       },
@@ -55,7 +55,7 @@
     },
     "packages/storage-sqlite": {
       "name": "@fokink/mud-storage-sqlite",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "dependencies": {
         "@fokink/mud-core": "workspace:^",
       },
