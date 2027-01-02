@@ -125,11 +125,12 @@ describe('LOAD_SERVER_STATS', () => {
     expect(parseServerStatsEnabled(undefined)).toBe(true);
   });
 
-  test('rejects empty and whitespace values', () => {
-    for (const raw of ['', '  ', '\t']) {
+  test.each(['', '  ', '\t', 'yes', 'no', '2', 'enabled', 'offf'])(
+    'rejects invalid value %j instead of silently flipping the mode',
+    (raw) => {
       expect(() => parseServerStatsEnabled(raw)).toThrow('LOAD_SERVER_STATS');
-    }
-  });
+    },
+  );
 
   test('accepts the documented on and off spellings, case-insensitively', () => {
     for (const raw of ['true', '1', 'on', 'TRUE', 'On']) {
@@ -137,12 +138,6 @@ describe('LOAD_SERVER_STATS', () => {
     }
     for (const raw of ['false', '0', 'off', 'FALSE', 'Off']) {
       expect(parseServerStatsEnabled(raw)).toBe(false);
-    }
-  });
-
-  test('rejects any other value instead of silently flipping the mode', () => {
-    for (const raw of ['yes', 'no', '2', 'enabled', 'offf']) {
-      expect(() => parseServerStatsEnabled(raw)).toThrow('LOAD_SERVER_STATS');
     }
   });
 

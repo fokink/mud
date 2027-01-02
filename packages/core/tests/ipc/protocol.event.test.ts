@@ -58,10 +58,13 @@ describe('parseIpcMessage result events', () => {
     ).toBeUndefined();
   });
 
-  test('keeps an undefined payload as absent', () => {
+  test('keeps an undefined payload value when the event omits it', () => {
+    // Only the value matters, not whether the parsed event owns the key.
     expect(
       eventsOf(resultWith([{ targets: lookEvent.targets, event: 'ping' }])),
-    ).toEqual([{ targets: lookEvent.targets, event: 'ping' }]);
+    ).toEqual([
+      { targets: lookEvent.targets, event: 'ping', payload: undefined },
+    ]);
   });
 
   test('rejects an events field that is not a non-empty array', () => {

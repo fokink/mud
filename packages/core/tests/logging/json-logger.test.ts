@@ -3,7 +3,8 @@ import { describe, expect, test } from 'bun:test';
 import { parseJsonLine as parseLine } from '@fokink/mud-test-support';
 
 import { JsonLogger, createJsonLogger } from '../../src/logging/json-logger.ts';
-import type { LogFields, LogLevel } from '../../src/logging/types.ts';
+import type { LogFields } from '../../src/logging/types.ts';
+import { expectInvalidLevelRejected } from './level.support.ts';
 
 interface Captured {
   lines: string[];
@@ -49,8 +50,9 @@ describe('JsonLogger', () => {
     logger.debug({}, 'hidden');
     logger.info({}, 'shown');
 
-    expect(parsed()).toHaveLength(1);
-    expect(parsed()[0]?.msg).toBe('shown');
+    const entries = parsed();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.msg).toBe('shown');
   });
 
   test('writes one line of valid JSON per event with level, time and msg', () => {
@@ -244,9 +246,10 @@ describe('JsonLogger', () => {
     child.info({}, 'from child');
     logger.info({}, 'from parent');
 
-    expect(parsed()[0]).toMatchObject({ a: 1, b: 9, c: 3 });
-    expect(parsed()[1]).toMatchObject({ a: 1, b: 2 });
-    expect(parsed()[1]?.c).toBeUndefined();
+    const [childEntry, parentEntry] = parsed();
+    expect(childEntry).toMatchObject({ a: 1, b: 9, c: 3 });
+    expect(parentEntry).toMatchObject({ a: 1, b: 2 });
+    expect(parentEntry?.c).toBeUndefined();
   });
 
   test('child keeps the parent level', () => {
@@ -290,19 +293,8 @@ describe('JsonLogger', () => {
   });
 
   test('rejects an invalid runtime level and keeps the current one', () => {
-    const { logger, parsed } = capture({ level: 'warn' });
-
-    expect(() => {
-      logger.setLevel('trace' as unknown as LogLevel);
-    }).toThrow(TypeError);
-    expect(() => {
-      logger.setLevel('trace' as unknown as LogLevel);
-    }).toThrow(/trace/);
-
-    logger.info({}, 'filtered');
-    logger.warn({}, 'kept');
-
-    expect(parsed().map((entry) => entry.level)).toEqual(['warn']);
+    const { logger, lines } = capture({ level: 'warn' });
+    expectInvalidLevelRejected(logger, lines);
   });
 
   test('degrades to a simplified line when fields cannot be serialized', () => {

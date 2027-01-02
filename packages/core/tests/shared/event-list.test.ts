@@ -266,10 +266,9 @@ describe('checkEventList', () => {
       ],
     ];
     for (const [label, value, message] of hostile) {
-      expect({ label, reason: reasonFor(value) }).toEqual({
-        label,
-        reason: `"result" field "events" could not be read: ${message}`,
-      });
+      expect(reasonFor(value), label).toBe(
+        `"result" field "events" could not be read: ${message}`,
+      );
     }
     for (const value of [revokedList.proxy, [look, revokedEvent.proxy]]) {
       expect(reasonFor(value)).toStartWith(

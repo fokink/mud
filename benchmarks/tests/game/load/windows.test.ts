@@ -16,16 +16,9 @@ import type {
   HistogramJson,
   LoadResultJson,
 } from '../../../game/load/support.ts';
+import { histogramJson } from './histogram.helpers.ts';
 
 const BASE_MS = 1_000_000;
-
-function histogramJson(samplesNs: readonly number[]): HistogramJson {
-  const histogram = new Histogram();
-  for (const sample of samplesNs) {
-    histogram.record(sample);
-  }
-  return histogram.toJson();
-}
 
 function mergedHistogramJson(
   windows: readonly EventWindowJson[],
@@ -111,6 +104,12 @@ function loadResult(options: {
     roomMs: {},
     rooms: { square: 2 },
   };
+}
+
+function resultsWithoutSamples(generators: number): LoadResultJson[] {
+  return Array.from({ length: generators }, (_, generator) =>
+    loadResult({ generator, windows: [] }),
+  );
 }
 
 function expectWindowCoverage(aggregate: Aggregate): void {
@@ -224,15 +223,15 @@ describe('windowed event aggregation', () => {
     expectWindowCoverage(aggregate);
   });
 
-  test('generators with no samples produce an empty window collection', () => {
-    const aggregate = aggregateResults([
-      loadResult({ generator: 0, windows: [] }),
-      loadResult({ generator: 1, windows: [] }),
-    ]);
+  test.each([1, 2])(
+    'no samples across %i generator(s) produce an empty window collection',
+    (generators) => {
+      const aggregate = aggregateResults(resultsWithoutSamples(generators));
 
-    expect(aggregate.events.eventWindows).toEqual([]);
-    expectWindowCoverage(aggregate);
-  });
+      expect(aggregate.events.eventWindows).toEqual([]);
+      expectWindowCoverage(aggregate);
+    },
+  );
 
   test('a generator with no samples does not alter another generator windows', () => {
     const aggregate = aggregateResults([
@@ -281,22 +280,11 @@ describe('windowed event aggregation', () => {
       ]),
     ).toThrow('boundaries differ across generators');
   });
-
-  test('a generator without events keeps an empty window collection', () => {
-    const aggregate = aggregateResults([
-      loadResult({ generator: 0, windows: [] }),
-    ]);
-
-    expect(aggregate.events.eventWindows).toEqual([]);
-  });
 });
 
 describe('window report lines', () => {
   test('a run without samples reports an empty measurement, not missing data', () => {
-    const aggregate = aggregateResults([
-      loadResult({ generator: 0, windows: [] }),
-      loadResult({ generator: 1, windows: [] }),
-    ]);
+    const aggregate = aggregateResults(resultsWithoutSamples(2));
     const lines: string[] = [];
     printEventWindows(aggregate.events.eventWindows, BASE_MS, (line) =>
       lines.push(line),

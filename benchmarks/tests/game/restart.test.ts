@@ -10,6 +10,7 @@ import {
   serverReplaced,
 } from '../../game/restart.ts';
 import type {
+  RestartMeasurement,
   RestartProbe,
   RestartTarget,
   RestartTiming,
@@ -37,6 +38,11 @@ function probe(overrides: Partial<RestartProbe>): RestartProbe {
     call: () => Promise.resolve(),
     ...overrides,
   };
+}
+
+function measureWithReplyAfter(replyMs: number): Promise<RestartMeasurement> {
+  const timing = { ...fakeTiming(), timeoutMs: 30 };
+  return measureRestart(probe({ call: () => timing.sleep(replyMs) }), timing);
 }
 
 function target(overrides: Partial<RestartTarget>): RestartTarget {
@@ -114,11 +120,7 @@ describe('restart recovery timing', () => {
   test.each([30, 31])(
     'a reply %p ms after the kill misses a 30 ms deadline, though its request left in time',
     async (replyMs) => {
-      const timing = { ...fakeTiming(), timeoutMs: 30 };
-      const outcome = await measureRestart(
-        probe({ call: () => timing.sleep(replyMs) }),
-        timing,
-      );
+      const outcome = await measureWithReplyAfter(replyMs);
 
       expect(outcome).toEqual({
         kind: 'not-recovered',
@@ -132,12 +134,8 @@ describe('restart recovery timing', () => {
     },
   );
 
-  test('a reply inside the deadline is still recovery', async () => {
-    const timing = { ...fakeTiming(), timeoutMs: 30 };
-    const outcome = await measureRestart(
-      probe({ call: () => timing.sleep(29) }),
-      timing,
-    );
+  test('a reply at 29 ms still beats the 30 ms deadline', async () => {
+    const outcome = await measureWithReplyAfter(29);
 
     expect(outcome).toEqual({
       kind: 'recovered',

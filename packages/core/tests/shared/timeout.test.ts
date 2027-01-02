@@ -1,6 +1,6 @@
 import { describe, expect, vi, test } from 'bun:test';
 
-import { nextTurn } from '@fokink/mud-test-support';
+import { nextTurn, withFakeTimers } from '@fokink/mud-test-support';
 
 import {
   effectiveTimeoutMs,
@@ -53,6 +53,15 @@ describe('effectiveTimeoutMs', () => {
   });
 });
 
+function timeOutWrite() {
+  const late = Promise.withResolvers<void>();
+  const onSettled = vi.fn();
+  const pending = settleWithin(late.promise, 10, onSettled);
+  // Advance synchronously so the test controls when the caller resumes.
+  vi.advanceTimersByTime(10);
+  return { pending, late, onSettled };
+}
+
 describe('settleWithin', () => {
   test('reports the value of a promise that settled first', async () => {
     const result = await settleWithin(Promise.resolve('done'), 1000);
@@ -88,45 +97,26 @@ describe('settleWithin', () => {
   });
 
   test('does not call onSettled at timeout, then calls it for a late settlement', async () => {
-    vi.useFakeTimers();
-    try {
-      let settled = 0;
-      const late = Promise.withResolvers<void>();
-      const pending = settleWithin(late.promise, 10, () => {
-        settled += 1;
-      });
-
-      vi.advanceTimersByTime(10);
+    await withFakeTimers(async () => {
+      const { pending, late, onSettled } = timeOutWrite();
       expect(await pending).toEqual({ status: 'timeout' });
-      expect(settled).toBe(0);
+      expect(onSettled).not.toHaveBeenCalled();
 
       late.resolve();
       await nextTurn();
-      expect(settled).toBe(1);
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(onSettled).toHaveBeenCalledTimes(1);
+    });
   });
 
   test('keeps a settlement between timeout and recovery observable', async () => {
-    vi.useFakeTimers();
-    try {
-      let settled = 0;
-      const late = Promise.withResolvers<void>();
-      const pending = settleWithin(late.promise, 10, () => {
-        settled += 1;
-      });
-
-      // The timer has already won, but the original write settles before the
-      // caller's timeout continuation gets a chance to start recovery.
-      vi.advanceTimersByTime(10);
+    await withFakeTimers(async () => {
+      const { pending, late, onSettled } = timeOutWrite();
+      // The write settles before the caller can start recovery.
       late.resolve();
       expect(await pending).toEqual({ status: 'timeout' });
       await nextTurn();
-      expect(settled).toBe(1);
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(onSettled).toHaveBeenCalledTimes(1);
+    });
   });
 
   test('reports a timeout when the promise outlives the budget', async () => {

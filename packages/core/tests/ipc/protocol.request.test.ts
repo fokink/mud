@@ -95,21 +95,18 @@ describe('parseIpcMessage', () => {
     );
   });
 
-  test('rejects a shutdown without a budget', () => {
-    // A Server must know how long the Portal will wait; without the field it
-    // would fall back to a budget derived from its own request ceiling, which is
-    // exactly the mismatch that let a correctly closing Server be killed.
-    expectRejected({ type: 'shutdown' }, 'timeoutMs');
-  });
-
-  test('rejects a shutdown budget that is not a positive number', () => {
-    for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expectRejected({ type: 'shutdown', timeoutMs }, 'timeoutMs');
-    }
-  });
-
-  test('rejects a shutdown budget that is not a number', () => {
-    expectRejected({ type: 'shutdown', timeoutMs: '5000' }, 'timeoutMs');
+  // A Server must know how long the Portal will wait; without the field it
+  // would fall back to a budget derived from its own request ceiling, which is
+  // exactly the mismatch that let a correctly closing Server be killed.
+  test.each([
+    ['missing', {}],
+    ['zero', { timeoutMs: 0 }],
+    ['negative', { timeoutMs: -1 }],
+    ['NaN', { timeoutMs: Number.NaN }],
+    ['infinite', { timeoutMs: Number.POSITIVE_INFINITY }],
+    ['numeric string', { timeoutMs: '5000' }],
+  ] as const)('rejects an invalid shutdown budget (%s)', (_case, fields) => {
+    expectRejected({ type: 'shutdown', ...fields }, 'timeoutMs');
   });
 
   test('bounds a shutdown budget by the largest timer delay', () => {

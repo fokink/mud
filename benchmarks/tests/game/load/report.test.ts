@@ -9,12 +9,9 @@ import {
   printServerStats,
 } from '../../../game/load/report.ts';
 import type { Aggregate } from '../../../game/load/report.ts';
-import { EVENT_WINDOW_MS, Histogram } from '../../../game/load/support.ts';
-import type {
-  HistogramJson,
-  LoadResultJson,
-  MainConfig,
-} from '../../../game/load/support.ts';
+import { EVENT_WINDOW_MS } from '../../../game/load/support.ts';
+import type { LoadResultJson, MainConfig } from '../../../game/load/support.ts';
+import { histogramJson } from './histogram.helpers.ts';
 
 const FROM_MS = 1_000_000;
 
@@ -37,14 +34,6 @@ const CONFIG: MainConfig = {
   keep: false,
   serverStats: true,
 };
-
-function histogramJson(samplesNs: readonly number[]): HistogramJson {
-  const histogram = new Histogram();
-  for (const sample of samplesNs) {
-    histogram.record(sample);
-  }
-  return histogram.toJson();
-}
 
 /** One generator: `look` latencies, received `room.say` latencies, errors. */
 function aggregateOf(options: {

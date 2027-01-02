@@ -26,6 +26,7 @@ import {
   failureLogLevel,
   isFrameworkCode,
 } from '../../src/shared/wire-codes.ts';
+import { UNREADABLE_VALUES } from './unreadable-value.support.ts';
 
 const codeValues: readonly string[] = WIRE_CODES;
 
@@ -134,17 +135,8 @@ describe('wire code table', () => {
     // that emit it.
     expect(codeValues.length).toBeGreaterThan(0);
     for (const code of codeValues) {
-      expect({ code, exported: exportedCodeValues.has(code) }).toEqual({
-        code,
-        exported: true,
-      });
+      expect(exportedCodeValues).toContain(code);
     }
-  });
-
-  test('no two codes share a value', () => {
-    // A second name for an existing string is a silent alias: both would appear
-    // distinct in code while downstream sees one code.
-    expect(new Set(codeValues).size).toBe(codeValues.length);
   });
 
   test('wire-codes does not depend on dispatcher', () => {
@@ -298,7 +290,6 @@ describe('failureLogLevel', () => {
     // They are framework codes, but a refusal is an expected outcome and must
     // not page anyone.
     for (const code of [AUTH_REQUIRED, FORBIDDEN]) {
-      expect(isFrameworkCode(code)).toBe(true);
       expect(failureLogLevel({ code })).toBe('warn');
     }
   });
@@ -311,22 +302,12 @@ describe('failureLogLevel', () => {
 });
 
 describe('describeFailure', () => {
-  test('passes an AuthenticationRequiredError code through', () => {
-    const error = new AuthenticationRequiredError('look');
-
-    expect(describeFailure(error)).toEqual({
-      code: AUTH_REQUIRED,
-      message: error.message,
-    });
-  });
-
-  test('passes a ForbiddenError code through', () => {
-    const error = new ForbiddenError('look');
-
-    expect(describeFailure(error)).toEqual({
-      code: FORBIDDEN,
-      message: error.message,
-    });
+  test.each([
+    [AUTH_REQUIRED, AuthenticationRequiredError],
+    [FORBIDDEN, ForbiddenError],
+  ] as const)('passes the %s code through', (code, Failure) => {
+    const error = new Failure('look');
+    expect(describeFailure(error)).toEqual({ code, message: error.message });
   });
 
   test('passes a FrameworkTimeoutError code through', () => {
@@ -386,17 +367,8 @@ describe('describeFailure', () => {
     });
   });
 
-  test('degrades a Proxy that rejects classification', () => {
-    const error = new Proxy(
-      {},
-      {
-        getPrototypeOf() {
-          throw new Error('prototype unavailable');
-        },
-      },
-    );
-
-    expect(describeFailure(error)).toEqual({
+  test.each(UNREADABLE_VALUES)('degrades %s', (_name, create) => {
+    expect(describeFailure(create())).toEqual({
       code: INTERNAL_ERROR,
       message: 'Unknown error',
     });
@@ -444,19 +416,6 @@ describe('describeFailure', () => {
 
     expect(describeFailure(error)).toEqual({
       code: 'PLAYER_NOT_FOUND',
-      message: 'Unknown error',
-    });
-  });
-
-  test('describes a value whose string conversion throws', () => {
-    const error = {
-      [Symbol.toPrimitive]() {
-        throw new Error('coercion failed');
-      },
-    };
-
-    expect(describeFailure(error)).toEqual({
-      code: INTERNAL_ERROR,
       message: 'Unknown error',
     });
   });

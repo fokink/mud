@@ -62,10 +62,15 @@ test('only the first owner can claim a pre-recorded exit, even during synchronou
 
 test('a rejected owner callback cannot interrupt exit settlement', async () => {
   const exit = createServerExit();
-  exit.observation.onExitRecorded((): unknown =>
-    Promise.reject(new Error('async owner failed')),
-  );
+  const reports: ServerExitStatus[] = [];
+  expect(
+    exit.observation.onExitRecorded((status): unknown => {
+      reports.push(status);
+      return Promise.reject(new Error('async owner failed'));
+    }),
+  ).toBe(true);
   expect(exit.record(observed)).toBe(true);
+  expect(reports).toEqual([observed]);
   exit.finish();
   expect(await exit.observation.exited).toEqual(observed);
 });

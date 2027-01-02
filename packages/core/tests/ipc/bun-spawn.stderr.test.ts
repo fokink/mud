@@ -223,79 +223,67 @@ function mirroredWhen(check: () => boolean): {
 }
 
 describe('spawnBunServer stderr capture', () => {
-  test('inherits stderr and reports no tail by default', async () => {
-    const server = spawnBunServer({
-      command: [process.execPath, '-e', writer(2)],
-    });
+  test.each([
+    {
+      name: 'inherits stderr and reports no tail by default',
+      lines: 2,
+      options: {},
+      expectedTail: undefined,
+    },
+    {
+      name: 'keeps only the last N lines when a tail is requested',
+      lines: 50,
+      options: { stderrTailLines: 3 },
+      expectedTail: ['line47', 'line48', 'line49'],
+    },
+    {
+      name: 'has the full tail as soon as exited resolves',
+      lines: 5,
+      options: { stderrTailLines: 20 },
+      expectedTail: ['line0', 'line1', 'line2', 'line3', 'line4'],
+    },
+    {
+      name: 'exited resolves the exit status alone, with capture on',
+      lines: 2,
+      options: { stderrTailLines: 10 },
+      expectedTail: ['line0', 'line1'],
+    },
+  ] as const)(
+    '$name',
+    async ({ lines, options, expectedTail }) => {
+      const server = spawnBunServer({
+        command: [process.execPath, '-e', writer(lines)],
+        ...options,
+      });
+      try {
+        const exit = await withDeadline(
+          server.exited,
+          EXIT_TIMEOUT_MS,
+          'server.exited did not settle',
+        );
 
-    const exit = await withDeadline(
-      server.exited,
-      EXIT_TIMEOUT_MS,
-      'server.exited did not settle',
-    );
-
-    // The default must stay byte-for-byte the old behaviour: no pipe, so no
-    // tail accessor at all rather than an empty tail.
-    expect(exit).toStrictEqual({ code: 3, signal: null, observed: true });
-    expect(server.stderrTail).toBeUndefined();
-  });
-
-  test('keeps only the last N lines when a tail is requested', async () => {
-    const server = spawnBunServer({
-      command: [process.execPath, '-e', writer(50)],
-      stderrTailLines: 3,
-    });
-
-    const exit = await withDeadline(
-      server.exited,
-      EXIT_TIMEOUT_MS,
-      'server.exited did not settle',
-    );
-
-    expect(exit.code).toBe(3);
-    expect(server.stderrTail?.()).toEqual(['line47', 'line48', 'line49']);
-  });
-
-  test('resolves the tail with the exit, not after the channel close', async () => {
-    // `exited` is what a failure path awaits, so the tail has to be final by
-    // then: Bun reports the exit independently of the pipe, and a snapshot
-    // taken at exit time would routinely be empty.
-    const server = spawnBunServer({
-      command: [process.execPath, '-e', writer(5)],
-      stderrTailLines: 20,
-    });
-
-    await withDeadline(
-      server.exited,
-      EXIT_TIMEOUT_MS,
-      'server.exited did not settle',
-    );
-
-    expect(server.stderrTail?.()).toEqual([
-      'line0',
-      'line1',
-      'line2',
-      'line3',
-      'line4',
-    ]);
-  });
-
-  test('exited resolves the exit status alone, with capture on', async () => {
-    const server = spawnBunServer({
-      command: [process.execPath, '-e', writer(2)],
-      stderrTailLines: 10,
-    });
-
-    const exit = await withDeadline(
-      server.exited,
-      EXIT_TIMEOUT_MS,
-      'server.exited did not settle',
-    );
-
-    // `stderrTail()` is the tail's only channel.
-    expect(exit).toStrictEqual({ code: 3, signal: null, observed: true });
-    expect(server.stderrTail?.()).toEqual(['line0', 'line1']);
-  });
+        // Bun reports exit independently of the pipe. The tail must already
+        // be final here and only available through stderrTail(), not exit.
+        expect(exit).toStrictEqual({ code: 3, signal: null, observed: true });
+        if (expectedTail === undefined) {
+          // No pipe means no accessor, not an accessor returning an empty tail.
+          expect(server.stderrTail).toBeUndefined();
+        } else {
+          expect(server.stderrTail?.()).toEqual(expectedTail);
+        }
+      } finally {
+        if (!server.lastExit()?.observed) {
+          server.kill();
+          await withDeadline(
+            server.exited,
+            EXIT_TIMEOUT_MS,
+            'server did not exit after kill',
+          );
+        }
+      }
+    },
+    LIFECYCLE_TEST_TIMEOUT_MS,
+  );
 
   test('never rewrites a tail it has already handed out', async () => {
     const mirrored = mirroredWhen(

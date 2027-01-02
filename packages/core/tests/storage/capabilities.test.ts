@@ -35,6 +35,13 @@ function rejectionReasonOf(result: CapabilityCheck): string {
   return result.reason;
 }
 
+function expectAccepted(
+  check: (value: StorageCapabilities) => CapabilityCheck,
+  expected: StorageCapabilities,
+): void {
+  expect(check({ ...expected })).toEqual({ ok: true, capabilities: expected });
+}
+
 function expectRejected(checked: CapabilityCheck, field: string): void {
   expect(checked.ok).toBe(false);
   expect(rejectionReasonOf(checked)).toContain(field);
@@ -42,26 +49,14 @@ function expectRejected(checked: CapabilityCheck, field: string): void {
 
 describe('checkBackendCapabilities', () => {
   test('accepts a complete declaration', () => {
-    const checked = backendOf(valid);
-
-    expect(checked.ok).toBe(true);
-    if (checked.ok) {
-      expect(checked.capabilities).toEqual(valid);
-    }
+    expectAccepted(backendOf, valid);
   });
 
   test('accepts Infinity as unbounded', () => {
-    const checked = backendOf({
+    expectAccepted(backendOf, {
       ...valid,
       maxTransactionDurationMs: Number.POSITIVE_INFINITY,
     });
-
-    expect(checked.ok).toBe(true);
-    if (checked.ok) {
-      expect(checked.capabilities.maxTransactionDurationMs).toBe(
-        Number.POSITIVE_INFINITY,
-      );
-    }
   });
 
   test('rejects null, which is not a duration', () => {
@@ -103,12 +98,7 @@ describe('checkWireCapabilities', () => {
   });
 
   test('accepts a complete declaration and returns it', () => {
-    const checked = wireOf(valid);
-
-    expect(checked.ok).toBe(true);
-    if (checked.ok) {
-      expect(checked.capabilities).toEqual(valid);
-    }
+    expectAccepted(wireOf, valid);
   });
 });
 

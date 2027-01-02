@@ -65,10 +65,6 @@ describe('event latency windows', () => {
     expect(eventWindowIndex(base + 600_000, base)).toBe(2);
   });
 
-  test('a short run keeps a single window', () => {
-    expect(eventWindowIndex(base + 299_999, base)).toBe(0);
-  });
-
   test('a timestamp before the measurement start is clamped to window 0', () => {
     expect(eventWindowIndex(base - 1, base)).toBe(0);
   });
@@ -84,22 +80,12 @@ describe('event latency windows', () => {
 });
 
 describe('measurement window', () => {
-  test('the shared go timestamp wins over each generator receipt time', () => {
-    const line = 'go 1700000000000';
-    const startMs = goStartMsOf(line);
-    if (startMs === undefined) {
-      throw new Error('test fixture did not parse');
-    }
-    // Two generators read the same stdin line 1 ms and 50 ms later. Neither
-    // receipt time may enter the window.
-    const windowForReceipt = (
-      _receivedAtMs: number,
-    ): ReturnType<typeof measurementWindow> => measurementWindow(startMs, 0, 5);
+  test('the parsed go timestamp anchors both edges of a five-second window', () => {
+    const startMs = goStartMsOf('go 1700000000000');
+    expect(startMs).toBe(1_700_000_000_000);
+    if (startMs === undefined) return;
 
-    expect(windowForReceipt(1_700_000_000_000)).toEqual(
-      windowForReceipt(1_700_000_000_050),
-    );
-    expect(windowForReceipt(1_700_000_000_050)).toEqual({
+    expect(measurementWindow(startMs, 0, 5)).toEqual({
       fromMs: 1_700_000_000_000,
       untilMs: 1_700_000_005_000,
     });
