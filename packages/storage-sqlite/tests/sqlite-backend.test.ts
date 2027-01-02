@@ -37,6 +37,12 @@ function errorCode(error: Error): string | undefined {
   return undefined;
 }
 
+function readJournalMode(backend: SqliteBackend) {
+  return backend.transaction((tx) =>
+    tx.query<{ journal_mode: string }>(read('PRAGMA journal_mode')),
+  );
+}
+
 sqliteContract('SqliteBackend');
 
 describe('SqliteBackend', () => {
@@ -130,9 +136,7 @@ describe('SqliteBackend', () => {
   test('accepts an explicit memory journalMode', async () => {
     const backend = SqliteBackend.open({ journalMode: 'memory' });
     try {
-      const journal = await backend.transaction((tx) =>
-        tx.query<{ journal_mode: string }>(read('PRAGMA journal_mode')),
-      );
+      const journal = await readJournalMode(backend);
       expect(journal).toEqual([{ journal_mode: 'memory' }]);
     } finally {
       await backend.close();
@@ -488,9 +492,7 @@ describe('SqliteBackend', () => {
   test('applies the pragmas it was opened with', async () => {
     const backend = SqliteBackend.open({ busyTimeoutMs: 1234 });
     try {
-      const journal = await backend.transaction((tx) =>
-        tx.query<{ journal_mode: string }>(read('PRAGMA journal_mode')),
-      );
+      const journal = await readJournalMode(backend);
       const timeout = await backend.transaction((tx) =>
         tx.query<{ timeout: number }>(read('PRAGMA busy_timeout')),
       );

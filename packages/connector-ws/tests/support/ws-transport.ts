@@ -3,7 +3,7 @@ import net from 'node:net';
 
 import { createJsonLogger } from '@fokink/mud-core';
 import type { TransportConnection, TransportHandlers } from '@fokink/mud-core';
-import { parseJsonLine } from '@fokink/mud-test-support';
+import { openClient, parseJsonLine } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../../src/ws-transport.ts';
 import type { WsTransportOptions } from '../../src/ws-transport.ts';
@@ -416,6 +416,28 @@ export async function startTransport(
     port,
     url: `ws://${urlHostname(hostname)}:${port}/`,
   };
+}
+
+export async function withConnectedClient<T>(
+  options: WsTransportOptions,
+  run: (client: WebSocket, recorded: Recorded) => Promise<T>,
+): Promise<T> {
+  const { transport, recorded, url } = await startTransport(options);
+  try {
+    const client = await openClient(url);
+    try {
+      await until(() => recorded.connected.length === 1, 'onConnect');
+      return await run(client, recorded);
+    } finally {
+      if (client.readyState === WebSocket.OPEN) client.close();
+    }
+  } finally {
+    await safeStop(transport);
+  }
+}
+
+export function waitForDisconnect(recorded: Recorded): Promise<void> {
+  return until(() => recorded.disconnected.length === 1, 'onDisconnect');
 }
 
 export async function safeStop(transport: WsTransport): Promise<void> {

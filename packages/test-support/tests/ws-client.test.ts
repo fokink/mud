@@ -148,20 +148,19 @@ describe('nextMessage', () => {
     'repeated replies remove only the listeners owned by each wait (shared signal: %p)',
     async (withSignal) => {
       await withSocket(async (socket) => {
-        const shared = new AbortController();
+        const signal = withSignal ? new AbortController().signal : undefined;
         socket.addEventListener('error', unrelated);
         try {
           for (let index = 0; index < 20; index += 1) {
-            const reply = nextMessage(
-              socket,
-              withSignal ? { signal: shared.signal } : {},
-            );
+            const reply = nextMessage(socket, signal ? { signal } : {});
             socket.dispatchEvent(
               new MessageEvent('message', { data: 'reply' }),
             );
             expect(await reply).toBe('reply');
             expect(listenerCounts(socket)).toEqual([0, 1, 0]);
-            expect(getEventListeners(shared.signal, 'abort')).toHaveLength(0);
+            if (signal) {
+              expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+            }
           }
         } finally {
           socket.removeEventListener('error', unrelated);

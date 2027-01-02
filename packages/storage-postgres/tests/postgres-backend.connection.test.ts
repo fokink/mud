@@ -59,15 +59,21 @@ describe('PostgresBackend without a database', () => {
     }
   });
 
-  test('rejects unsupported close timeouts before opening a pool', async () => {
-    for (const closeTimeoutSeconds of [
+  const closeTimeoutLimit = 2 ** 31;
+  const closeTimeouts = {
+    invalid: [
       -1,
       Number.NaN,
       Number.POSITIVE_INFINITY,
       Number.NEGATIVE_INFINITY,
-      2 ** 31,
+      closeTimeoutLimit,
       Number.MAX_VALUE,
-    ]) {
+    ],
+    valid: [0, closeTimeoutLimit - 1],
+  } as const;
+
+  test('rejects unsupported close timeouts before opening a pool', async () => {
+    for (const closeTimeoutSeconds of closeTimeouts.invalid) {
       let backend: PostgresBackend | undefined;
       try {
         expect(() => {
@@ -83,7 +89,7 @@ describe('PostgresBackend without a database', () => {
   });
 
   test('accepts supported close timeout boundaries without connecting', async () => {
-    for (const closeTimeoutSeconds of [0, 2 ** 31 - 1]) {
+    for (const closeTimeoutSeconds of closeTimeouts.valid) {
       const backend = PostgresBackend.open({ url, closeTimeoutSeconds });
       expect(await backend.close()).toBeUndefined();
     }
@@ -147,10 +153,11 @@ describe('PostgresBackend without a database', () => {
         throw new Error('connect did not reject after abort');
       }
       expect(outcome.error).toBe(reason);
-      const poolClosed = server.allClosed().then(() => 'closed' as const);
-      expect(
-        await withDeadline(poolClosed, 1000, 'pool did not close after abort'),
-      ).toBe('closed');
+      await withDeadline(
+        server.allClosed(),
+        1000,
+        'pool did not close after abort',
+      );
     } finally {
       server.stop();
     }

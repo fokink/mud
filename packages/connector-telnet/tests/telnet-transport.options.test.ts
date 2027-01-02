@@ -42,7 +42,9 @@ describe('TelnetTransport options', () => {
           typeof value === 'number' ? RangeError : TypeError,
         );
         expect(create).toThrow(new RegExp(name));
-        expect(create).toThrow(new RegExp(String(value)));
+        expect(create).toThrow(
+          new RegExp(`, got ${RegExp.escape(String(value))}$`),
+        );
       }
     },
   );

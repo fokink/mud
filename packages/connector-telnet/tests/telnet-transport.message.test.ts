@@ -5,12 +5,16 @@ import { recordingLogger } from '@fokink/mud-test-support';
 
 import { startTransport, until } from './support/telnet-transport.ts';
 
+function startEchoServer() {
+  return startTransport(
+    {},
+    { onMessage: (connection, payload) => connection.send(payload) },
+  );
+}
+
 describe('TelnetTransport inbound lines', () => {
   test('echoes split UTF-8, LF, CRLF and empty lines as CRLF', async () => {
-    await using server = await startTransport(
-      {},
-      { onMessage: (connection, payload) => connection.send(payload) },
-    );
+    await using server = await startEchoServer();
     const { connection, socket, read } = await server.connect();
     // Wait for an IAC reply in the middle of a character to force a TCP split.
     socket.write(Uint8Array.of(0xe4, 255, 251, 1));
@@ -38,10 +42,7 @@ describe('TelnetTransport inbound lines', () => {
   });
 
   test('interleaves raw replies and whole lines without echoing commands or SB', async () => {
-    await using server = await startTransport(
-      {},
-      { onMessage: (connection, payload) => connection.send(payload) },
-    );
+    await using server = await startEchoServer();
     const { socket, read } = await server.connect();
     socket.write(
       Buffer.concat([

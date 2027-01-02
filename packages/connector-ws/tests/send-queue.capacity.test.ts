@@ -4,6 +4,25 @@ import { SendQueue } from '../src/send-queue.ts';
 import { fakeSink, limits } from './send-queue.helpers.ts';
 import { tracked } from './support/ws-transport.ts';
 
+async function expectQueuedBytes(
+  text: Parameters<SendQueue['send']>,
+  binary: Parameters<SendQueue['send']>,
+  expectedBytes: number,
+): Promise<void> {
+  const { sink } = fakeSink([-1, -1]);
+  const queue = new SendQueue('c1', 10_000, limits(), sink);
+  const first = tracked(queue.send(...text));
+  const second = tracked(queue.send(...binary));
+  await Promise.resolve();
+
+  expect(queue.depth).toBe(2);
+  expect(queue.queuedBytes).toBe(expectedBytes);
+  queue.fail(new Error('closed'));
+  await Promise.resolve();
+  expect(first.state()).toBe('rejected');
+  expect(second.state()).toBe('rejected');
+}
+
 describe('SendQueue', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -152,37 +171,12 @@ describe('SendQueue', () => {
   });
 
   test('accounts with the caller-measured size when one is passed', async () => {
-    // The transport measures the payload for its message ceiling anyway; the
-    // queue must bill that number, not measure the frame a second time.
-    const { sink } = fakeSink([-1, -1]);
-    const queue = new SendQueue('c1', 10_000, limits(), sink);
-
-    const first = tracked(queue.send('abc', 10));
-    const second = tracked(queue.send(new Uint8Array(3), 7));
-    await Promise.resolve();
-
-    expect(queue.depth).toBe(2);
-    expect(queue.queuedBytes).toBe(17);
-    queue.fail(new Error('closed'));
-    await Promise.resolve();
-    expect(first.state()).toBe('rejected');
-    expect(second.state()).toBe('rejected');
+    // The caller's measurements deliberately differ from the payload sizes.
+    await expectQueuedBytes(['abc', 10], [new Uint8Array(3), 7], 10 + 7);
   });
 
   test('falls back to measuring the payload when no size is passed', async () => {
-    const { sink } = fakeSink([-1, -1]);
-    const queue = new SendQueue('c1', 10_000, limits(), sink);
-
-    const first = tracked(queue.send('你好'));
-    const second = tracked(queue.send(new Uint8Array(4)));
-    await Promise.resolve();
-
-    // 6 UTF-8 bytes for the string, 4 for the array.
-    expect(queue.queuedBytes).toBe(10);
-    queue.fail(new Error('closed'));
-    await Promise.resolve();
-    expect(first.state()).toBe('rejected');
-    expect(second.state()).toBe('rejected');
+    await expectQueuedBytes(['你好'], [new Uint8Array(4)], 6 + 4);
   });
 
   test('rejects capacity limits that are not positive integers', () => {

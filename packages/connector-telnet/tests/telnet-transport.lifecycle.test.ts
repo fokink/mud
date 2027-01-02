@@ -325,7 +325,7 @@ describe('TelnetTransport lifecycle', () => {
   );
 
   test.each(['connection-limit', 'event-backlog', 'refusal-backlog'] as const)(
-    'close(%s) prevents delivery of the next line in the same TCP data callback',
+    'close(%s) on the first line prevents delivery of the second in the same write',
     async (reason) => {
       await using server = await startTransport(
         {},

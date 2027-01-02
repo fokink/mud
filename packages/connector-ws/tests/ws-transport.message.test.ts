@@ -5,7 +5,7 @@ import type { TransportConnection, TransportHandlers } from '@fokink/mud-core';
 import { openClient, tick as settle } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../src/ws-transport.ts';
-import type { FakeSocket } from './support/ws-transport.ts';
+import type { FakeSocket, Recorded } from './support/ws-transport.ts';
 import {
   captureLogger,
   captureProcessFailures,
@@ -14,179 +14,172 @@ import {
   first,
   recorder,
   safeStop,
-  startTransport,
   tracked,
   until,
+  withConnectedClient,
 } from './support/ws-transport.ts';
 
-describe('WsTransport messages', () => {
-  test('delivers a text message as a string', async () => {
-    const { transport, recorded, url } = await startTransport();
+function withReceivedFrame(
+  frame: string | Uint8Array,
+  check: (payload: string | Uint8Array) => void,
+) {
+  return withConnectedClient({}, async (client, recorded) => {
+    client.send(frame);
+    await until(() => recorded.messages.length === 1, 'onMessage');
+    const received = first(recorded.messages);
+    check(received.payload);
+    expect(received.connection).toBe(first(recorded.connected));
+  });
+}
+
+async function withFailingHandler(
+  override: Partial<TransportHandlers>,
+  run: (watch: {
+    client: WebSocket;
+    recorded: Recorded;
+    readonly closeCode: number | undefined;
+    failureLog(): Record<string, unknown> | undefined;
+    expectNoEscapes(): void;
+  }) => Promise<void>,
+): Promise<void> {
+  const { logger, entries } = captureLogger();
+  const { handlers, recorded } = recorder();
+  const transport = new WsTransport({ logger });
+  let client: WebSocket | undefined;
+  const failures = captureProcessFailures();
+  try {
+    await transport.start({ ...handlers, ...override });
+    const port = transport.port;
+    if (port === undefined)
+      throw new Error('expected the transport to bind a port');
+    const url = `ws://127.0.0.1:${port}/`;
+    // A throwing onConnect can close the socket before the client observes open.
+    client = override.onConnect ? new WebSocket(url) : await openClient(url);
+    let closeCode: number | undefined;
+    client.addEventListener('close', (event) => {
+      closeCode = event.code;
+    });
+    await run({
+      client,
+      recorded,
+      get closeCode() {
+        return closeCode;
+      },
+      failureLog: () =>
+        entries().find((entry) => entry.code === 'TRANSPORT_HANDLER_FAILED'),
+      expectNoEscapes() {
+        expect(failures.unhandledRejections).toHaveLength(0);
+        expect(failures.uncaughtExceptions).toHaveLength(0);
+      },
+    });
+  } finally {
+    failures.stop();
     try {
-      const client = await openClient(url);
-      await until(() => recorded.connected.length === 1, 'onConnect');
-
-      client.send('look');
-      await until(() => recorded.messages.length === 1, 'onMessage');
-
-      const received = first(recorded.messages);
-      expect(received.payload).toBe('look');
-      expect(received.connection).toBe(first(recorded.connected));
-      client.close();
+      client?.close();
     } finally {
       await safeStop(transport);
     }
+  }
+}
+
+describe('WsTransport messages', () => {
+  test('delivers a text message as a string', async () => {
+    await withReceivedFrame('look', (payload) => {
+      expect(payload).toBe('look');
+    });
   });
 
   test('delivers a binary message as a plain Uint8Array', async () => {
-    const { transport, recorded, url } = await startTransport();
-    try {
-      const client = await openClient(url);
-      await until(() => recorded.connected.length === 1, 'onConnect');
-
-      client.send(new Uint8Array([1, 2, 255]));
-      await until(() => recorded.messages.length === 1, 'onMessage');
-
-      const { payload } = first(recorded.messages);
+    await withReceivedFrame(new Uint8Array([1, 2, 255]), (payload) => {
       if (!(payload instanceof Uint8Array)) {
         throw new Error('expected a binary payload');
       }
       expect(Buffer.isBuffer(payload)).toBe(false);
       expect([...payload]).toEqual([1, 2, 255]);
-      client.close();
-    } finally {
-      await safeStop(transport);
-    }
+    });
   });
 
   test('closes the connection when onMessage rejects, without escaping', async () => {
-    const { logger, entries } = captureLogger();
-    const failures = captureProcessFailures();
-    const { handlers, recorded } = recorder();
-    handlers.onMessage = () =>
-      Promise.reject(new Error('message handler boom'));
-    const transport = new WsTransport({ logger });
-    await transport.start(handlers);
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const client = await openClient(`ws://127.0.0.1:${port}/`);
-    let closeCode: number | undefined;
-    client.addEventListener('close', (event) => {
-      closeCode = event.code;
-    });
-    try {
-      await until(() => recorded.connected.length === 1, 'onConnect');
-      client.send('look');
-      await settle();
+    await withFailingHandler(
+      { onMessage: () => Promise.reject(new Error('message handler boom')) },
+      async (watch) => {
+        const { client, recorded } = watch;
+        await until(() => recorded.connected.length === 1, 'onConnect');
+        client.send('look');
+        await settle();
+        watch.expectNoEscapes();
 
-      expect(failures.unhandledRejections).toHaveLength(0);
-      expect(failures.uncaughtExceptions).toHaveLength(0);
-
-      await until(() => closeCode !== undefined, 'the connection to close');
-      expect(closeCode).toBe(1011);
-
-      const failure = entries().find(
-        (entry) => entry.code === 'TRANSPORT_HANDLER_FAILED',
-      );
-      expect(failure).toMatchObject({
-        level: 'error',
-        connectionId: first(recorded.connected).id,
-        reason: 'message handler boom',
-      });
-      // The failure close still runs the disconnect path exactly once.
-      expect(recorded.disconnected).toHaveLength(1);
-    } finally {
-      failures.stop();
-      client.close();
-      await safeStop(transport);
-    }
+        await until(
+          () => watch.closeCode !== undefined,
+          'the connection to close',
+        );
+        expect(watch.closeCode).toBe(1011);
+        expect(watch.failureLog()).toMatchObject({
+          level: 'error',
+          connectionId: first(recorded.connected).id,
+          reason: 'message handler boom',
+        });
+        // The failure close still runs the disconnect path exactly once.
+        expect(recorded.disconnected).toHaveLength(1);
+      },
+    );
   });
 
   test('closes the connection when onConnect throws, without escaping', async () => {
-    const { logger, entries } = captureLogger();
-    const failures = captureProcessFailures();
-    const transport = new WsTransport({ logger });
-    const handlers: TransportHandlers = {
-      onConnect: () => {
-        throw new Error('connect handler boom');
+    await withFailingHandler(
+      {
+        onConnect: () => {
+          throw new Error('connect handler boom');
+        },
       },
-      onMessage: () => undefined,
-      onDisconnect: () => undefined,
-    };
-    await transport.start(handlers);
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const client = new WebSocket(`ws://127.0.0.1:${port}/`);
-    let closeCode: number | undefined;
-    client.addEventListener('close', (event) => {
-      closeCode = event.code;
-    });
-    try {
-      await until(() => closeCode !== undefined, 'the connection to close');
-      await settle();
+      async (watch) => {
+        await until(
+          () => watch.closeCode !== undefined,
+          'the connection to close',
+        );
+        await settle();
+        expect(watch.closeCode).toBe(1011);
+        watch.expectNoEscapes();
 
-      expect(closeCode).toBe(1011);
-      expect(failures.unhandledRejections).toHaveLength(0);
-      expect(failures.uncaughtExceptions).toHaveLength(0);
-
-      const failure = entries().find(
-        (entry) => entry.code === 'TRANSPORT_HANDLER_FAILED',
-      );
-      expect(failure).toMatchObject({
-        level: 'error',
-        reason: 'connect handler boom',
-      });
-      expect(failure?.connectionId).toBeString();
-    } finally {
-      failures.stop();
-      client.close();
-      await safeStop(transport);
-    }
+        const failure = watch.failureLog();
+        expect(failure).toMatchObject({
+          level: 'error',
+          reason: 'connect handler boom',
+        });
+        expect(failure?.connectionId).toBeString();
+      },
+    );
   });
 
   test('logs a rejected onDisconnect without escaping the process', async () => {
-    const { logger, entries } = captureLogger();
-    const failures = captureProcessFailures();
     const disconnected: TransportConnection[] = [];
-    const transport = new WsTransport({ logger });
-    await transport.start({
-      onConnect: () => undefined,
-      onMessage: () => undefined,
-      onDisconnect: (connection) => {
-        disconnected.push(connection);
-        return Promise.reject(new Error('disconnect handler boom'));
+    await withFailingHandler(
+      {
+        onDisconnect: (connection) => {
+          disconnected.push(connection);
+          return Promise.reject(new Error('disconnect handler boom'));
+        },
       },
-    });
-    const port = transport.port;
-    if (port === undefined) {
-      throw new Error('expected the transport to bind a port');
-    }
-    const client = await openClient(`ws://127.0.0.1:${port}/`);
-    try {
-      client.close(1000, 'bye');
-      await until(
-        () =>
-          entries().some((entry) => entry.code === 'TRANSPORT_HANDLER_FAILED'),
-        'the handler failure log',
-      );
-      await settle();
-
-      expect(failures.unhandledRejections).toHaveLength(0);
-      expect(failures.uncaughtExceptions).toHaveLength(0);
-      expect(disconnected).toHaveLength(1);
-    } finally {
-      failures.stop();
-      client.close();
-      await safeStop(transport);
-    }
+      async (watch) => {
+        watch.client.close(1000, 'bye');
+        await until(
+          () => watch.failureLog() !== undefined,
+          'the handler failure log',
+        );
+        await settle();
+        watch.expectNoEscapes();
+        expect(disconnected).toHaveLength(1);
+        expect(watch.failureLog()).toMatchObject({
+          level: 'error',
+          connectionId: first(disconnected).id,
+          reason: 'disconnect handler boom',
+        });
+      },
+    );
   });
 
   test.each(['onConnect', 'onMessage', 'onDisconnect'] as const)(
-    'contains an unprintable %s failure and blocks later input',
+    'logs an unprintable %s failure as an unknown error',
     async (name) => {
       const { logger, entries } = captureLogger();
       const { handlers, recorded } = recorder();
@@ -226,6 +219,7 @@ describe('WsTransport messages', () => {
         if (name === 'onDisconnect') {
           await reportClose(1000, 'bye');
         } else {
+          // Only a failure before disconnect leaves a window for late input.
           await receive('late');
           expect(recorded.messages.map(({ payload }) => payload)).toEqual(
             name === 'onMessage' ? ['bad'] : [],

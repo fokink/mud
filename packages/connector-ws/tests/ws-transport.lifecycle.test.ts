@@ -16,6 +16,7 @@ import {
 } from '@fokink/mud-test-support';
 
 import { WsTransport } from '../src/ws-transport.ts';
+import type { WsTransportOptions } from '../src/ws-transport.ts';
 import {
   clientFailure,
   first,
@@ -25,7 +26,26 @@ import {
   safeStop,
   startTransport,
   until,
+  waitForDisconnect,
+  withConnectedClient,
 } from './support/ws-transport.ts';
+
+function disconnectReason(...args: Parameters<WebSocket['close']>) {
+  return withConnectedClient({}, async (client, recorded) => {
+    client.close(...args);
+    await waitForDisconnect(recorded);
+    return first(recorded.disconnected).reason;
+  });
+}
+
+function oversizedSendError(
+  payload: string | Uint8Array,
+  options: WsTransportOptions = {},
+) {
+  return withConnectedClient(options, (_, recorded) =>
+    rejectionOf(first(recorded.connected).send(payload)),
+  );
+}
 
 function expectDialCleanedUp(socket: Socket): void {
   expect(socket.destroyed).toBe(true);
@@ -50,19 +70,8 @@ describe('WsTransport lifecycle', () => {
   });
 
   test('defaults the message ceiling to one mebibyte', async () => {
-    const { transport, recorded, url } = await startTransport();
-    try {
-      const client = await openClient(url);
-      await until(() => recorded.connected.length === 1, 'onConnect');
-
-      const oversize = new Uint8Array(1024 * 1024 + 1);
-      const error = await rejectionOf(first(recorded.connected).send(oversize));
-
-      expect(error.message).toMatch(/exceeds the 1048576 byte limit/);
-      client.close();
-    } finally {
-      await safeStop(transport);
-    }
+    const error = await oversizedSendError(new Uint8Array(1024 * 1024 + 1));
+    expect(error.message).toMatch(/exceeds the 1048576 byte limit/);
   });
 
   test('has no port before start and a bound port after', async () => {
@@ -253,52 +262,18 @@ describe('WsTransport lifecycle', () => {
   });
 
   test('reports the close code and reason to onDisconnect', async () => {
-    const { transport, recorded, url } = await startTransport();
-    try {
-      const client = await openClient(url);
-      await until(() => recorded.connected.length === 1, 'onConnect');
-
-      client.close(1000, 'bye');
-      await until(() => recorded.disconnected.length === 1, 'onDisconnect');
-
-      expect(first(recorded.disconnected).reason).toBe('1000 bye');
-    } finally {
-      await safeStop(transport);
-    }
+    expect(await disconnectReason(1000, 'bye')).toBe('1000 bye');
   });
 
   test('reports a bare close as its status code', async () => {
-    const { transport, recorded, url } = await startTransport();
-    try {
-      const client = await openClient(url);
-      await until(() => recorded.connected.length === 1, 'onConnect');
-
-      client.close();
-      await until(() => recorded.disconnected.length === 1, 'onDisconnect');
-
-      expect(first(recorded.disconnected).reason).toMatch(/^code 100[05]$/);
-    } finally {
-      await safeStop(transport);
-    }
+    expect(await disconnectReason()).toMatch(/^code 100[05]$/);
   });
 
   test('rejects a send above maxMessageBytes', async () => {
-    const { transport, recorded, url } = await startTransport({
+    const error = await oversizedSendError('x'.repeat(9), {
       maxMessageBytes: 8,
     });
-    try {
-      const client = await openClient(url);
-      await until(() => recorded.connected.length === 1, 'onConnect');
-
-      const error = await rejectionOf(
-        first(recorded.connected).send('x'.repeat(9)),
-      );
-
-      expect(error.message).toMatch(/exceeds/);
-      client.close();
-    } finally {
-      await safeStop(transport);
-    }
+    expect(error.message).toMatch(/exceeds the 8 byte limit/);
   });
 
   test('closes live connections and refuses work after stop', async () => {

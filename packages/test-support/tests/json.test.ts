@@ -20,18 +20,19 @@ test('concurrent reads each receive one line in order, even in a single chunk', 
   expect(await reader.nextLine()).toBeUndefined();
 });
 
-test('a split UTF-8 character still completes an unterminated final line', async () => {
-  const reader = lines(
-    Uint8Array.of(0xe4),
-    Uint8Array.of(0xb8),
-    Uint8Array.of(0xad),
-  );
-  expect(await reader.nextLine()).toBe('中');
-  expect(await reader.nextLine()).toBeUndefined();
-});
-
-test('EOF flushes an incomplete UTF-8 sequence exactly once', async () => {
-  const reader = lines(Uint8Array.of(0xe4, 0xb8));
-  expect(await reader.nextLine()).toBe('\uFFFD');
+test.each([
+  [
+    'a split UTF-8 character still completes an unterminated final line',
+    [Uint8Array.of(0xe4), Uint8Array.of(0xb8), Uint8Array.of(0xad)],
+    '中',
+  ],
+  [
+    'EOF flushes an incomplete UTF-8 sequence exactly once',
+    [Uint8Array.of(0xe4, 0xb8)],
+    '\uFFFD',
+  ],
+] as const)('%s', async (_name, chunks, expected) => {
+  const reader = lines(...chunks);
+  expect(await reader.nextLine()).toBe(expected);
   expect(await reader.nextLine()).toBeUndefined();
 });

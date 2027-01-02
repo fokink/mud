@@ -335,15 +335,13 @@ describe('SendQueue', () => {
       expect(later.state()).toBe('rejected');
       expect(later.error()).toBe(closed);
       expect(written).toEqual(queued ? ['head', ''] : ['']);
-      expect(head?.state()).toBe(queued ? 'resolved' : undefined);
+      if (queued) expect(head?.state()).toBe('resolved');
       expect(queue.depth).toBe(0);
       expect(queue.queuedBytes).toBe(0);
     },
   );
 
-  test('a drain arriving mid-write does not reorder the queue', async () => {
-    // `write` calls back into `drain` while the flush loop is still running,
-    // which is what a synchronous Bun drain would look like.
+  test('completes consecutive idle writes that synchronously call drain', async () => {
     const written: string[] = [];
     const queue: SendQueue = new SendQueue('c1', 10_000, limits(), {
       write: (payload) => {

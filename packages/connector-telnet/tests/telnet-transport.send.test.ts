@@ -201,10 +201,9 @@ describe('TelnetTransport writes', () => {
       if (action === 'close') await connection.close('refusal-backlog');
       else if (action === 'stop') await server.transport.stop();
       else socket.terminate();
-      const settled = await results;
-      expect(settled.at(-1)?.status).toBe('rejected');
-      if (action !== 'reset')
-        expect(settled.every((item) => item.status === 'rejected')).toBe(true);
+      const statuses = (await results).map((item) => item.status);
+      if (action === 'reset') expect(statuses.at(-1)).toBe('rejected');
+      else expect(statuses).toEqual(['rejected', 'rejected', 'rejected']);
       if (action === 'stop') {
         expect(server.disconnected).toEqual([]);
       } else {
