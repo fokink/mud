@@ -302,7 +302,7 @@ describe('Server notice permission', () => {
     ['maxEventsPerWork', 1, 1],
     ['maxEventTargetsPerWork', 1, 1],
     ['maxEventBytesPerWork', 1, 0],
-    ['maxEventBytesPerWork', singleEventBytes, 1],
+    ['maxEventBytesPerWork', singleEventBytes + 1, 1],
   ] as const)(
     'rejects and records %s = %d without a partial publication (buffered: %d)',
     async (dimension, limit, buffered) => {

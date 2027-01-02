@@ -29,6 +29,7 @@ import {
 import {
   echoRegistration,
   isGranted,
+  messageTypes,
   numberField,
   publicMethod,
   received,
@@ -272,7 +273,7 @@ describe('runServerProcess shutdown deadlines', () => {
     [10, 20],
     [5000, 80],
   ] as const)(
-    'a stuck handler with a %dms ceiling shares one %dms shutdown budget with backend close',
+    'a stuck handler (Server limit %dms) shares one deadline of %dms with backend close',
     async (timeoutMs, budgetMs) => {
       // A backend that waits on its queue can still be blocked after a request
       // times out: the callback and its rollback have not finished.
@@ -291,9 +292,14 @@ describe('runServerProcess shutdown deadlines', () => {
             { ok: false, error: { code: 'FRAMEWORK_TIMEOUT' } },
           ]);
           expect(Bun.peek.status(harness.done)).toBe('pending');
-          await advanceTimersByTime(budgetMs - timeoutMs);
+          await advanceTimersByTime(budgetMs - timeoutMs - 1);
         } else {
-          await advanceTimersByTime(budgetMs);
+          await advanceTimersByTime(budgetMs - 1);
+        }
+        expect(Bun.peek.status(harness.done)).toBe('pending');
+        expect(messageTypes(harness.messages)).not.toContain('closed');
+        await advanceTimersByTime(1);
+        if (timeoutMs >= budgetMs) {
           expect(results(harness.messages)).toEqual([]);
         }
         await harness.done;
