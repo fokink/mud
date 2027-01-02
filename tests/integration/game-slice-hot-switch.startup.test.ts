@@ -80,24 +80,31 @@ describe('hot-switch drill lifecycle', () => {
     'startup gate excludes a process with only a matching tag prefix',
     async () => {
       const tag = `gate-owner-${process.pid}-${Date.now()}`;
+      const childTag = `${tag}-other`;
       const child = Bun.spawn({
         cmd: [
           process.execPath,
           '-e',
-          'console.log("ready"); await Bun.sleep(5000);',
+          'process.stdout.write("ready\\n"); await Bun.sleep(5000);',
         ],
         stdin: 'ignore',
         stdout: 'pipe',
         stderr: 'inherit',
-        env: { ...process.env, [TAG_NAME]: `${tag}-other` },
+        env: { ...process.env, [TAG_NAME]: childTag },
       });
       const reader = child.stdout.getReader();
       try {
-        await withDeadline(
+        const { done, value } = await withDeadline(
           reader.read(),
           TAG_PREFIX_FIXTURE_TIMEOUT_MS,
           'tag-prefix fixture ready',
         );
+        expect(done).toBe(false);
+        expect(new TextDecoder().decode(value)).toBe('ready\n');
+        expect(taggedProcesses(childTag).map(({ pid }) => pid)).toContain(
+          child.pid,
+        );
+
         const sent: number[] = [];
         const accepted = withOwnedStartupPid(
           String(child.pid),

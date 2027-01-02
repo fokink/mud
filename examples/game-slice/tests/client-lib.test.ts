@@ -203,12 +203,12 @@ function withTimedClient(
   return withFakeTimers(() => withClient(run, timeoutMs));
 }
 
-const lookRequest = ['game.look', undefined, 'look-1'] as const;
+const lookRequest = () => ['game.look', undefined, 'look-1'] as const;
 const lookFrame = '{"id":"look-1","method":"game.look"}';
 
 function withHeldRetry(
   timeoutMs: number,
-  request: readonly [method: string, payload: unknown, id: string],
+  request: () => readonly [method: string, payload: unknown, id: string],
   run: (
     retry: Promise<unknown>,
     socket: ControlledSocket,
@@ -217,7 +217,7 @@ function withHeldRetry(
 ): Promise<void> {
   return withTimedClient(async (client, socket) => {
     const attempt = () =>
-      client.call(...request).catch((error: unknown) => error);
+      client.call(...request()).catch((error: unknown) => error);
     const first = attempt();
     await advanceTimersByTime(timeoutMs);
     expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
@@ -231,7 +231,7 @@ function withHeldRetry(
 test('a late answer to a timed-out attempt does not settle a retry under the same id', async () => {
   await withHeldRetry(
     50,
-    ['game.move', { direction: 'north' }, 'move-1'],
+    () => ['game.move', { direction: 'north' }, 'move-1'],
     async (retry, socket) => {
       const request =
         '{"id":"move-1","method":"game.move","payload":{"direction":"north"}}';
@@ -257,7 +257,7 @@ test('a retry that times out while held back leaves the id reusable after the la
     expect(socket.sent).toEqual([lookFrame]);
 
     socket.receive('{"id":"look-1","ok":true,"result":"first"}');
-    const third = client.call(...lookRequest);
+    const third = client.call(...lookRequest());
     socket.receive('{"id":"look-1","ok":true,"result":"third"}');
 
     expect(await third).toBe('third');
