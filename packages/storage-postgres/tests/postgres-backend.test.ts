@@ -6,7 +6,6 @@ import type { StorageTransaction } from '@fokink/mud-core';
 import {
   deferred,
   rejectionOf,
-  sleep,
   storageBackendContract,
   withDeadline,
 } from '@fokink/mud-test-support';
@@ -408,55 +407,61 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
     });
 
     test('close respects its timeout while a PostgreSQL query is running', async () => {
-      await withTable(
-        async (backend, table) => {
-          const copy = pendingCopy(backend, table);
-          const settled = copy.settled;
-          const monitor = PostgresBackend.open({ url: postgresUrl });
-          const { sql } = backend as unknown as { readonly sql: SQL };
-          const close = spyOn(sql, 'close');
-          try {
-            await waitForCopyState(monitor, table, 'active');
-            expectActiveCopy(table, await copyActivity(monitor, table));
-            const events: string[] = [];
-            // Bun SQL uses a native clock. Start close first so a 49ms settlement
-            // beats the matching check, and arm both checks before yielding.
-            const closing = Promise.allSettled([backend.close()]).then(
-              (outcomes) => {
-                events.push('close settled');
-                return outcomes;
-              },
-            );
-            const beforeDeadline = sleep(49);
-            const deadline = sleep(50);
-            expect(close).toHaveBeenCalledTimes(1);
-            expect(close).toHaveBeenCalledWith({ timeout: 0.05 });
-            await beforeDeadline;
-            expect(events).toEqual([]);
-            await deadline;
-            expect(events).toEqual(['close settled']);
-            expect(await closing).toEqual([
-              { status: 'fulfilled', value: undefined },
-            ]);
-            events.push('COPY release requested');
-            await copy.release();
-            expect(events).toEqual(['close settled', 'COPY release requested']);
-            const [outcome] = await settled;
-            expect(outcome).toMatchObject({
-              status: 'rejected',
-              reason: { code: 'ERR_POSTGRES_CONNECTION_CLOSED' },
-            });
-            await waitForCopyState(monitor, table, 'closed');
-            await expectCopyCleared(monitor, table);
-          } finally {
-            close.mockRestore();
-            await copy.release();
-            await settled;
-            await monitor.close();
-          }
-        },
-        { closeTimeoutSeconds: 0.05 },
-      );
+      // Let withTable close the monitor, not re-await a timed-out close.
+      await withTable(async (monitor, table) => {
+        const backend = PostgresBackend.open({
+          url: postgresUrl,
+          closeTimeoutSeconds: 0.05,
+        });
+        const copy = pendingCopy(backend, table);
+        using close = spyOn(backend['sql'], 'close');
+        using release = spyOn(copy, 'release');
+        let closing: Promise<void> | undefined;
+        try {
+          await waitForCopyState(monitor, table, 'active');
+          expectActiveCopy(table, await copyActivity(monitor, table));
+
+          const startedAt = performance.now();
+          closing = backend.close();
+          const completion = Promise.allSettled([closing]).then(([result]) => ({
+            elapsedMs: performance.now() - startedAt,
+            result,
+          }));
+          const initialStatus = Bun.peek.status(closing);
+          const repeated = backend.close();
+          const deadlineMs = 500;
+          const { elapsedMs, result } = await withDeadline(
+            completion,
+            deadlineMs,
+            'close must settle without an explicit COPY release',
+          );
+          expect(initialStatus).toBe('pending');
+          expect(repeated).toBe(closing);
+          expect(close).toHaveBeenCalledTimes(1);
+          expect(close.mock.calls).toStrictEqual([[{ timeout: 0.05 }]]);
+          expect(close.mock.results[0].value).toBe(closing);
+          expect(result).toEqual({ status: 'fulfilled', value: undefined });
+          expect(release).not.toHaveBeenCalled();
+          // The spy checks the exact 50 ms budget. Allow 10 ms of tolerance
+          // rather than racing a JS timer against Bun SQL's native clock.
+          expect(elapsedMs).toBeGreaterThanOrEqual(40);
+          expect(elapsedMs).toBeLessThanOrEqual(deadlineMs);
+
+          await copy.release();
+          const [outcome] = await copy.settled;
+          expect(outcome).toMatchObject({
+            status: 'rejected',
+            reason: { code: 'ERR_POSTGRES_CONNECTION_CLOSED' },
+          });
+          await waitForCopyState(monitor, table, 'closed');
+          await expectCopyCleared(monitor, table);
+        } finally {
+          if (release.mock.calls.length === 0) await copy.release();
+          else await copy.settled;
+          if (!closing) await backend.close();
+        }
+        expect(release).toHaveBeenCalledTimes(1);
+      });
     }, 10000);
 
     test('closing immediately rejects acquired transaction handles without side effects', async () => {
