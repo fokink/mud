@@ -1,6 +1,6 @@
 {
   "name": "@fokink/mud-connector-telnet",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Telnet over TCP transport for the MUD framework",
   "keywords": [
     "bun",
